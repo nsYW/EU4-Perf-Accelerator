@@ -136,28 +136,38 @@ M&T 3.0 借助 EU4 脚本系统构建了完整的人口、阶级与经济模拟�
 ### 部署步骤
 1. 从最新 [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) 下载 `EU4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
 2. 按你的游戏环境二选一解压至 `<EU4 游戏根目录>`（含 `eu4.exe` 的目录）：
-   - **未装过插件引导器（纯英文原版 / 无 `version.dll`）**：将压缩包内的 `version.dll`（内置开源代理加载器，源码见 [`src/loader/`](src/loader/)）与 `plugins\` 文件夹一起解压到 `<EU4 游戏根目录>`，开箱即用。
-   - **已装双字节汉化补丁（根目录已有 `version.dll`）**：**保留原有的 `version.dll` 不要覆盖**，仅将 `plugins\eu4_perf_accel.dll` 和 `plugins\eu4_perf_accel.ini` 复制进 `<EU4 游戏根目录>\plugins\` 即可。
+   - **未装过插件引导器（纯英文原版 / 根目录无 `version.dll`）**：将压缩包内的 `version.dll` 与 `plugins\` 文件夹一起解压到 `<EU4 游戏根目录>`。内置的 `version.dll` 为极简开源透明代理加载器（源码见 [`src/loader/`](src/loader/)），仅将系统 `System32\version.dll` 的 17 个接口无损转发，且仅在宿主为 `eu4.exe` 时加载 `plugins\*.dll`，开箱即用。
+   - **已装双字节汉化补丁（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\eu4_perf_accel.dll` 和 `plugins\eu4_perf_accel.ini` 复制进 `<EU4 游戏根目录>\plugins\` 即可。
+
+   最终目录结构如下：
+   ```text
+   <EU4 游戏根目录>/
+   ├── eu4.exe
+   ├── version.dll                 （本包内置开源加载器，或你原有的汉化补丁 version.dll）
+   └── plugins/
+       ├── eu4_perf_accel.dll
+       └── eu4_perf_accel.ini
+   ```
 3. 正常启动游戏。默认 `profile = auto` 会在每次启动时根据当前播放集自动匹配 `universal` 或 `mt30` 模式；运行日志输出在 `plugins\eu4_perf_accel.log`，如需记录每日耗时，将 `eu4_perf_accel.ini` 中的 `log_bench` 改为 `1` 即可。
 
 ---
 
 ## 从源码编译
 
-需要 Windows x64 环境与 **Visual Studio 2019 / 2022 / 2026 C++ 工具链（MSVC x64）**：
+需要 Windows x64 环境与 **Visual Studio 2019 / 2022 / 2026 C++ 工具链（MSVC x64 + MASM `ml64`）**：
 
 ```bat
 cd src
 build.bat
 ```
 
-`build.bat` 通过 `vswhere.exe` 自动定位本机 Visual Studio（或复用当前 x64 Native Tools 命令行），编译 `mimalloc v2.1.9`，以 `/O2 /W4`（零警告）构建 `src\build\eu4_perf_accel.dll` 与离线自测程序 `src\build\test_offline.exe`。
+`build.bat` 通过 `vswhere.exe` 自动定位本机 Visual Studio（或复用当前 x64 Native Tools 命令行），编译 `mimalloc v2.1.9`，以 `/O2 /W4`（零警告）构建 `src\build\eu4_perf_accel.dll`、`src\build\version.dll` 与离线自测程序 `src\build\test_offline.exe`。
 
 运行离线验证套件：
 ```bat
 src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
 ```
-`eu4.exe` 路径参数可选；未提供时（例如 CI 环境中）自动跳过 PE 字节码校验，其余定点数、x64 JIT、16 线程 `mimalloc` 压测与钩子引擎测试照常执行。
+`eu4.exe` 路径参数可选；未提供时（例如 CI 环境中）自动跳过 PE 字节码校验，其余定点数、x64 JIT、16 线程 `mimalloc` 压测、钩子引擎及 `version.dll` 17 导出代理测试照常执行。
 
 ---
 
@@ -167,7 +177,7 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
   - `RefreshKnowledge`：安本纳尔实机逐位校验 **`46,708,565`** 对国家，误差数 **`0`**；
   - `AI CalcProvinceValue`：安本纳尔实机校验 **`3,638,253`** 次过滤省份（据此定位到动态殖民标志 `map_data[+0x228] & 0x08` 并改为实时读取）；
   - `CVariables` 与 x64 JIT：通过 200+ 组溢出、饱和及除零边界单测，并在实机双轨 `mode = verify` 验证中保持 **`0`** 误差。
-- **离线验证套件（`test_offline.exe`）**：覆盖全部 `35` 个内联入口字节、`4` 处中段补丁点、`45` 个虚表槽位、`ntdll` 保护层指令解码及 16 线程 80 万次 `mimalloc` 并发压力测试。
+- **离线验证套件（`test_offline.exe`）**：覆盖全部 `35` 个内联入口字节、`4` 处中段补丁点、`45` 个虚表槽位、`ntdll` 保护层指令解码、`version.dll` 全部 17 项导出及 `GetFileVersionInfoSizeW` 实时转发验证，以及 16 线程 80 万次 `mimalloc` 并发压力测试。
 - **安全退出处理**：`DllMain(DLL_PROCESS_DETACH)` 区分进程终止（`lpvReserved != nullptr`）与动态卸载，在进程退出阶段仅执行日志落盘，不挂起或恢复退出中的线程。
 
 ---

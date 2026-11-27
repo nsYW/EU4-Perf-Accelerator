@@ -135,28 +135,38 @@ MEIOU & Taxes 3.0 runs a demographic and macroeconomic simulation in Paradox scr
 ### Steps
 1. Download `EU4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) (or from [`release/`](release/)).
 2. Extract into your EU4 installation directory (`<EU4_DIR>`, where `eu4.exe` lives):
-   - **Standard / English EU4 (no existing `version.dll` in `<EU4_DIR>`)**: Extract both `version.dll` (the bundled open-source proxy loader, [`src/loader/`](src/loader/)) and the `plugins/` folder directly into `<EU4_DIR>`.
-   - **Already using a `version.dll` plugin loader** (e.g., Chinese double-byte localization patch): **Keep your existing `version.dll`**, and copy only `plugins/eu4_perf_accel.dll` and `plugins/eu4_perf_accel.ini` into `<EU4_DIR>\plugins\`.
+   - **Standard / English EU4 (no existing `version.dll` in `<EU4_DIR>`)**: Extract both `version.dll` and the `plugins/` folder directly into `<EU4_DIR>`. The bundled `version.dll` is a minimal open-source proxy loader ([`src/loader/`](src/loader/)) that forwards all 17 Windows `System32\version.dll` APIs transparently and loads `<EU4_DIR>\plugins\*.dll` only when hosted inside `eu4.exe`.
+   - **Already using a `version.dll` plugin loader** (e.g., Chinese double-byte localization patch): **Keep your existing `version.dll` without overwriting it**, and copy only `plugins\eu4_perf_accel.dll` and `plugins\eu4_perf_accel.ini` into `<EU4_DIR>\plugins\`.
+
+   Expected layout:
+   ```text
+   <EU4_DIR>/
+   ├── eu4.exe
+   ├── version.dll                 (bundled loader, or your existing localization loader)
+   └── plugins/
+       ├── eu4_perf_accel.dll
+       └── eu4_perf_accel.ini
+   ```
 3. Launch EU4 normally. Default `profile = auto` automatically selects `universal` or `mt30` based on the active Paradox Launcher playset. Startup diagnostics are written to `plugins\eu4_perf_accel.log`; set `log_bench = 1` in `eu4_perf_accel.ini` to enable per-day timing logs.
 
 ---
 
 ## Building from Source
 
-Requires Windows x64 and **Visual Studio 2019 / 2022 / 2026 C++ Build Tools (MSVC x64)**:
+Requires Windows x64 and **Visual Studio 2019 / 2022 / 2026 C++ Build Tools (MSVC x64 + MASM `ml64`)**:
 
 ```bat
 cd src
 build.bat
 ```
 
-`build.bat` locates Visual Studio via `vswhere.exe` (or uses an active x64 Native Tools prompt), compiles `mimalloc v2.1.9`, and builds `src\build\eu4_perf_accel.dll` and `src\build\test_offline.exe` with `/O2 /W4` (zero warnings).
+`build.bat` locates Visual Studio via `vswhere.exe` (or uses an active x64 Native Tools prompt), compiles `mimalloc v2.1.9`, and builds `src\build\eu4_perf_accel.dll`, `src\build\version.dll`, and `src\build\test_offline.exe` with `/O2 /W4` (zero warnings).
 
 Run the offline verification suite:
 ```bat
 src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
 ```
-The `eu4.exe` path is optional; when omitted (e.g., in GitHub Actions), PE byte checks are skipped while fixed-point, x64 JIT, 16-thread `mimalloc`, and hook engine tests execute normally.
+The `eu4.exe` path is optional; when omitted (e.g., in GitHub Actions), PE byte checks are skipped while fixed-point, x64 JIT, 16-thread `mimalloc`, hook engine, and `version.dll` proxy export tests execute normally.
 
 ---
 
@@ -166,7 +176,7 @@ The `eu4.exe` path is optional; when omitted (e.g., in GitHub Actions), PE byte 
   - `RefreshKnowledge`: **`46,708,565`** country pairs checked live in Anbennar → **`0 mismatches`**.
   - `AI CalcProvinceValue`: **`3,638,253`** skipped-province checks live in Anbennar (identified dynamic colonization bit `map_data[+0x228] & 0x08` and switched it to live evaluation).
   - `CVariables` & x64 JIT: Verified across 200+ overflow, saturation, and divide-by-zero unit tests plus dual-track `mode = verify` live runs (`0 mismatches`).
-- **Offline Self-Test (`test_offline.exe`)**: Validates all `35` inline prologues, `4` mid-function patch sites, `45` VTable slots, `ntdll` shield instruction decoding, and an 800,000-op 16-thread `mimalloc` concurrency stress test.
+- **Offline Self-Test (`test_offline.exe`)**: Validates all `35` inline prologues, `4` mid-function patch sites, `45` VTable slots, `ntdll` shield instruction decoding, all `17` `version.dll` proxy exports with live `GetFileVersionInfoSizeW` forwarding, and an 800,000-op 16-thread `mimalloc` concurrency stress test.
 - **Process Exit Safety**: `DllMain(DLL_PROCESS_DETACH)` checks `lpvReserved != nullptr` so process termination flushes reports without suspending exiting threads.
 
 ---
