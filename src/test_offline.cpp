@@ -546,5 +546,43 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Live VTable Atomic Hook (0B .text) + Live 5-Byte Near-Jump Hook + Clean Restore verified!\n");
+
+    wchar_t exe_dir[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
+    if (wchar_t* sl = wcsrchr(exe_dir, L'\\')) *(sl + 1) = L'\0';
+    wchar_t proxy_path[MAX_PATH] = {};
+    swprintf_s(proxy_path, L"%sversion.dll", exe_dir);
+    if (GetFileAttributesW(proxy_path) != INVALID_FILE_ATTRIBUTES) {
+        HMODULE hProxy = LoadLibraryW(proxy_path);
+        if (!hProxy) {
+            printf("[FAIL] Failed to load built version.dll proxy!\n");
+            return 1;
+        }
+        static const char* kVerExports[17] = {
+            "GetFileVersionInfoA", "GetFileVersionInfoByHandle", "GetFileVersionInfoExA",
+            "GetFileVersionInfoExW", "GetFileVersionInfoSizeA", "GetFileVersionInfoSizeExA",
+            "GetFileVersionInfoSizeExW", "GetFileVersionInfoSizeW", "GetFileVersionInfoW",
+            "VerFindFileA", "VerFindFileW", "VerInstallFileA", "VerInstallFileW",
+            "VerLanguageNameA", "VerLanguageNameW", "VerQueryValueA", "VerQueryValueW"
+        };
+        for (const char* nm : kVerExports) {
+            if (!GetProcAddress(hProxy, nm)) {
+                printf("[FAIL] version.dll proxy missing export %s!\n", nm);
+                FreeLibrary(hProxy);
+                return 1;
+            }
+        }
+        using FnGetVerSizeW = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+        auto fn_sz = reinterpret_cast<FnGetVerSizeW>(GetProcAddress(hProxy, "GetFileVersionInfoSizeW"));
+        DWORD dummy = 0;
+        DWORD vsz = fn_sz(L"kernel32.dll", &dummy);
+        FreeLibrary(hProxy);
+        if (vsz == 0) {
+            printf("[FAIL] version.dll proxy GetFileVersionInfoSizeW(kernel32.dll) returned 0!\n");
+            return 1;
+        }
+        printf("[PASS] Open-source version.dll proxy verified (all 17 exports + live GetFileVersionInfoSizeW=%lu B)!\n",
+               static_cast<unsigned long>(vsz));
+    }
     return 0;
 }

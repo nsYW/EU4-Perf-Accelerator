@@ -55,7 +55,7 @@ cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 /LD ^
     /link /DLL /NOIMPLIB /NOEXP advapi32.lib psapi.lib shell32.lib
 if errorlevel 1 (popd & exit /b 1)
 
-echo [2/2] Compiling test_offline.exe ...
+echo [2/3] Compiling test_offline.exe ...
 cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 ^
     /I"." ^
     /I"third_party\mimalloc\include" ^
@@ -70,6 +70,17 @@ cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 ^
     /link advapi32.lib psapi.lib shell32.lib
 if errorlevel 1 (popd & exit /b 1)
 
+echo [3/3] Compiling version.dll (open-source plugin loader) ...
+ml64 /nologo /c /Fo"build\version_thunks.obj" "loader\version_thunks.asm"
+if errorlevel 1 (popd & exit /b 1)
+cl /nologo /O2 /W4 /utf-8 /MT /LD ^
+    "loader\version_proxy.cpp" ^
+    "build\version_thunks.obj" ^
+    /Fe:"build\version.dll" ^
+    /Fo:"build\\" ^
+    /link /DLL /NOIMPLIB /NOEXP /DEF:"loader\version_proxy.def" kernel32.lib
+if errorlevel 1 (popd & exit /b 1)
+
 popd
-echo [DONE] Built build\eu4_perf_accel.dll and build\test_offline.exe
+echo [DONE] Built build\eu4_perf_accel.dll, build\version.dll, and build\test_offline.exe
 endlocal

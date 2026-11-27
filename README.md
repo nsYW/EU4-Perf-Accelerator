@@ -131,12 +131,13 @@ MEIOU & Taxes 3.0 runs a demographic and macroeconomic simulation in Paradox scr
 
 ### Requirements
 - **Europa Universalis IV `1.37.5.0 Inca` (Steam Windows x64)**. On any other executable version, startup prologue/VTable/IAT signature checks abort cleanly without modifying memory.
-- A standard EU4 plugin loader (e.g., `dinput8.dll` or `version.dll` loading `*.dll` from `<EU4_DIR>\plugins\`).
 
 ### Steps
-1. Download `eu4_perf_accel.dll` and `eu4_perf_accel.ini` from [`release/`](release/), the latest [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases), or [GitHub Actions](https://github.com/nsYW/EU4-Perf-Accelerator/actions).
-2. Place both files into `<EU4_DIR>\plugins\`. Default `profile = auto` automatically selects `universal` or `mt30` based on the active Paradox Launcher playset.
-3. Launch EU4 normally. Startup diagnostics are written to `eu4_perf_accel.log` in the same folder; set `log_bench = 1` to enable per-day timing logs.
+1. Download `EU4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) (or from [`release/`](release/)).
+2. Extract into your EU4 installation directory (`<EU4_DIR>`, where `eu4.exe` lives):
+   - **Standard / English EU4 (no existing `version.dll` in `<EU4_DIR>`)**: Extract both `version.dll` (the bundled open-source proxy loader, [`src/loader/`](src/loader/)) and the `plugins/` folder directly into `<EU4_DIR>`.
+   - **Already using a `version.dll` plugin loader** (e.g., Chinese double-byte localization patch): **Keep your existing `version.dll`**, and copy only `plugins/eu4_perf_accel.dll` and `plugins/eu4_perf_accel.ini` into `<EU4_DIR>\plugins\`.
+3. Launch EU4 normally. Default `profile = auto` automatically selects `universal` or `mt30` based on the active Paradox Launcher playset. Startup diagnostics are written to `plugins\eu4_perf_accel.log`; set `log_bench = 1` in `eu4_perf_accel.ini` to enable per-day timing logs.
 
 ---
 

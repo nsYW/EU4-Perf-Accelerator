@@ -132,12 +132,13 @@ M&T 3.0 借助 EU4 脚本系统构建了完整的人口、阶级与经济模拟�
 
 ### 环境要求
 - **Europa Universalis IV `1.37.5.0 Inca`（Steam Windows x64）**。若加载于其他版本，启动时的指令头 / 虚表 / IAT 校验将自动中止并安全退出，不修改任何内存。
-- 需要常规 EU4 DLL 插件加载器（例如自动加载 `<EU4 游戏根目录>\plugins\*.dll` 的 `dinput8.dll` 或 `version.dll` 引导器）。
 
 ### 部署步骤
-1. 从 [`release/`](release/)、最新 [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) 或 [GitHub Actions](https://github.com/nsYW/EU4-Perf-Accelerator/actions) 获取 `eu4_perf_accel.dll` 与 `eu4_perf_accel.ini`。
-2. 将两个文件放入 `<EU4 游戏根目录>\plugins\`。默认 `profile = auto` 会在每次启动时根据当前播放集自动匹配 `universal` 或 `mt30` 模式。
-3. 正常启动游戏。运行日志输出在同目录 `eu4_perf_accel.log` 中；如需记录每日耗时，将配置项 `log_bench` 改为 `1` 即可。
+1. 从最新 [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) 下载 `EU4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
+2. 按你的游戏环境二选一解压至 `<EU4 游戏根目录>`（含 `eu4.exe` 的目录）：
+   - **未装过插件引导器（纯英文原版 / 无 `version.dll`）**：将压缩包内的 `version.dll`（内置开源代理加载器，源码见 [`src/loader/`](src/loader/)）与 `plugins\` 文件夹一起解压到 `<EU4 游戏根目录>`，开箱即用。
+   - **已装双字节汉化补丁（根目录已有 `version.dll`）**：**保留原有的 `version.dll` 不要覆盖**，仅将 `plugins\eu4_perf_accel.dll` 和 `plugins\eu4_perf_accel.ini` 复制进 `<EU4 游戏根目录>\plugins\` 即可。
+3. 正常启动游戏。默认 `profile = auto` 会在每次启动时根据当前播放集自动匹配 `universal` 或 `mt30` 模式；运行日志输出在 `plugins\eu4_perf_accel.log`，如需记录每日耗时，将 `eu4_perf_accel.ini` 中的 `log_bench` 改为 `1` 即可。
 
 ---
 
