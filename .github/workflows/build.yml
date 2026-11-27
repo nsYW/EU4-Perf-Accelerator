@@ -39,12 +39,9 @@ jobs:
         shell: pwsh
         run: |
           $stage = "dist\EU4-Perf-Accelerator"
-          New-Item -ItemType Directory -Force "$stage\presets" | Out-Null
+          New-Item -ItemType Directory -Force "$stage" | Out-Null
           Copy-Item "src\build\eu4_perf_accel.dll"              "$stage\eu4_perf_accel.dll"
-          Copy-Item "presets\eu4_perf_accel_auto.ini"           "$stage\eu4_perf_accel.ini"
-          Copy-Item "presets\eu4_perf_accel_auto.ini"           "$stage\presets\"
-          Copy-Item "presets\eu4_perf_accel_universal.ini"      "$stage\presets\"
-          Copy-Item "presets\eu4_perf_accel_mt30.ini"           "$stage\presets\"
+          Copy-Item "release\eu4_perf_accel.ini"                "$stage\eu4_perf_accel.ini"
           Copy-Item "README.md","README_CN.md","LICENSE"        "$stage\"
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\EU4-Perf-Accelerator-win64.zip" -Force
           Get-Item "dist\EU4-Perf-Accelerator-win64.zip","src\build\eu4_perf_accel.dll" | Format-Table Name,Length

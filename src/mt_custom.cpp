@@ -960,7 +960,7 @@ void WriteMtCustomStats() {
     uint64_t skf = g_provs_skipped_flag;
     uint64_t tot_logical = av + sc;
     double pct = tot_logical ? (100.0 * static_cast<double>(av + skv + skf) / static_cast<double>(tot_logical)) : 0.0;
-    fprintf(f, "=== Layer 2 (mt_custom v8.0) Inverted Index & Loop Stats ===\n");
+    fprintf(f, "=== Layer 2 (mt_custom v1.0) Inverted Index & Loop Stats ===\n");
     fprintf(f, "every_province calls       : %llu (fast: %llu, O(K) bitset-indexed: %llu)\n",
             static_cast<unsigned long long>(g_every_prov_calls),
             static_cast<unsigned long long>(g_every_prov_fast_calls),

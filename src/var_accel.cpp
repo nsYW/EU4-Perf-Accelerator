@@ -3589,7 +3589,7 @@ void WriteAccelSummary() {
 
     auto hs = perf_hook::GetHookStats();
     fprintf(f, "================================================================================\n");
-    fprintf(f, "  EU4 1.37.5.0 v11.0 (%s) Benchmark Summary\n",
+    fprintf(f, "  EU4 1.37.5.0 v1.0 (%s) Benchmark Summary\n",
             g_cfg.verify_mode ? "DUAL-TRACK VERIFY" : "UNIVERSAL NATIVE ALGO + MIMALLOC + MOD-BATCH + O(K) BITSET + TIERED JIT");
     fprintf(f, "================================================================================\n");
     fprintf(f, "Total Days          : %llu\n", static_cast<unsigned long long>(g_bench.days));
@@ -3660,7 +3660,7 @@ void WriteAccelSummary() {
     fprintf(f, "  5-Byte Near Inline   : %zu (fallback 14B: %zu, total .text patched: %zu bytes)\n",
             hs.inline_near5_hooks, hs.inline_abs14_hooks, hs.total_text_bytes_patched);
 
-    fprintf(f, "\nLayer 1 (Universal Clausewitz v11.0) Stats:\n");
+    fprintf(f, "\nLayer 1 (Universal Clausewitz v1.0) Stats:\n");
     fprintf(f, "  Interned Var Names   : %u\n", g_next_var_id.load() - 1);
     fprintf(f, "  Native Imports       : %llu\n", static_cast<unsigned long long>(g_import_count.load()));
     fprintf(f, "  Fast SaveLoad Vars   : %llu\n", static_cast<unsigned long long>(g_fast_readmember_cnt));
@@ -3714,7 +3714,7 @@ void WriteAccelSummary() {
             static_cast<unsigned long long>(g_trigs_compiled.load()),
             static_cast<unsigned long long>(g_trigs_fused_executed),
             static_cast<unsigned long long>(g_trig_jit_calls));
-    fprintf(f, "  v9.0 Universal Accel : events=%llu (dlc/const_skips=%llu) | fast_if_false=%llu | fast_nat_trigs=%llu (wrap_flat=%llu, dlc_fold=%llu, scope_sw=%llu)\n",
+    fprintf(f, "  Event/Trig Accel     : events=%llu (dlc/const_skips=%llu) | fast_if_false=%llu | fast_nat_trigs=%llu (wrap_flat=%llu, dlc_fold=%llu, scope_sw=%llu)\n",
             static_cast<unsigned long long>(g_fast_event_can_trig),
             static_cast<unsigned long long>(g_fast_event_dlc_skips),
             static_cast<unsigned long long>(g_fast_if_early_false),
@@ -3728,7 +3728,7 @@ void WriteAccelSummary() {
     {
         auto rks = eu4_rk::GetRkStats();
         if (rks.rk_active || rks.truce_active || rks.rel_noop_active || rks.ai_pv_active) {
-            fprintf(f, "  v11.0 Native Algo    : RK=%d(%s,outer=%d) Truce=%d RelNoop=%d AiPV=%d | rk_calls=%llu (fast=%llu, out=%llu, fbk=%llu) rk_tot=%.1fms (prep=%.1fms) relig_rb=%llu | map=%u (%u land), %u rev_edges\n",
+            fprintf(f, "  Native Algo          : RK=%d(%s,outer=%d) Truce=%d RelNoop=%d AiPV=%d | rk_calls=%llu (fast=%llu, out=%llu, fbk=%llu) rk_tot=%.1fms (prep=%.1fms) relig_rb=%llu | map=%u (%u land), %u rev_edges\n",
                     rks.rk_active ? 1 : 0, rks.verify_mode ? "VERIFY" : "ACCEL",
                     rks.rk_outer_active ? 1 : 0,
                     rks.truce_active ? 1 : 0,
@@ -3742,7 +3742,7 @@ void WriteAccelSummary() {
                     static_cast<unsigned long long>(rks.relig_rebuilds),
                     rks.static_provs, rks.static_valid_land, rks.static_rev_edges);
             if (rks.ai_pv_active) {
-                fprintf(f, "  v11.0 AI CalcProvVal : calls=%llu (ctry_skip=%llu, harm=%llu) tot=%.1fms | provs=%llu -> land=%llu -> disc=%llu -> nonzero=%llu\n",
+                fprintf(f, "  AI CalcProvVal       : calls=%llu (ctry_skip=%llu, harm=%llu) tot=%.1fms | provs=%llu -> land=%llu -> disc=%llu -> nonzero=%llu\n",
                         static_cast<unsigned long long>(rks.pv_calls),
                         static_cast<unsigned long long>(rks.pv_early_ctry_skips),
                         static_cast<unsigned long long>(rks.pv_harm_calls),
@@ -3753,7 +3753,7 @@ void WriteAccelSummary() {
                         static_cast<unsigned long long>(rks.pv_nonzero));
             }
             if (rks.verify_mode) {
-                fprintf(f, "  v11.0 ShadowVerify   : rk_pairs=%llu (MISMATCHES=%llu) | ai_pv_checked=%llu (MISMATCHES=%llu)\n",
+                fprintf(f, "  ShadowVerify         : rk_pairs=%llu (MISMATCHES=%llu) | ai_pv_checked=%llu (MISMATCHES=%llu)\n",
                         static_cast<unsigned long long>(rks.verified_pairs),
                         static_cast<unsigned long long>(rks.verify_mismatches),
                         static_cast<unsigned long long>(rks.pv_verified),
@@ -4014,7 +4014,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
     }
 
     char hdr[440];
-    sprintf_s(hdr, "=== eu4_perf_accel v11.0 Universal Engine Accelerator (%s, vars=%d, rk=%d(v=%d), truce=%d, relnoop=%d, aipv=%d, mimalloc=%d, evt=%d, ir=%d, jit=%d) ===",
+    sprintf_s(hdr, "=== eu4_perf_accel v1.0 Universal Engine Accelerator (%s, vars=%d, rk=%d(v=%d), truce=%d, relnoop=%d, aipv=%d, mimalloc=%d, evt=%d, ir=%d, jit=%d) ===",
               cfg.verify_mode ? "VERIFY" : "ACCEL", cfg.fast_variables ? 1 : 0,
               cfg.fast_refresh_knowledge ? 1 : 0, cfg.verify_rk ? 1 : 0,
               cfg.fast_truce_check ? 1 : 0, cfg.fast_rel_noop ? 1 : 0, cfg.fast_ai_prov_val ? 1 : 0,
@@ -4188,7 +4188,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
 
     auto hs = perf_hook::GetHookStats();
     char sbuf[256];
-    sprintf_s(sbuf, "Layer 0+1 Ready (v11.0): %zu Pure VTable hooks (0B .text) + %zu 5B Near hooks (%zu total .text bytes)!",
+    sprintf_s(sbuf, "Layer 0+1 Ready (v1.0): %zu Pure VTable hooks (0B .text) + %zu 5B Near hooks (%zu total .text bytes)!",
               hs.vtable_hooks, hs.inline_near5_hooks, hs.total_text_bytes_patched);
     LogLine(g_cfg.log_path, sbuf);
     return ok;

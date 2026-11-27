@@ -310,7 +310,7 @@ bool EnsureStaticMap(uintptr_t gs) {
     g_static_built = true;
 
     char buf[240];
-    sprintf_s(buf, "[NativeAlgo v11.0] Static map built: %d provs (%zu valid land, max_pid=%d), %zu rev-edges, %u colonial provs",
+    sprintf_s(buf, "[NativeAlgo v1.0] Static map built: %d provs (%zu valid land, max_pid=%d), %zu rev-edges, %u colonial provs",
               pv_cnt, g_valid_land_idx.size(), g_max_pid - 1, g_rev_adj_dst.size(), g_total_col_provs);
     AppendLog(buf);
     return true;
@@ -1422,12 +1422,12 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
             g_rk_installed = (h1 && h4);
             ok &= g_rk_installed;
             char buf[220];
-            sprintf_s(buf, "  [v11.0 A1] RefreshKnowledge O(P_own) (%s, outer_skip=%d): %s",
+            sprintf_s(buf, "  [A1] RefreshKnowledge O(P_own) (%s, outer_skip=%d): %s",
                       cfg.verify_rk ? "SHADOW_VERIFY" : "FAST_ACCEL", g_rk_outer_installed ? 1 : 0,
                       g_rk_installed ? "OK" : "FAILED");
             AppendLog(buf);
         } else {
-            AppendLog("  [v11.0 A1] RefreshKnowledge prologue/mid-site mismatch — skipped!");
+            AppendLog("  [A1] RefreshKnowledge prologue/mid-site mismatch — skipped!");
             ok = false;
         }
     }
@@ -1444,11 +1444,11 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
             }
             ok &= g_truce_installed;
             char buf[180];
-            sprintf_s(buf, "  [v10.0 A2] CRelation::UpdateTruce 40B Leaf Fast-Path: %s",
+            sprintf_s(buf, "  [A2] CRelation::UpdateTruce 40B Leaf Fast-Path: %s",
                       g_truce_installed ? "OK" : "FAILED");
             AppendLog(buf);
         } else {
-            AppendLog("  [v10.0 A2] CRelation::UpdateTruce prologue mismatch — skipped!");
+            AppendLog("  [A2] CRelation::UpdateTruce prologue mismatch — skipped!");
             ok = false;
         }
     }
@@ -1482,7 +1482,7 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
         g_rel_noop_installed = (ok1 && ok2 && ok3);
         ok &= g_rel_noop_installed;
         char buf[220];
-        sprintf_s(buf, "  [v11.0 N2] Pure Leaf No-Op Fast-Paths (A758C0=%d A6BCF0=%d 35A470=%d): %s",
+        sprintf_s(buf, "  [N2] Pure Leaf No-Op Fast-Paths (A758C0=%d A6BCF0=%d 35A470=%d): %s",
                   ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, g_rel_noop_installed ? "OK" : "FAILED");
         AppendLog(buf);
     }
@@ -1510,11 +1510,11 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
             g_ai_pv_installed = (hpv && g_harm_stub_installed);
             ok &= g_ai_pv_installed;
             char buf[220];
-            sprintf_s(buf, "  [v11.0 N1] AI CalcProvinceValue Prefilter + O(1) Harmonize (%s): %s",
+            sprintf_s(buf, "  [N1] AI CalcProvinceValue Prefilter + O(1) Harmonize (%s): %s",
                       cfg.verify_rk ? "SHADOW_VERIFY" : "FAST_ACCEL", g_ai_pv_installed ? "OK" : "FAILED");
             AppendLog(buf);
         } else {
-            AppendLog("  [v11.0 N1] AI CalcProvinceValue prologue/harm-site mismatch — skipped!");
+            AppendLog("  [N1] AI CalcProvinceValue prologue/harm-site mismatch — skipped!");
             ok = false;
         }
     }

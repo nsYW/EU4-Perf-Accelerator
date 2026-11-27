@@ -454,11 +454,11 @@ int main(int argc, char** argv) {
             !RvaToFileOffset(pe, eu4::RVA_RK_InnerLoopStart, off1) || memcmp(pe.data() + off1, kMidStart, 8) != 0 ||
             !RvaToFileOffset(pe, eu4::RVA_RK_InnerLoopEnd, off2) || memcmp(pe.data() + off2, kMidEnd, 8) != 0 ||
             !RvaToFileOffset(pe, eu4::RVA_AI_HarmLoopStart, off3) || memcmp(pe.data() + off3, kHarmLoop, 11) != 0) {
-            printf("[FAIL] v11.0 mid-function patch bytes mismatch!\n");
+            printf("[FAIL] mid-function patch bytes mismatch!\n");
             return 1;
         }
     }
-    printf("[PASS] Verified all %d minimal near-jump inline prologues + 4 v11.0 mid-sites in eu4.exe!\n", inline_ok);
+    printf("[PASS] Verified all %d minimal near-jump inline prologues + 4 mid-sites in eu4.exe!\n", inline_ok);
 
     const eu4::VTableHookSpec* v_specs[] = {
         &eu4::kVHookSetVarEff, &eu4::kVHookChangeVarEff, &eu4::kVHookSubVarEff,

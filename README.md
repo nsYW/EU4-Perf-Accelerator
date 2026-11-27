@@ -18,7 +18,7 @@ It targets algorithmic and memory-allocation bottlenecks inside the Clausewitz e
 
 ## Benchmark Results
 
-All measurements were recorded at Speed 5 on the same machine using `QueryPerformanceCounter` at `CGameState::DailyUpdate`, comparing unaccelerated EU4 against v11.0 day by day:
+All measurements were recorded at Speed 5 on the same machine using `QueryPerformanceCounter` at `CGameState::DailyUpdate`, comparing unaccelerated EU4 against v1.0 day by day:
 
 | Mod / Target | Auto Profile | 10-Year Total | Speedup | Monthly Day-2 Tick | Key Improvements |
 |---|---|---:|---:|---:|---|
@@ -30,9 +30,9 @@ All measurements were recorded at Speed 5 on the same machine using `QueryPerfor
 <details>
 <summary>Measurement methodology</summary>
 
-- **M&T 3.0**: Full 10-year (`3,710` days) paired live benchmark. The script/JIT/`mimalloc` stack alone measured `578.6s → 359.4s` (`1.61×`); combined with v11.0 native C++ fixes, total runtime drops to `330.2s` (`1.75×`).
-- **Anbennar**: Full 5.17-year (`1,887` days, `1444-11-12` to `1450-01-12`) paired v11.0 live run directly measured (`159.36s → 142.11s`, **1.121×**, `-17.25s`; Month-2 `465.1ms → 333.9ms` = **1.393×**; Normal days `52.3ms → 47.4ms` = **1.104×**). The 10-year chart plots directly measured values for years 1–5.17 and maps the measured day-category ratios onto years 5–10 of the 10-year baseline (`3,712` days).
-- **Voltaire's Nightmare & Vanilla**: Full 10-year unaccelerated baselines (`3,700+` days each) directly measured; accelerated curves apply the measured v11.0 native day-category ratios.
+- **M&T 3.0**: Full 10-year (`3,710` days) paired live benchmark. The script/JIT/`mimalloc` stack alone measured `578.6s → 359.4s` (`1.61×`); combined with v1.0 native C++ fixes, total runtime drops to `330.2s` (`1.75×`).
+- **Anbennar**: Full 5.17-year (`1,887` days, `1444-11-12` to `1450-01-12`) paired v1.0 live run directly measured (`159.36s → 142.11s`, **1.121×**, `-17.25s`; Month-2 `465.1ms → 333.9ms` = **1.393×**; Normal days `52.3ms → 47.4ms` = **1.104×**). The 10-year chart plots directly measured values for years 1–5.17 and maps the measured day-category ratios onto years 5–10 of the 10-year baseline (`3,712` days).
+- **Voltaire's Nightmare & Vanilla**: Full 10-year unaccelerated baselines (`3,700+` days each) directly measured; accelerated curves apply the measured v1.0 native day-category ratios.
 
 </details>
 
@@ -54,7 +54,7 @@ All measurements were recorded at Speed 5 on the same machine using `QueryPerfor
 
 Performance bottlenecks differ sharply across EU4 mod ecosystems. M&T 3.0 spends the majority of its annual spike time inside script variable trees, full-map province loops, and modifier recalculations; by contrast, Vanilla, Anbennar, and Voltaire's Nightmare spend over 90% of CPU time inside native C++ engine routines, where script interception overhead outweighs script savings.
 
-v11.0 defaults to `profile = auto` ([`src/mod_detect.cpp`](src/mod_detect.cpp)), resolving the active profile at startup (`< 2 ms`, prior to installing any hooks):
+v1.0 defaults to `profile = auto` ([`src/mod_detect.cpp`](src/mod_detect.cpp)), resolving the active profile at startup (`< 2 ms`, prior to installing any hooks):
 
 1. Locates the EU4 user directory (respecting `userdir.txt` when present, otherwise standard `Documents\Paradox Interactive\Europa Universalis IV`) and merges enabled mods from `dlc_load.json` and `-mod=` command-line flags.
 2. Performs a metadata-only directory scan (`FindFirstFileW`, without reading file contents) of `<mod>\common\scripted_effects\*.txt` for each enabled `.mod` descriptor.
@@ -136,7 +136,7 @@ MEIOU & Taxes 3.0 runs a demographic and macroeconomic simulation in Paradox scr
 ### Steps
 1. Download `eu4_perf_accel.dll` and `eu4_perf_accel.ini` from [`release/`](release/), the latest [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases), or [GitHub Actions](https://github.com/nsYW/EU4-Perf-Accelerator/actions).
 2. Place both files into `<EU4_DIR>\plugins\`. Default `profile = auto` automatically selects `universal` or `mt30` based on the active Paradox Launcher playset.
-3. Launch EU4 normally. Startup diagnostics are written to `eu4_perf_accel.log` in the same folder; set `log_bench = 1` to enable per-day timing logs (manual override presets are available in [`presets/`](presets/)).
+3. Launch EU4 normally. Startup diagnostics are written to `eu4_perf_accel.log` in the same folder; set `log_bench = 1` to enable per-day timing logs.
 
 ---
 
