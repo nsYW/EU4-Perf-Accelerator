@@ -61,7 +61,6 @@ void InitPlugin(HMODULE hMod) {
         bool is_verify = (_stricmp(mode_str, "verify") == 0);
         g_run_mode = is_verify ? RunMode::Verify : RunMode::Accel;
 
-        // Smart profile selector: auto (default) | universal | mt30 | custom
         char profile_str[32] = {};
         GetPrivateProfileStringA("general", "profile", "auto", profile_str, sizeof(profile_str), ini);
 
@@ -81,7 +80,7 @@ void InitPlugin(HMODULE hMod) {
                 enable_heavy_script = false;
                 chosen_label = "UNIVERSAL_NATIVE (forced)";
             } else {
-                // profile = auto: inspect enabled mods in <2 ms!
+
                 det = eu4_detect::DetectActiveModProfile(exe_dir);
                 enable_heavy_script = det.is_heavy_script;
                 chosen_label = enable_heavy_script ? "MT30 (auto-detected)" : "UNIVERSAL_NATIVE (auto-detected)";
@@ -127,7 +126,6 @@ void InitPlugin(HMODULE hMod) {
             acfg.fast_native_triggers = enable_heavy_script;
         }
 
-        // Native C++ algorithmic fixes are beneficial across ALL mods & Vanilla!
         acfg.fast_refresh_knowledge = (GetPrivateProfileIntA("universal", "fast_refresh_knowledge", 1, ini) != 0);
         acfg.fast_truce_check       = (GetPrivateProfileIntA("universal", "fast_truce_check", 1, ini) != 0);
         acfg.fast_rel_noop          = (GetPrivateProfileIntA("universal", "fast_rel_noop", 1, ini) != 0);
@@ -195,13 +193,14 @@ void ShutdownPlugin(bool process_terminating) {
     g_initialized = false;
 }
 
-} // namespace
+}
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
         InitPlugin(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        // When lpvReserved != nullptr, the process is terminating; flush logs only without suspending threads.
         ShutdownPlugin(lpvReserved != nullptr);
     }
     return TRUE;

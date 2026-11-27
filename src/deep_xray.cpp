@@ -26,7 +26,6 @@ char g_log_path[512] = {};
 std::atomic<uint32_t> g_sim_tid{0};
 std::atomic<uint8_t>  g_cur_phase{PHASE_STARTUP};
 
-// Exact QPC-calibrated TSC conversion
 int64_t  g_calib_qpc = 0;
 uint64_t g_calib_tsc = 0;
 int64_t  g_startup_qpc0 = 0;
@@ -58,7 +57,6 @@ const char* kCmkNames[CMK_COUNT] = {
     "Other", "estates:1278", "addMod:20214", "remMod:20135"
 };
 
-// Phase totals
 struct PhaseTotals {
     uint64_t days = 0;
     int64_t  daily_qpc = 0;
@@ -81,16 +79,14 @@ struct PhaseTotals {
 };
 PhaseTotals g_phase[PHASE_COUNT]{};
 
-// Nesting stack for exact exclusive self-time inside RunCompiledBlock
 constexpr int kMaxBlockDepth = 64;
 thread_local int      t_block_depth = 0;
 thread_local uint64_t t_child_tsc_stack[kMaxBlockDepth]{};
 
-// VTable breakdown tables (lock-free open-addressed hash table, 512 slots)
 constexpr uint32_t kVtblTableSz = 512;
 constexpr uint32_t kVtblMask = kVtblTableSz - 1;
 struct VtblEntry {
-    std::atomic<uintptr_t> key{0}; // vtbl_rva + 2
+    std::atomic<uintptr_t> key{0};
     uintptr_t vtbl_rva = 0;
     uint64_t  calls = 0;
     uint64_t  total_tsc = 0;
@@ -136,7 +132,6 @@ void RecordVtblStat(VtblEntry* tbl, uintptr_t vtbl_rva, uint64_t dt_tsc, SimPhas
     }
 }
 
-// Estate flush & return-address forensics
 constexpr uint32_t kFlushTblSz = 128;
 struct EstateFlushEntry {
     std::atomic<uintptr_t> key{0};
@@ -159,7 +154,6 @@ struct EstateRetEntry {
 };
 EstateRetEntry g_estate_ret_tbl[kRetTblSz]{};
 
-// CountryCalcMod caller diagnostics (early-exit vs full-exec + owned province stats)
 struct CalcModDiag {
     std::atomic<uint64_t> total_calls{0};
     std::atomic<uint64_t> early_exit_calls{0};
@@ -169,13 +163,9 @@ struct CalcModDiag {
 CalcModDiag g_cm_diag[CMK_COUNT]{};
 thread_local CalcModKind t_cm_kind = CMK_OTHER;
 
-// Feb 1 flag spike forensics
 uint64_t g_feb1_flag_src[FSRC_COUNT]{};
 uint64_t g_feb1_prov_flag_cnt[8192]{};
 
-// ============================================================================
-// Engine Sub-Function Probe Table (23 verified 5-7B near-jump hooks!)
-// ============================================================================
 enum EngineProbeId : uint32_t {
     EP_Daily_759640_WarPeace = 0,
     EP_Daily_760250_GameState,
@@ -255,7 +245,7 @@ Fn8 g_orig_ep[EP_COUNT]{};
 struct ProbeStats {
     std::atomic<uint64_t> calls[PHASE_COUNT]{};
     std::atomic<uint64_t> tsc[PHASE_COUNT]{};
-    // For CalcMod internals: split by CalcModKind!
+
     std::atomic<uint64_t> cm_calls[CMK_COUNT]{};
     std::atomic<uint64_t> cm_tsc[CMK_COUNT]{};
 };
@@ -314,9 +304,6 @@ void* const kEpDetours[EP_COUNT] = {
     reinterpret_cast<void*>(&DetourEngineProbe<32>),
 };
 
-// ============================================================================
-// Zero-.text IAT Hook on KERNEL32!HeapAlloc & HeapFree (1-in-16 sampled TSC!)
-// ============================================================================
 constexpr uintptr_t kIatHeapAllocRva = 0x1B66570;
 constexpr uintptr_t kIatHeapFreeRva  = 0x1B663D0;
 
@@ -332,7 +319,7 @@ struct HeapPhaseStats {
     uint64_t alloc_sampled_tsc = 0;
     uint64_t free_calls = 0;
     uint64_t free_sampled_tsc = 0;
-    uint64_t size_buckets[6]{}; // <=32, <=64, <=128, <=256, <=1024, >1024
+    uint64_t size_buckets[6]{};
 };
 HeapPhaseStats g_heap_sim[PHASE_COUNT]{};
 std::atomic<uint64_t> g_heap_other_thread_allocs{0};
@@ -429,7 +416,7 @@ void DumpTopVtbls(FILE* f, const char* title, const VtblEntry* tbl, size_t max_r
     }
 }
 
-} // namespace
+}
 
 bool InitDeepXRay(uintptr_t eu4_base, const char* report_path, const char* log_path, double qpc_to_ms) {
     g_eu4_base = eu4_base;
@@ -442,7 +429,6 @@ bool InitDeepXRay(uintptr_t eu4_base, const char* report_path, const char* log_p
     g_startup_qpc0 = q0.QuadPart;
     g_startup_tsc0 = __rdtsc();
 
-    // Verify all 23 engine probe prologues before touching any byte
     for (uint32_t i = 0; i < EP_COUNT; ++i) {
         const auto& sp = kEngineSpecs[i];
         if (!perf_hook::CheckPrologue(eu4_base + sp.rva, sp.prologue, sp.len)) {
@@ -463,7 +449,6 @@ bool InitDeepXRay(uintptr_t eu4_base, const char* report_path, const char* log_p
         }
     }
 
-    // Install Zero-.text IAT hooks on KERNEL32!HeapAlloc & HeapFree (skip if Slab allocator owns Heap IAT!)
     if (!eu4_slab::GetSlabStats().active) {
         g_iat_alloc_hooked = SwapIatSlot(eu4_base + kIatHeapAllocRva,
                                          reinterpret_cast<void*>(&DetourHeapAlloc),
@@ -551,8 +536,7 @@ void OnBlockExit(uint64_t total_tsc, bool is_jit) {
         ++pt.vm_block_calls;
         pt.vm_block_self_tsc += self_tsc;
     }
-    // Note: if this block was nested inside an outer block's JitNativeChildCb,
-    // JitNativeChildCb ALREADY adds its own total_tsc to outer t_child_tsc_stack!
+
 }
 
 void RecordNativeChild(uintptr_t vtbl_rva, uint64_t dt_tsc, uint64_t ensure_tsc) {
@@ -731,7 +715,6 @@ void WriteDeepXRayReport() {
             tsc_ghz, g_startup_wall_ms);
     fprintf(f, "====================================================================================================\n\n");
 
-    // 1. Phase Overview & Script/JIT Exclusive Breakdown
     fprintf(f, "=== 1. PHASE-BY-PHASE SCRIPT vs JIT vs NATIVE CHILD BREAKDOWN (ms) ===\n");
     fprintf(f, "  %-9s %5s %9s | %9s %9s %9s %9s %9s %9s %9s\n",
             "Phase", "Days", "DailyMs", "JitSelfMs", "VmSelfMs", "NatChldMs", "EnsureMs", "NatTrigMs", "FbkChldMs", "LogTrigMs");
@@ -763,7 +746,6 @@ void WriteDeepXRayReport() {
                 static_cast<unsigned long long>(pt.logic_trig_jit_calls + pt.logic_trig_vm_calls));
     }
 
-    // 2. Engine Sub-Functions Breakdown (DailySub + MonthlySub + CalcMod)
     fprintf(f, "\n=== 2. NATIVE C++ ENGINE SUB-FUNCTIONS BY PHASE (ms) ===\n");
     fprintf(f, "  %-24s %9s | %8s %8s %8s %8s %8s %8s | %10s\n",
             "Function", "TotalMs", "Startup", "Jan2", "Feb1", "Month1", "Month2", "Normal", "TotalCalls");
@@ -782,7 +764,6 @@ void WriteDeepXRayReport() {
                 static_cast<unsigned long long>(tot_calls));
     }
 
-    // 3. CountryCalcMod 555us vs 36us Mystery Forensics
     fprintf(f, "\n=== 3. COUNTRYCALCMOD 555us vs 36us FORENSIC BREAKDOWN ===\n");
     fprintf(f, "  %-14s %9s %9s %9s %10s | %9s %9s %9s %9s %9s\n",
             "CallerKind", "Calls", "EarlyExit", "FullExec", "AvgOwned",
@@ -805,7 +786,6 @@ void WriteDeepXRayReport() {
                 TscToMs(g_ep_stats[EP_Estate_2F2B00_Post].cm_tsc[k].load()));
     }
 
-    // 4. Estate Recalc Return Addresses & Batch Flush Causes
     fprintf(f, "\n=== 4A. RECALC_ESTATE_MODIFIERS CALLER RETURN RVAs ===\n");
     fprintf(f, "  %-10s %10s %10s %10s\n", "RetRVA", "TotalCalls", "Coalesced", "Startup");
     for (uint32_t i = 0; i < kRetTblSz; ++i) {
@@ -840,12 +820,10 @@ void WriteDeepXRayReport() {
                 TscToMs(fsnaps[i].tsc));
     }
 
-    // 5. Top Native Child & Trigger VTables
     DumpTopVtbls(f, "=== 5A. TOP-25 JitNativeChildCb EFFECT VTABLES ===", g_native_child_tbl, 25);
     DumpTopVtbls(f, "=== 5B. TOP-25 JitNativeTrigCb TRIGGER VTABLES ===", g_native_trig_tbl, 25);
     DumpTopVtbls(f, "=== 5C. TOP-15 Compound/If FALLBACK EFFECT VTABLES ===", g_fallback_child_tbl, 15);
 
-    // 6. Feb 1 Flag Spike Forensics
     fprintf(f, "\n=== 6. FEB 1 FLAG CHECK SPIKE FORENSICS ===\n");
     fprintf(f, "  By Source: DetourProv=%llu | DetourCtry=%llu | JitProv=%llu | JitCtry=%llu | MtLoop=%llu\n",
             static_cast<unsigned long long>(g_feb1_flag_src[FSRC_DETOUR_PROV]),
@@ -866,7 +844,6 @@ void WriteDeepXRayReport() {
                 static_cast<unsigned long long>(top_flags[i].first));
     }
 
-    // 7. KERNEL32 HeapAlloc / HeapFree IAT Telemetry (Sim Thread)
     fprintf(f, "\n=== 7. SIM-THREAD KERNEL32 HeapAlloc / HeapFree (1-in-16 Sampled) ===\n");
     fprintf(f, "  %-9s %12s %9s | %12s %9s | %10s %10s %10s %10s %10s %10s\n",
             "Phase", "AllocCalls", "AllocMs", "FreeCalls", "FreeMs",
@@ -895,4 +872,4 @@ void WriteDeepXRayReport() {
     fclose(f);
 }
 
-} // namespace eu4_xray
+}

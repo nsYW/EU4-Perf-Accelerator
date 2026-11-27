@@ -10,16 +10,12 @@ namespace eu4_slab {
 
 namespace {
 
-// ============================================================================
-// EU4 1.37.5.0 Static CRT Heap & KERNEL32 IAT RVAs (Zero eu4.exe .text Modified!)
-// ============================================================================
-constexpr uintptr_t kRvaCrtHeap        = 0x233D850; // eu4.exe static CRT _crtheap (== GetProcessHeap())
+constexpr uintptr_t kRvaCrtHeap        = 0x233D850;
 constexpr uintptr_t kIatHeapFreeRva    = 0x1B663D0;
 constexpr uintptr_t kIatHeapAllocRva   = 0x1B66570;
 constexpr uintptr_t kIatHeapReAllocRva = 0x1B665B8;
 constexpr uintptr_t kIatHeapSizeRva    = 0x1B665C8;
 
-// Route ALL standard static-CRT allocations up to 16 MB to Microsoft mimalloc v2.1.9!
 constexpr size_t kMaxMimallocBytes = 16ULL * 1024 * 1024;
 
 uintptr_t g_eu4_base = 0;
@@ -27,7 +23,6 @@ std::atomic<HANDLE> g_crt_heap{nullptr};
 std::atomic<bool> g_accept_new{false};
 bool g_initialized = false;
 
-// Rare-event telemetry counters on separate cache lines (ZERO LOCK XADD on malloc/free hotpath!)
 alignas(64) std::atomic<uint64_t> g_passthrough_allocs{0};
 alignas(64) std::atomic<uint64_t> g_cross_dll_frees{0};
 uint64_t g_shielded_hooks = 0;
@@ -66,15 +61,6 @@ __forceinline size_t AlignReq16(size_t bytes) {
     return (bytes <= 16) ? 16 : ((bytes + 15ULL) & ~15ULL);
 }
 
-// ============================================================================
-// Process-Wide ntdll!Rtl*Heap Deallocation Shield (100% C0000374 Immunity!)
-//   Allocations ONLY come from eu4.exe's IAT HeapAlloc (_crtheap <= 16 MB).
-//   Deallocations/ReAlloc/Size from ANY DLL (game DLLs, Steam overlay, GPU
-//   drivers, dynamically LoadLibrary'd DLLs, ucrtbase, KERNELBASE, LocalFree)
-//   pass through ntdll!RtlFreeHeap/RtlReAllocateHeap/RtlSizeHeap — where a
-//   lock-free ~2ns mi_is_in_heap_region() check intercepts any mimalloc block
-//   before ntdll ever touches it!
-// ============================================================================
 BOOLEAN NTAPI DetourRtlFreeHeap(PVOID hHeap, ULONG flags, PVOID BaseAddress) {
     if (BaseAddress && mi_is_in_heap_region(BaseAddress)) {
         g_cross_dll_frees.fetch_add(1, std::memory_order_relaxed);
@@ -109,9 +95,6 @@ SIZE_T NTAPI DetourRtlSizeHeap(PVOID hHeap, ULONG flags, PVOID BaseAddress) {
     return g_orig_rtl_size_heap(hHeap, flags, BaseAddress);
 }
 
-// ============================================================================
-// EU4.exe KERNEL32 IAT Detours (0B eu4.exe .text modified, ZERO LOCK XADD!)
-// ============================================================================
 LPVOID WINAPI DetourHeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes) {
     constexpr DWORD kAllowedFlags = HEAP_ZERO_MEMORY | HEAP_NO_SERIALIZE;
     if (g_accept_new.load(std::memory_order_relaxed) &&
@@ -161,58 +144,51 @@ LPVOID WINAPI DetourHeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_
     return g_orig_heap_realloc(hHeap, dwFlags, lpMem, dwBytes);
 }
 
-// ============================================================================
-// Safe Relocation-Free x64 Prologue Length Decoder for ntdll Rtl*Heap Hooks
-//   Only accepts pure position-independent prologue instructions (NO RIP-rel,
-//   NO relative branches/calls). Safely refuses to patch if unknown bytes seen!
-// ============================================================================
+// Accept only position-independent prologue instructions (no RIP-relative operands or branches).
 size_t DecodeSafeX64InsnLen(const uint8_t* p) {
     size_t i = 0;
-    // Optional single REX prefix (0x40..0x4F)
+
     uint8_t rex = 0;
     if ((p[i] & 0xF0) == 0x40) {
         rex = p[i++];
     }
     uint8_t op = p[i++];
 
-    // PUSH r64 / POP r64 (50..5F)
     if ((op & 0xF0) == 0x50) return i;
-    // NOP (90)
+
     if (op == 0x90) return i;
 
-    // SUB/ADD/CMP r/m64, imm8 (83 /r ib) — only allow reg-direct mod==3 (e.g. sub rsp, 0x38)
     if (op == 0x83) {
         uint8_t modrm = p[i++];
         if ((modrm & 0xC0) == 0xC0) return i + 1;
         return 0;
     }
-    // SUB/ADD/CMP r/m64, imm32 (81 /r id) — only allow reg-direct mod==3 (e.g. sub rsp, 0xb0)
+
     if (op == 0x81) {
         uint8_t modrm = p[i++];
         if ((modrm & 0xC0) == 0xC0) return i + 4;
         return 0;
     }
 
-    // MOV / XOR / TEST / LEA (89, 8B, 31, 33, 85, 8D)
     if (op == 0x89 || op == 0x8B || op == 0x31 || op == 0x33 || op == 0x85 || op == 0x8D) {
         uint8_t modrm = p[i++];
         uint8_t mod = modrm >> 6;
         uint8_t rm  = modrm & 7;
-        if (mod == 3) return i; // reg, reg
-        if (mod == 0 && rm == 5) return 0; // RIP-relative! Refuse!
+        if (mod == 3) return i;
+        if (mod == 0 && rm == 5) return 0;
         if (rm == 4) {
-            // SIB byte present
+
             uint8_t sib = p[i++];
             uint8_t base = sib & 7;
-            if (mod == 0 && base == 5) return i + 4; // disp32 absolute
+            if (mod == 0 && base == 5) return i + 4;
         }
         if (mod == 0) return i;
-        if (mod == 1) return i + 1; // disp8 (e.g., mov [rsp+0x18], r8)
-        if (mod == 2) return i + 4; // disp32
+        if (mod == 1) return i + 1;
+        if (mod == 2) return i + 4;
     }
 
     (void)rex;
-    return 0; // Unknown / potentially position-dependent -> refuse safely!
+    return 0;
 }
 
 size_t ComputeSafePrologueLen(const uint8_t* fn, size_t min_bytes) {
@@ -254,7 +230,6 @@ bool InstallNtdllShieldHook(void* target_fn, void* detour_fn, void** out_orig) {
     g_ntdll_tramp_used = off + plen + 14;
     FlushInstructionCache(GetCurrentProcess(), tramp, plen + 14);
 
-    // Publish trampoline pointer BEFORE patching ntdll so concurrent callers never see null!
     *out_orig = tramp;
     MemoryBarrier();
 
@@ -301,7 +276,7 @@ void AppendLog(const char* path, const char* line) {
 
 void ConfigureMimalloc() {
     mi_process_init();
-    // Keep hot working set warm for 2 seconds before purging unused pages back to Windows OS!
+
     mi_option_set(mi_option_purge_delay, 2000);
     mi_option_set(mi_option_show_errors, 0);
     mi_option_set(mi_option_show_stats, 0);
@@ -309,7 +284,7 @@ void ConfigureMimalloc() {
     mi_option_set(mi_option_destroy_on_exit, 0);
 }
 
-} // namespace
+}
 
 bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
     if (g_initialized) return true;
@@ -317,8 +292,6 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
 
     ConfigureMimalloc();
 
-    // 1. Install process-wide ntdll!Rtl*Heap deallocation shield FIRST!
-    //    If ANY of the 3 hooks cannot safely match the OS build's prologue, abort safely -> native heap!
     HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
     if (!hNtdll) {
         AppendLog(log_path, "[mimalloc] ntdll.dll not found — fallback to native heap");
@@ -328,6 +301,7 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
     void* pRtlReAlloc = reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlReAllocateHeap"));
     void* pRtlSize    = reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlSizeHeap"));
 
+    // Install ntdll Rtl*Heap free/realloc/size shields before swapping eu4.exe Heap IAT.
     bool rtl_ok = true;
     rtl_ok &= InstallNtdllShieldHook(pRtlFree,    reinterpret_cast<void*>(&DetourRtlFreeHeap),       reinterpret_cast<void**>(&g_orig_rtl_free_heap));
     rtl_ok &= InstallNtdllShieldHook(pRtlReAlloc, reinterpret_cast<void*>(&DetourRtlReAllocateHeap), reinterpret_cast<void**>(&g_orig_rtl_realloc_heap));
@@ -338,7 +312,6 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
     }
     g_shielded_hooks = 3;
 
-    // 2. Pre-verify eu4.exe IAT slots match KERNEL32/NTDLL Heap APIs before swapping (defense-in-depth!)
     HMODULE hK32 = GetModuleHandleA("kernel32.dll");
     bool iat_match =
         VerifyIatPointsToKernelOrNtdll(eu4_base + kIatHeapAllocRva,   hK32, hNtdll, "HeapAlloc",   "RtlAllocateHeap") &&
@@ -350,7 +323,6 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
         return false;
     }
 
-    // 3. Install eu4.exe IAT hooks (0B eu4.exe .text modified!)
     bool ok = true;
     ok &= SwapIatSlot(eu4_base + kIatHeapFreeRva,    reinterpret_cast<void*>(&DetourHeapFree),    reinterpret_cast<void**>(&g_orig_heap_free));
     ok &= SwapIatSlot(eu4_base + kIatHeapSizeRva,    reinterpret_cast<void*>(&DetourHeapSize),    reinterpret_cast<void**>(&g_orig_heap_size));
@@ -369,8 +341,7 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
 }
 
 void ShutdownSlabAllocator() {
-    // CRITICAL SAFETY: Stop routing NEW allocations to mimalloc, but KEEP all free/realloc/size
-    // & ntdll Rtl*Heap shields alive so EU4's CRT destructors free all remaining blocks with 0 crashes!
+    // Stop routing new allocations to mimalloc, but keep free/realloc/size shields active for CRT exit.
     g_accept_new.store(false, std::memory_order_release);
 }
 
@@ -441,4 +412,4 @@ bool TestVerifyNtdllPrologues() {
     return true;
 }
 
-} // namespace eu4_slab
+}

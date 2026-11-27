@@ -17,16 +17,12 @@ struct SlabStats {
     bool     active;
 };
 
-// Install Zero-.text IAT hooks on eu4.exe KERNEL32!HeapAlloc/HeapFree/HeapReAlloc/HeapSize
-// powered by official Microsoft mimalloc v2.1.9 + Cross-DLL Free Shield on game DLLs!
 bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path);
 
-// Stop routing new allocations to mimalloc (keeps free/realloc/size routing alive for safe CRT exit!)
 void ShutdownSlabAllocator();
 
 SlabStats GetSlabStats();
 
-// Standalone unit-test API (test_offline.exe 16-thread mimalloc stress test)
 bool InitSlabArenaForTest();
 void* TestSlabAlloc(size_t bytes, bool zero_mem);
 void  TestSlabFree(void* ptr);
@@ -35,4 +31,4 @@ size_t TestSlabSize(void* ptr);
 bool  TestIsInSlabArena(const void* ptr);
 bool  TestVerifyNtdllPrologues();
 
-} // namespace eu4_slab
+}

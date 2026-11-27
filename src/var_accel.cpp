@@ -19,27 +19,21 @@
 
 namespace eu4_accel {
 
-// ============================================================================
-// Constants & Cache Sizes
-// ============================================================================
 namespace {
 
-constexpr uint32_t kAstCacheSize     = 262144; // 2^18 slots
+constexpr uint32_t kAstCacheSize     = 262144;
 constexpr uint32_t kAstCacheMask     = kAstCacheSize - 1;
-constexpr uint32_t kCountryMapSize   = 16384;  // 2^14 slots
+constexpr uint32_t kCountryMapSize   = 16384;
 constexpr uint32_t kCountryMapMask   = kCountryMapSize - 1;
-constexpr uint32_t kBlockCacheSize   = 131072; // 2^17 slots for compiled CCompoundEffect / CIfEffect
+constexpr uint32_t kBlockCacheSize   = 131072;
 constexpr uint32_t kBlockCacheMask   = kBlockCacheSize - 1;
-constexpr uint32_t kTrigCacheSize    = 262144; // 2^18 slots for compiled CAnd/Or/NotTrigger
+constexpr uint32_t kTrigCacheSize    = 262144;
 constexpr uint32_t kTrigCacheMask    = kTrigCacheSize - 1;
-constexpr uint32_t kEventCacheSize   = 32768;  // 2^15 slots for CEvent::CanTrigger (0x6EE2C0)
+constexpr uint32_t kEventCacheSize   = 32768;
 constexpr uint32_t kEventCacheMask   = kEventCacheSize - 1;
-constexpr uint32_t kVarArithCacheSz  = 65536;  // 2^16 slots for compiled CVariableArithmeticTrigger
+constexpr uint32_t kVarArithCacheSz  = 65536;
 constexpr uint32_t kVarArithCacheMsk = kVarArithCacheSz - 1;
 
-// ============================================================================
-// Slab Allocator (64B-aligned, zero CRT heap contention)
-// ============================================================================
 struct GenericSlabPool {
     SRWLOCK lock = SRWLOCK_INIT;
     uint8_t* cur_slab = nullptr;
@@ -85,26 +79,22 @@ struct InternedString {
 struct BlockCacheSlot {
     std::atomic<uintptr_t> key{0};
     CompiledBlock*   block = nullptr;
-    CompiledTrigger* if_limit_trig = nullptr; // v9.0: fast non-var CIfEffect limit trigger
-    void*            if_else_obj = nullptr;   // v9.0: else_if ptr or embedded else
-    uint8_t          kind = 0;                // 0=passthrough, 1=compiled_block, 2=fast_if
+    CompiledTrigger* if_limit_trig = nullptr;
+    void*            if_else_obj = nullptr;
+    uint8_t          kind = 0;
     uint8_t          has_else = 0;
 };
 
-// ============================================================================
-// Module 1D+: Compiled Trigger Cache (uses shared MicroOp + Tiered Trigger x64 JIT!)
-// ============================================================================
 struct TrigCacheSlot {
     std::atomic<uintptr_t> key{0};
     CompiledTrigger* trig = nullptr;
 };
 
-// v9.0 U1: CEvent::CanTrigger (0x6EE2C0) 1-bit DLC Cache + Direct CompiledTrigger Dispatch!
 enum EventCacheState : uint8_t {
     EV_FALLBACK = 0,
-    EV_FALSE    = 1, // Missing required DLC or constant-false trigger -> return false in 3 ns!
-    EV_TRUE     = 2, // DLC ok & empty/constant-true trigger -> return true in 3 ns!
-    EV_COMPILED = 3, // DLC ok & compiled trigger ready -> direct EvalCompiledTrigger!
+    EV_FALSE    = 1,
+    EV_TRUE     = 2,
+    EV_COMPILED = 3,
 };
 struct EventCacheSlot {
     std::atomic<uintptr_t> key{0};
@@ -112,12 +102,9 @@ struct EventCacheSlot {
     uint8_t          state = EV_FALLBACK;
 };
 
-// ============================================================================
-// Module 1E: Zero-Allocation Stack LocalVar for CVariableArithmeticTrigger
-// ============================================================================
 struct LocalArithStep {
-    uint8_t  eff_op;      // 0xFF = none, else MOP_SET_IMM..MOP_DIV_VAR
-    uint8_t  trig_op;     // 0xFF = none, else MTO_CHECK_IMM..MTO_ISEQ_VAR
+    uint8_t  eff_op;
+    uint8_t  trig_op;
     uint16_t eff_lhs;
     uint16_t eff_rhs;
     uint16_t trig_lhs;
@@ -137,14 +124,10 @@ struct VarArithSlot {
     CompiledVarArith* va = nullptr;
 };
 
-// ============================================================================
-// Globals
-// ============================================================================
 AccelConfig g_cfg{};
 uintptr_t g_eu4_base = 0;
 double g_qpc_to_ms = 0.0;
 
-// Runtime vtable addresses
 uintptr_t g_vtbl_set = 0;
 uintptr_t g_vtbl_chg = 0;
 uintptr_t g_vtbl_sub = 0;
@@ -193,7 +176,6 @@ std::unordered_map<std::string, uint16_t> g_str_to_id;
 InternedString* g_id_to_str = nullptr;
 std::atomic<uint32_t> g_next_var_id{1};
 
-// Telemetry counters (hot-path counters are plain uint64_t to eliminate 500M LOCK XADD stalls!)
 std::atomic<uint64_t> g_verify_ops{0};
 std::atomic<uint64_t> g_verify_mismatches{0};
 uint64_t g_fallback_localvar = 0;
@@ -238,8 +220,6 @@ uint64_t g_has_dlc_folded = 0;
 uint64_t g_and_wrap_flattened = 0;
 uint64_t g_scope_switch_fast = 0;
 
-// Unified Thread-Local Strict-Barrier Batch State (M2 Estate + M3 ProvMod + M4 CountryMod)
-// Zero GetCurrentThreadId() calls, strict barrier before ANY non-safe effect or native trigger!
 constexpr uint32_t kMaxDirtyEstates = 256;
 constexpr uint32_t kMaxDirtyProvMods = 256;
 constexpr uint32_t kMaxDirtyCtryMods = 256;
@@ -251,7 +231,7 @@ struct DirtyCtryModEntry {
     uint64_t country;
     uint64_t src_file;
     uint8_t  flag_r8;
-    uint8_t  mask; // bit0=CalcMod, bit1=34D160, bit2=34DEA0, bit3=2E1670
+    uint8_t  mask;
 };
 thread_local int32_t  t_estate_batch_depth = 0;
 thread_local bool     t_flushing_estates = false;
@@ -267,7 +247,6 @@ __forceinline bool HasAnyDirtyBatch() {
     return (t_dirty_estate_cnt | t_dirty_prov_mod_cnt | t_dirty_ctry_mod_cnt) != 0;
 }
 
-// Lightweight X-Ray + Zero-Overhead Top-Caller CountryCalcMod Profiler (v6.0, 100% read-only!)
 std::atomic<int64_t> g_xray_daily_sub_qpc{0};
 std::atomic<int64_t> g_xray_monthly_sub_qpc{0};
 std::atomic<int64_t> g_xray_calc_mod_qpc{0};
@@ -277,7 +256,7 @@ std::atomic<uint64_t> g_xray_calc_mod_startup_calls{0};
 
 constexpr uint32_t kMaxCalcModCallers = 128;
 struct CalcModCallerSlot {
-    std::atomic<uintptr_t> key{0}; // (src_file_ptr << 1) | (flag_r8 != 0)
+    std::atomic<uintptr_t> key{0};
     uintptr_t src_ptr = 0;
     uint8_t   flag_r8 = 0;
     uint64_t  calls = 0;
@@ -299,7 +278,6 @@ struct BenchCum {
 BenchCum g_bench{};
 bool g_csv_hdr = false;
 
-// Function typedefs
 using Fn4 = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t);
 using FnGetVar = int32_t*(__fastcall*)(void* cv, int32_t* out, const eu4::MsvcString* name);
 using FnSetVar = void(__fastcall*)(void* cv, const eu4::MsvcString* name, const int32_t* val);
@@ -407,9 +385,6 @@ FnTrigEval g_fn_orig_overlord_b = nullptr;
 FnTrigEval g_fn_orig_ctry_int = nullptr;
 FnTrigEval g_fn_orig_prov_ptr = nullptr;
 
-// ============================================================================
-// Logging
-// ============================================================================
 void LogLine(const char* path, const char* line) {
     if (!path || !path[0]) return;
     HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -432,9 +407,6 @@ void ReportMismatch(const char* where, const char* var_name, int32_t flat_v, int
     }
 }
 
-// ============================================================================
-// Inline Thread-Local Cached LocalVarDepth Check (~1 ns!)
-// ============================================================================
 __forceinline int32_t FastGetLocalVarDepth() {
     const auto* tbl = *reinterpret_cast<const uint64_t* const*>(g_eu4_base + eu4::RVA_g_LocalVarDepth + 8);
     if (!tbl) return 0;
@@ -469,10 +441,6 @@ __forceinline int32_t FastGetLocalVarDepth() {
     return 0;
 }
 
-// ============================================================================
-// Module 1F: Direct SSE2 8-Flags-Per-Cycle Scanner on Native EU4 CFlags!
-// Zero shadow state, zero SetFlag/ClrFlag hooks, 100% impossible to desync!
-// ============================================================================
 __forceinline bool SimdScanU16Array(const uint16_t* beg, const uint16_t* end, uint16_t flag_id) {
     if (!beg || beg >= end) return false;
     ptrdiff_t n = end - beg;
@@ -547,9 +515,6 @@ bool __fastcall JitCountryFlagCb(void* scope, uint16_t flag_id) {
     return CheckCountryFlagSimd(static_cast<int16_t>(tag >> 32), flag_id);
 }
 
-// ============================================================================
-// Global String Interner & Lock-Free AST Cache
-// ============================================================================
 uint16_t FindExistingVarId(const char* s, size_t len) {
     if (!s || len == 0 || len > 128) return 0;
     std::string key(s, len);
@@ -632,9 +597,6 @@ __forceinline uint16_t InternAstString(const eu4::MsvcString* ast_str) {
     return InternByContent(ast_str);
 }
 
-// ============================================================================
-// Scope & CVariables* -> FlatTable* Resolution (Self-Verifying Country CArray!)
-// ============================================================================
 void RegisterCountryPtr(uintptr_t cv, uint32_t cid) {
     uint32_t idx = static_cast<uint32_t>((cv * 0x9e3779b97f4a7c15ULL) >> (64 - 14)) & kCountryMapMask;
     for (uint32_t probe = 0; probe < 64; ++probe) {
@@ -777,9 +739,6 @@ __forceinline FlatTable* ResolveTargetScope(void* scope, void*& out_cv) {
     return nullptr;
 }
 
-// ============================================================================
-// FlatTable Operations
-// ============================================================================
 VarChunk* __fastcall GetOrAllocChunk(FlatTable* tbl, uint32_t ci) {
     VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
     if (c) return c;
@@ -993,9 +952,6 @@ void InvalidateAllCountryTables() {
     }
 }
 
-// ============================================================================
-// JIT Runtime Callbacks (used only for rare slow paths inside native x64 JIT)
-// ============================================================================
 void __fastcall JitDivZeroCb(void* eff, void* scope, uint64_t arg3, FlatTable* dst_tbl, FlatTable* rd_tbl) {
     void* dst_cv = reinterpret_cast<void*>(dst_tbl->bound_cv.load(std::memory_order_relaxed));
     if (dst_cv) FlushTableToNative(dst_tbl, dst_cv);
@@ -1011,7 +967,6 @@ void FlushDirtyEstatesInternal(const char* reason = "unspecified", uintptr_t vtb
     if (t_flushing_estates || !HasAnyDirtyBatch()) return;
     t_flushing_estates = true;
 
-    // 1. Flush pending province modifier recalcs (M3)
     if (t_dirty_prov_mod_cnt > 0) {
         uint32_t pcnt = t_dirty_prov_mod_cnt;
         t_dirty_prov_mod_cnt = 0;
@@ -1026,7 +981,6 @@ void FlushDirtyEstatesInternal(const char* reason = "unspecified", uintptr_t vtb
         }
     }
 
-    // 2. Flush pending country modifier atomic post-recalc bundles (M4)
     if (t_dirty_ctry_mod_cnt > 0) {
         uint32_t ccnt = t_dirty_ctry_mod_cnt;
         t_dirty_ctry_mod_cnt = 0;
@@ -1043,7 +997,6 @@ void FlushDirtyEstatesInternal(const char* reason = "unspecified", uintptr_t vtb
         }
     }
 
-    // 3. Flush pending estate modifier recalcs (M2)
     if (t_dirty_estate_cnt > 0) {
         uint32_t cnt = t_dirty_estate_cnt;
         t_dirty_estate_cnt = 0;
@@ -1133,10 +1086,6 @@ const JitRuntime g_jit_runtime = {
     &JitCountryFlagCb
 };
 
-// ============================================================================
-// Module 1C+: Control-Flow Micro-IR Compiler (CCompoundEffect + CIfEffect!)
-// ============================================================================
-// Forward declarations for v9.0 direct fast-path trigger & effect dispatch
 void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64_t a4);
 bool __fastcall DetourHasProvModTrig(void* trig_void, void* scope, uint64_t a3, uint64_t a4);
 bool __fastcall DetourHasCtryModTrig(void* trig_void, void* scope, uint64_t a3, uint64_t a4);
@@ -1144,10 +1093,6 @@ bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3,
 bool EmitEffectIR(void* child_void, std::vector<MicroOp>& out_ops,
                   uint32_t& pure_cnt, uint32_t& if_cnt, int depth);
 
-// ============================================================================
-// v9.0 Module U2: Zero-Boilerplate Fast Native Trigger Handlers (100% Bit-Exact!)
-// Skips sub rsp,0x180 + 700B error-string boilerplate on valid scopes (~28M calls/1.4yr)
-// ============================================================================
 __forceinline const uint8_t* GetCountryFromScopeFast(void* scope) {
     auto* sc = reinterpret_cast<const uint8_t*>(scope);
     uint32_t off = (sc[0x4B] != 0) ? 0x44u : 0x2Cu;
@@ -1247,8 +1192,7 @@ void* ResolveDirectTrigFn(uintptr_t vt) {
         if (vt == g_vtbl_has_prov_mod)  return reinterpret_cast<void*>(&DetourHasProvModTrig);
         if (vt == g_vtbl_has_ctry_mod)  return reinterpret_cast<void*>(&DetourHasCtryModTrig);
     }
-    // CRITICAL v9.0.1 GUARD: If a hooked logic trigger falls through to MOP_JZ_NATIVE_TRIG
-    // (e.g. >256 children or depth>=12), ALWAYS call its unhooked original fn to guarantee ZERO recursion!
+
     if (vt == g_vtbl_or && g_orig_or_trig)                   return reinterpret_cast<void*>(g_orig_or_trig);
     if (vt == g_vtbl_not && g_orig_not_trig)                 return reinterpret_cast<void*>(g_orig_not_trig);
     if (vt == g_vtbl_and_bool_wrap && g_orig_and_bool_wrap)  return reinterpret_cast<void*>(g_orig_and_bool_wrap);
@@ -1275,12 +1219,6 @@ struct TrigEmitStats {
     bool     has_native_trig = false;
 };
 
-// ============================================================================
-// De Morgan Short-Circuit Boolean Lowering (v9.0):
-//   Recursively flattens AND / OR / NOT / 0x1D07670 (AND-bool wrapper) trees,
-//   constant-folds session-immutable has_dlc (0x1D172B0), and resolves direct
-//   fast-path handlers for top native triggers!
-// ============================================================================
 void EmitTrigBranch(void* trig_void, bool jump_if_true, std::vector<MicroOp>& out_ops,
                     std::vector<size_t>& target_jumps, TrigEmitStats& st, int depth,
                     bool force_and_children = false) {
@@ -1293,7 +1231,6 @@ void EmitTrigBranch(void* trig_void, bool jump_if_true, std::vector<MicroOp>& ou
         bool is_not  = (!is_and && !is_or && vt == g_vtbl_not);
         bool is_nand = false;
 
-        // v9.0: Flatten 0x1D07670 (9.26M calls/1.4yr!) — CAndTrigger + cmp [this+0xA0], al; sete al
         if (!is_and && !is_or && !is_not && g_cfg.fast_native_triggers && vt == g_vtbl_and_bool_wrap) {
             auto* tr = reinterpret_cast<const uint8_t*>(trig_void);
             bool expected = (tr[0xA0] != 0);
@@ -1337,15 +1274,15 @@ void EmitTrigBranch(void* trig_void, bool jump_if_true, std::vector<MicroOp>& ou
                     for (size_t ji : skip_jumps) out_ops[ji].target_ip = after_ip;
                     return;
                 } else if (is_nand) {
-                    // NAND(c_0..c_{k-1}) = !(AND(c_0..c_{k-1}))
+
                     if (jump_if_true) {
-                        // NAND is TRUE iff ANY child is FALSE
+
                         for (int32_t i = 0; i < cnt; ++i) {
                             EmitTrigBranch(arr[i], false, out_ops, target_jumps, st, depth + 1);
                         }
                         return;
                     }
-                    // !jump_if_true: NAND is FALSE iff ALL children are TRUE
+
                     if (cnt == 0) {
                         MicroOp jmp{}; jmp.op = MOP_JMP;
                         target_jumps.push_back(out_ops.size());
@@ -1394,7 +1331,7 @@ void EmitTrigBranch(void* trig_void, bool jump_if_true, std::vector<MicroOp>& ou
                     for (size_t ji : pass_jumps) out_ops[ji].target_ip = after_ip;
                     return;
                 } else {
-                    // EU4 CNotTrigger = NOR(c_0, ..., c_{k-1}): TRUE iff ALL children are FALSE!
+
                     if (!jump_if_true) {
                         for (int32_t i = 0; i < cnt; ++i) {
                             EmitTrigBranch(arr[i], true, out_ops, target_jumps, st, depth + 1);
@@ -1426,7 +1363,6 @@ void EmitTrigBranch(void* trig_void, bool jump_if_true, std::vector<MicroOp>& ou
         }
     }
 
-    // v9.0: Session-constant has_dlc (0x1D172B0 -> 0xCC6140, zero scope dependence!) constant folding!
     if (g_cfg.fast_native_triggers && !g_cfg.verify_mode && vt == g_vtbl_has_dlc && g_fn_has_dlc_eval) {
         bool dlc_val = g_fn_has_dlc_eval(trig_void, nullptr, 0, 0);
         ++g_has_dlc_folded;
@@ -1493,7 +1429,6 @@ bool EmitIfEffectIR(void* if_void, std::vector<MicroOp>& out_ops,
     if (out_ops.size() > 14000) return false;
     auto* ie = reinterpret_cast<const uint8_t*>(if_void);
 
-    // Embedded limit CAndTrigger at [this + 0x38]: children CArray at +0x38+0x08 (+0x40), count at +0x38+0x14 (+0x4C)
     auto* lim_arr = *reinterpret_cast<void* const* const*>(ie + 0x40);
     int32_t lim_cnt = *reinterpret_cast<const int32_t*>(ie + 0x4C);
     if (lim_cnt < 0 || lim_cnt > 64) return false;
@@ -1506,7 +1441,6 @@ bool EmitIfEffectIR(void* if_void, std::vector<MicroOp>& out_ops,
     }
     pure_cnt += tst.pure_cnt;
 
-    // Then-body: [this + 0x10] .. [this + 0x18]
     auto* beg = *reinterpret_cast<void* const* const*>(ie + 0x10);
     auto* end = *reinterpret_cast<void* const* const*>(ie + 0x18);
     ptrdiff_t body_cnt = end - beg;
@@ -1515,7 +1449,6 @@ bool EmitIfEffectIR(void* if_void, std::vector<MicroOp>& out_ops,
         if (!EmitEffectIR(beg[i], out_ops, pure_cnt, if_cnt, depth + 1)) return false;
     }
 
-    // Check else_if / else target ([this + 0xF0] if non-null, else embedded CCompoundEffect at [this + 0xB8])
     void* next_else_if = *reinterpret_cast<void* const*>(ie + 0xF0);
     void* emb_else = const_cast<uint8_t*>(ie + 0xB8);
     bool has_else = false;
@@ -1556,7 +1489,6 @@ bool EmitEffectIR(void* child_void, std::vector<MicroOp>& out_ops,
     if (out_ops.size() > 15500) return false;
     uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(child_void);
 
-    // Flatten nested pure CCompoundEffect (up to depth 32 for M&T SYS_Pulse.001!)
     if (depth < 32 && IsPureCompoundVtbl(vtbl)) {
         auto* ce = reinterpret_cast<const uint8_t*>(child_void);
         auto* beg = *reinterpret_cast<void* const* const*>(ce + 0x10);
@@ -1570,7 +1502,6 @@ bool EmitEffectIR(void* child_void, std::vector<MicroOp>& out_ops,
         }
     }
 
-    // Compile nested CIfEffect / else_if chains directly into control-flow IR (up to depth 32!)
     if (depth < 32 && vtbl == g_vtbl_if) {
         size_t save_sz = out_ops.size();
         uint32_t save_pure = pure_cnt;
@@ -1578,7 +1509,7 @@ bool EmitEffectIR(void* child_void, std::vector<MicroOp>& out_ops,
         if (EmitIfEffectIR(child_void, out_ops, pure_cnt, if_cnt, depth + 1)) {
             return true;
         }
-        // Rollback if too big and emit native child
+
         out_ops.resize(save_sz);
         pure_cnt = save_pure;
         if_cnt = save_if;
@@ -1627,7 +1558,6 @@ bool EmitEffectIR(void* child_void, std::vector<MicroOp>& out_ops,
     return true;
 }
 
-// Forward declaration for zero-overhead non-var CIfEffect fast limit trigger
 CompiledTrigger* GetOrCompileTrigger(void* trig_void, bool allow_native_only = false, bool force_and_children = false);
 bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope);
 
@@ -1686,7 +1616,7 @@ BlockCacheSlot* LookupOrCompileBlockSlot(void* eff_void, bool is_if_root) {
                     kind = 1;
                 }
             } else if (is_if_root && g_cfg.bytecode_triggers) {
-                // v9.0 U3: Fast non-variable CIfEffect — pre-resolve limit trigger & else presence once!
+
                 auto* ie = reinterpret_cast<const uint8_t*>(eff_void);
                 void* next_else_if = *reinterpret_cast<void* const*>(ie + 0xF0);
                 if (next_else_if) {
@@ -1751,11 +1681,6 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
 
     g_bytecode_ops_executed += blk->pure_var_ops;
 
-    // ========================================================================
-    // V8-Grade Tiered JIT Compilation (v6.0):
-    //   Tier 0 (execs 1..15): Run zero-compile-cost C++ Micro-IR VM (instant init!)
-    //   Tier 1 (exec >= 16) : Compile ONCE to Register-Cached Native x64 JIT!
-    // ========================================================================
     JitBlockFn jfn = blk->jit_fn.load(std::memory_order_acquire);
     if (jfn) {
         ++g_jit_exec_calls;
@@ -1795,7 +1720,6 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
     }
     ++g_vm_tier0_calls;
 
-    // Fallback C++ Control-Flow Bytecode VM
     const bool xr_vm = eu4_xray::IsDeepXRayEnabled();
     if (xr_vm) eu4_xray::OnBlockEnter();
     uint64_t vm_t0 = xr_vm ? __rdtsc() : 0;
@@ -1902,7 +1826,6 @@ void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64
         return;
     }
 
-    // M2 FIX: Empty CCompoundEffect (0 children -> 5.92s of pointless estate flushes!) is a pure no-op!
     auto* ce = reinterpret_cast<const uint8_t*>(eff);
     auto* beg = *reinterpret_cast<void* const* const*>(ce + 0x10);
     auto* end = *reinterpret_cast<void* const* const*>(ce + 0x18);
@@ -1915,7 +1838,7 @@ void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64
     }
 
     const bool xr = eu4_xray::IsDeepXRayEnabled();
-    // v9.0 U3: Zero-overhead direct passthrough for non-variable CCompoundEffect when no dirty batch!
+
     if (!xr && !HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
         g_orig_compound_eff(eff, scope, a3, a4);
         return;
@@ -1954,8 +1877,7 @@ void __fastcall DetourIfEffect(void* eff, void* scope, uint64_t a3, uint64_t a4)
             EstateBatchGuard guard;
             if (RunCompiledBlock(slot->block, scope, a3)) return;
         } else if (slot->kind == 2) {
-            // v9.0 U3: Zero-overhead non-variable CIfEffect!
-            // Evaluates pre-compiled Trigger JIT directly; returns IMMEDIATELY on false + empty else!
+
             bool cond = slot->if_limit_trig ? EvalCompiledTrigger(slot->if_limit_trig, scope) : true;
             if (!cond) {
                 if (!slot->has_else) {
@@ -1968,7 +1890,7 @@ void __fastcall DetourIfEffect(void* eff, void* scope, uint64_t a3, uint64_t a4)
                 fn(eo, scope, a3, a4);
                 return;
             }
-            // Limit TRUE -> execute then-body directly (same as CIfEffect::Execute 0xDD65AD -> jmp 0x5ED800!)
+
             if (!HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
                 g_orig_compound_eff(eff, scope, a3, a4);
                 return;
@@ -2007,9 +1929,6 @@ void __fastcall DetourIfEffect(void* eff, void* scope, uint64_t a3, uint64_t a4)
     if (t0) eu4_xray::RecordFallbackChild(eu4::RVA_Vtbl_IfEff, __rdtsc() - t0);
 }
 
-// ============================================================================
-// Module 1D+: Recursive De Morgan Flattening + Tiered x64 Trigger JIT 2.0 (v9.0!)
-// ============================================================================
 CompiledTrigger* GetOrCompileTrigger(void* trig_void, bool allow_native_only, bool force_and_children) {
     uintptr_t k = reinterpret_cast<uintptr_t>(trig_void);
     uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 18)) & kTrigCacheMask;
@@ -2026,7 +1945,6 @@ CompiledTrigger* GetOrCompileTrigger(void* trig_void, bool allow_native_only, bo
 
             EmitTrigBranch(trig_void, false, ops, fail_jumps, tst, 0, force_and_children);
 
-            // CRITICAL v9.0.1 GUARD: Never compile a self-referencing trigger (e.g. >256-child root that didn't flatten!)
             bool self_ref = (ops.size() == 1 && ops[0].op == MOP_JZ_NATIVE_TRIG && ops[0].native_ptr == trig_void);
             CompiledTrigger* ct_out = nullptr;
             bool should_compile = !self_ref && ((tst.pure_cnt >= 1) ||
@@ -2034,11 +1952,11 @@ CompiledTrigger* GetOrCompileTrigger(void* trig_void, bool allow_native_only, bo
             if (should_compile && ops.size() <= 1024) {
                 uint8_t const_res = 0;
                 if (ops.empty()) {
-                    const_res = 2; // Always TRUE (e.g. empty AND or all has_dlc owned!)
+                    const_res = 2;
                 } else if (ops[0].op == MOP_JMP && !fail_jumps.empty() && fail_jumps[0] == 0) {
-                    const_res = 1; // Always FALSE (e.g. unowned has_dlc at top of AND!)
+                    const_res = 1;
                 }
-                uint16_t fail_ip = static_cast<uint16_t>(ops.size() + 1); // count = TRUE, count + 1 = FALSE
+                uint16_t fail_ip = static_cast<uint16_t>(ops.size() + 1);
                 for (size_t ji : fail_jumps) {
                     ops[ji].target_ip = fail_ip;
                 }
@@ -2081,17 +1999,15 @@ CompiledTrigger* GetOrCompileTrigger(void* trig_void, bool allow_native_only, bo
 }
 
 bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope) {
-    // Constant-folded trigger (e.g. unowned has_dlc or empty AND) -> 1 cycle!
+
     if (ct->const_result != 0) {
         return (ct->const_result == 2);
     }
 
-    // v9.0 U2: Flush dirty estate/mod batches ONCE before trigger execution (if any native trig present)
     if (ct->has_native_trig && HasAnyDirtyBatch()) {
         FlushDirtyEstatesInternal("trig_pre_barrier", 0);
     }
 
-    // v9.0 U2: Skip ResolveReadScope + EnsureImported completely when trigger uses ZERO variables (99.9% of non-M&T!)
     FlatTable* tbl = nullptr;
     if (ct->uses_vars) {
         void* cv = nullptr;
@@ -2101,7 +2017,6 @@ bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope) {
 
     ++g_trigs_fused_executed;
 
-    // Tier 1: Native x64 Trigger JIT (compiled at exec_count == 8, with direct native calls when deep_xray=0!)
     JitTrigFn jfn = ct->jit_fn.load(std::memory_order_acquire);
     if (jfn) {
         ++g_trig_jit_calls;
@@ -2131,7 +2046,6 @@ bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope) {
         }
     }
 
-    // Tier 0: Short-circuit MicroOp Trigger VM (ip == n => TRUE, ip == n + 1 => FALSE)
     const uint32_t n = ct->count;
     const MicroOp* ops = ct->ops;
     const bool xr = eu4_xray::IsDeepXRayEnabled();
@@ -2198,7 +2112,6 @@ bool __fastcall DetourLogicTrigger(void* trig_void, void* scope, uint64_t a3, ui
     return EvalCompiledTrigger(ct, scope);
 }
 
-// v9.0 U2: Pure VTable Hook on ScopeSwitchTrigger (0x1D076F0 -> 0xB98DF0, 855K calls/1.4yr!)
 bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
     if (!g_cfg.bytecode_triggers || !g_cfg.fast_native_triggers || g_cfg.verify_mode ||
         !trig_void || !scope || FastGetLocalVarDepth() > 0) {
@@ -2210,7 +2123,7 @@ bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3,
     bool res = false;
     if (new_scope[0x34] != 0) {
         ++g_scope_switch_fast;
-        CompiledTrigger* ct = GetOrCompileTrigger(trig_void, true, /*force_and_children=*/true);
+        CompiledTrigger* ct = GetOrCompileTrigger(trig_void, true, true);
         if (ct) {
             res = EvalCompiledTrigger(ct, new_scope);
         } else {
@@ -2230,8 +2143,6 @@ bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3,
     return res;
 }
 
-// v9.0 U1: CEvent::CanTrigger (0x6EE2C0, 23.43M calls / 4.53s in 1.4yr!)
-// Caches all 11 immutable DLC flags as 1 bit per CEvent* + directly invokes Trigger JIT 2.0!
 bool CheckEventDlcFlagsExact(const uint8_t* ev) {
     static constexpr struct { uint32_t off; uintptr_t global_rva; } kDlcPairs[11] = {
         {0xA64, 0x233FF54}, {0xA62, 0x233FF58}, {0xA63, 0x233FF5C}, {0xA65, 0x233FF60},
@@ -2312,7 +2223,6 @@ bool __fastcall DetourEventCanTrigger(void* ev_void, void* scope, uint64_t a3, u
     return g_orig_event_can_trigger(ev_void, scope, a3, a4);
 }
 
-// Direct SSE2 VTable detours for standalone HasProvinceFlag / HasCountryFlag triggers!
 bool __fastcall DetourHasProvFlag(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
     if (!g_cfg.simd_flags || g_cfg.verify_mode || !trig_void || !scope) {
         return g_orig_has_prov_flag(trig_void, scope, a3, a4);
@@ -2352,9 +2262,6 @@ bool __fastcall DetourHasCountryFlag(void* trig_void, void* scope, uint64_t a3, 
     return CheckCountryFlagSimd(static_cast<int16_t>(tag >> 32), fid);
 }
 
-// ============================================================================
-// Module 1E: Zero-Allocation Stack LocalVar for CVariableArithmeticTrigger!
-// ============================================================================
 CompiledVarArith* GetOrCompileVarArith(void* va_void) {
     uintptr_t k = reinterpret_cast<uintptr_t>(va_void);
     uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 16)) & kVarArithCacheMsk;
@@ -2463,7 +2370,6 @@ bool __fastcall DetourVarArithTrig(void* va_void, void* scope, uint64_t a3, uint
     FlatTable* rd_tbl = ResolveReadScope(scope, rd_cv);
     if (rd_tbl && rd_cv) EnsureImported(rd_tbl, rd_cv);
 
-    // Pure stack-allocated local variable frame (ZERO mallocs, ZERO unordered_map, ZERO flush!)
     uint16_t loc_ids[64];
     int32_t  loc_vals[64];
     uint32_t loc_cnt = 0;
@@ -2503,7 +2409,7 @@ bool __fastcall DetourVarArithTrig(void* va_void, void* scope, uint64_t a3, uint
                 res = eu4::FixedMul(read_var(st.eff_lhs), rhs);
             } else if (st.eff_op == MOP_DIV_IMM || st.eff_op == MOP_DIV_VAR) {
                 if (rhs == 0) {
-                    // Rare div-by-zero in local var -> fall back cleanly to native!
+
                     return g_orig_var_arith_trig(va_void, scope, a3, a4);
                 }
                 res = eu4::FixedDiv(read_var(st.eff_lhs), rhs);
@@ -2522,9 +2428,6 @@ bool __fastcall DetourVarArithTrig(void* va_void, void* scope, uint64_t a3, uint
     return true;
 }
 
-// ============================================================================
-// Phase 1 (1A): Core Variable Hooks
-// ============================================================================
 bool ResolveEffectRhs(void* eff_void, void* scope, uint16_t lhs_id, int32_t& out_rhs) {
     auto* eff = reinterpret_cast<const uint8_t*>(eff_void);
     int32_t rhs = *reinterpret_cast<const int32_t*>(eff + 0x78);
@@ -2562,11 +2465,6 @@ check_rhs_name:
     return true;
 }
 
-// ============================================================================
-// Zero-Flush Overlay LocalVar Lookup (v4.0 — kills 42M fallbacks & 623K flushes!)
-// Directly inspects thread-local g_LocalVarMap (0x1FD5F48) along scope->[+0x18]
-// without heap-allocating std::vector or flushing FlatTable to native!
-// ============================================================================
 __forceinline const uint8_t* FastGetLocalVarMap() {
     const auto* tbl = *reinterpret_cast<const uint64_t* const*>(g_eu4_base + eu4::RVA_g_LocalVarMap + 8);
     if (!tbl) return nullptr;
@@ -2615,8 +2513,6 @@ bool TryReadLocalOverlay(void* scope, const eu4::MsvcString* name, int32_t& out_
         return false;
     }
 
-    // v8.0 Fast Path: 99% of variable_arithmetic_trigger calls have sz == 1!
-    // Walk parent scope chain comparing pointer equality in registers (0 FNV-1a hashes, 0 bucket loads!).
     if (sz == 1) {
         const uintptr_t node = *reinterpret_cast<const uintptr_t*>(head);
         if (node && node != head) {
@@ -2652,7 +2548,7 @@ bool TryReadLocalOverlay(void* scope, const eu4::MsvcString* name, int32_t& out_
     void* cur = scope;
     for (int depth = 0; depth < 32 && cur; ++depth) {
         uintptr_t key = reinterpret_cast<uintptr_t>(cur);
-        // Exact 8-byte FNV-1a pointer hash matching 0x140D7CD34..0x140D7CDA4!
+
         uint64_t h = 0xcbf29ce484222325ULL;
         for (int b = 0; b < 8; ++b) {
             h ^= ((key >> (b * 8)) & 0xFFu);
@@ -2700,7 +2596,7 @@ int32_t* __fastcall DetourGetFromScope(int32_t* out, void* scope, const eu4::Msv
                 *out = lv;
                 return out;
             }
-            // Local miss -> read FlatTable directly with ZERO FlushTableToNative!
+
         } else {
             ++g_fallback_localvar;
             void* cv = nullptr;
@@ -2820,7 +2716,7 @@ bool __fastcall DetourVarTrigger(void* trig_void, void* scope, uint64_t a3, uint
     int32_t lhs = 0;
     uint16_t lhs_id = 0;
     if (in_local && TryReadLocalOverlay(scope, lhs_str, lhs)) {
-        // Found in local overlay! Still intern lhs_id only if cross-scope needs it below.
+
     } else {
         lhs_id = InternAstString(lhs_str);
         if (lhs_id == 0) {
@@ -2904,8 +2800,7 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
 
     if (!eff_void || !scope || FastGetLocalVarDepth() > 0) {
         if (FastGetLocalVarDepth() > 0) {
-            // Inside variable_arithmetic_trigger: native writes go ONLY to local temp CVariables* via GetTargetVars,
-            // and native reads go through our Zero-Flush DetourGetFromScope! NO FlushTableToNative needed!
+
             if (g_cfg.verify_mode || !g_cfg.fast_localvar) {
                 ++g_fallback_localvar;
                 void* cv = nullptr;
@@ -2933,7 +2828,7 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
 
     if constexpr (Op == VarOp::Div) {
         if (rhs == 0) {
-            // Exact EU4 14066484D semantics: divisor == 0 replaced by 1 (0.001) — ZERO flush!
+
             rhs = 1;
             ++g_div0_fast_cnt;
         }
@@ -2961,7 +2856,6 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
     FlatSet(dst_tbl, dst_cv, lhs_id, res);
 }
 
-// Zero-Flush Native RoundVarEff (matches 0x140664E6A..0x140664EE7 bit-for-bit!)
 void __fastcall DetourRoundVarEff(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
     if (!eff_void || !scope || g_cfg.verify_mode || FastGetLocalVarDepth() > 0) {
         g_orig_round_var_eff(eff_void, scope, a3, a4);
@@ -2984,7 +2878,6 @@ void __fastcall DetourRoundVarEff(void* eff_void, void* scope, uint64_t a3, uint
     ++g_round_fast_cnt;
 }
 
-// Zero-Flush Native ModVarEff (matches 0x140665C2D..0x140665CE0 bit-for-bit!)
 void __fastcall DetourModVarEff(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
     if (!eff_void || !scope || g_cfg.verify_mode || FastGetLocalVarDepth() > 0) {
         g_orig_mod_var_eff(eff_void, scope, a3, a4);
@@ -3007,7 +2900,6 @@ void __fastcall DetourModVarEff(void* eff_void, void* scope, uint64_t a3, uint64
     ++g_mod_fast_cnt;
 }
 
-// Single-Variable Sync for SqrtVarEff & RandVarEff (ZERO full-table FlushTableToNative!)
 template <FnEffExec* OrigPtr>
 void __fastcall DetourRareVarEffect(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
     if (eff_void && scope && !g_cfg.verify_mode && FastGetLocalVarDepth() == 0) {
@@ -3018,7 +2910,7 @@ void __fastcall DetourRareVarEffect(void* eff_void, void* scope, uint64_t a3, ui
         FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
         if (lhs_id != 0 && dst_tbl && dst_cv) {
             int32_t cur_v = FlatGet(dst_tbl, dst_cv, lhs_id);
-            // Sync ONLY this single variable to native unordered_map (1 entry instead of 300+!)
+
             g_orig_set_var(dst_cv, lhs_str, &cur_v);
             (*OrigPtr)(eff_void, scope, a3, a4);
             int32_t new_v = 0;
@@ -3030,9 +2922,6 @@ void __fastcall DetourRareVarEffect(void* eff_void, void* scope, uint64_t a3, ui
     (*OrigPtr)(eff_void, scope, a3, a4);
 }
 
-// ============================================================================
-// Lifecycle + Save Safety + Module 1B (Fast Save-Load ReadMember!)
-// ============================================================================
 uint64_t __fastcall DetourWriteMembers(uint64_t cv, uint64_t a2, uint64_t a3, uint64_t a4) {
     FlatTable* tbl = LookupTableForCVariables(reinterpret_cast<void*>(cv));
     if (tbl) FlushTableToNative(tbl, reinterpret_cast<void*>(cv));
@@ -3102,7 +2991,6 @@ uint64_t __fastcall DetourProvReset(uint64_t prov, uint64_t a2, uint64_t a3, uin
     return g_orig_prov_reset(prov, a2, a3, a4);
 }
 
-// O(1) Inverted Flag Index maintenance hooks (CFlags::SetFlag, CFlags::ClearFlag, CFlags::ReadMember)
 __forceinline int32_t ResolveProvIdFromFlagsPtr(uintptr_t fptr) {
     uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     if (!gs) return -1;
@@ -3135,7 +3023,6 @@ uint64_t __fastcall DetourFlagsReadMember(uint64_t flags_u, uint64_t reader_u, u
     return g_orig_flags_read_member(flags_u, reader_u, a3, a4);
 }
 
-// Lightweight X-Ray remaining-hotspot timing wrappers (~20 ns/call, negligible overhead!)
 uint64_t __fastcall DetourDailySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     eu4_rk::MarkWorldReligDirty();
     LARGE_INTEGER q0{}, q1{};
@@ -3158,7 +3045,7 @@ uint64_t __fastcall DetourMonthlySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, 
 
 void RecordCalcModCaller(uintptr_t src_ptr, uint8_t flag_r8, int64_t dt_qpc, bool is_startup) {
     uintptr_t k = (src_ptr << 1) | (flag_r8 != 0 ? 1u : 0u);
-    if (k == 0) k = 2; // never 0 or 1 (reserved for empty/busy)
+    if (k == 0) k = 2;
     uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 7)) & (kMaxCalcModCallers - 1);
     for (uint32_t probe = 0; probe < 16; ++probe) {
         CalcModCallerSlot& slot = g_calcmod_callers[(idx + probe) & (kMaxCalcModCallers - 1)];
@@ -3263,9 +3150,6 @@ uint64_t __fastcall DetourCtryMod2E1670(uint64_t country, uint64_t a2, uint64_t 
     return g_orig_ctry_2e1670(country, a2, a3, a4);
 }
 
-// ============================================================================
-// M3: Province Modifier No-Op Skip + Strict-Barrier Batching (0B .text VTable!)
-// ============================================================================
 __forceinline bool ProvHasModDef(const uint8_t* prov, void* mod_def) {
     auto* beg = *reinterpret_cast<const uint8_t* const* const*>(prov + 0x2F0);
     auto* end = *reinterpret_cast<const uint8_t* const* const*>(prov + 0x2F8);
@@ -3362,7 +3246,6 @@ void __fastcall DetourRemProvModEff(void* eff_void, void* scope, uint64_t a3, ui
         return;
     }
 
-    // Country scope: iterate owned provinces, skip ALL provinces that don't have mod_def!
     uint32_t off = (sc[0x4B] != 0) ? 0x44u : 0x2Cu;
     uint64_t tag = *reinterpret_cast<const uint64_t*>(sc + off);
     if ((tag >> 56) == 0) return;
@@ -3391,9 +3274,6 @@ void __fastcall DetourRemProvModEff(void* eff_void, void* scope, uint64_t a3, ui
     }
 }
 
-// ============================================================================
-// M4: Country Modifier Strict-Barrier Atomic Bundle Coalescer (0B .text VTable!)
-// ============================================================================
 void __fastcall DetourAddCtryModEff(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
     if (g_cfg.country_mod_opt && !g_cfg.verify_mode && t_estate_batch_depth > 0 && !t_flushing_estates) {
         ++t_in_ctry_mod_eff;
@@ -3414,9 +3294,6 @@ void __fastcall DetourRemCtryModEff(void* eff_void, void* scope, uint64_t a3, ui
     g_orig_rem_ctry_mod(eff_void, scope, a3, a4);
 }
 
-// ============================================================================
-// M5-While: CWhileEffect Native Tiered JIT Loop Accelerator (0B .text VTable!)
-// ============================================================================
 void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
     if (!g_cfg.fast_while_loop || g_cfg.verify_mode || !eff_void || !scope || FastGetLocalVarDepth() > 0) {
         if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("while_bypass", 0);
@@ -3502,9 +3379,6 @@ void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint
     }
 }
 
-// ============================================================================
-// M6: Direct Fast-Path Pure VTable Triggers (has_province/country_modifier)
-// ============================================================================
 bool __fastcall DetourHasProvModTrig(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
     if (!g_cfg.fast_mod_triggers || g_cfg.verify_mode || !trig_void || !scope) {
         return g_orig_has_prov_mod(trig_void, scope, a3, a4);
@@ -3562,8 +3436,6 @@ bool __fastcall DetourHasCtryModTrig(void* trig_void, void* scope, uint64_t a3, 
     return false;
 }
 
-// Pure VTable Hook on CCK2TextParser::ResolveProperty (0x1FBAB0 @ slot 0x1C45BC8)!
-// Fixes [This.<var>.GetValue] UI localization when Dirty Flushes == 0 by syncing ONLY that 1 variable!
 uint64_t __fastcall DetourLocResolve(uint64_t parser_u, uint64_t slice_u, uint64_t a3, uint64_t a4) {
     if (parser_u && slice_u && !g_cfg.verify_mode) {
         auto* parser = reinterpret_cast<const uint8_t*>(parser_u);
@@ -3591,7 +3463,6 @@ uint64_t __fastcall DetourLocResolve(uint64_t parser_u, uint64_t slice_u, uint64
     return g_orig_loc_resolve(parser_u, slice_u, a3, a4);
 }
 
-// Surgical Thread-Local Coalescer for RecalcEstateModifiers (0x720620 = estates.cpp:1278 -> 26.25s startup!)
 uint64_t __fastcall DetourRecalcEstate(uint64_t country, uint64_t a2, uint64_t a3, uint64_t a4) {
     uintptr_t ret_rva = eu4_xray::IsDeepXRayEnabled()
                         ? (reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_eu4_base) : 0;
@@ -3671,9 +3542,6 @@ uint64_t __fastcall DetourMut3(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     return r;
 }
 
-// ============================================================================
-// Benchmark Logger
-// ============================================================================
 bool SafeReadDate(uintptr_t gs, eu4::DecodedDate& out) {
     __try {
         if (!gs) return false;
@@ -3751,7 +3619,6 @@ void WriteAccelSummary() {
             static_cast<unsigned long long>(g_xray_calc_mod_calls.load()),
             static_cast<unsigned long long>(g_xray_calc_mod_startup_calls.load()), cm_st_ms);
 
-    // Top 15 CountryCalcMod callers by total time (read-only forensic breakdown!)
     struct CallerSnap { uintptr_t src; uint8_t r8; uint64_t calls; int64_t qpc; uint64_t st_calls; int64_t st_qpc; };
     std::vector<CallerSnap> snaps;
     snaps.reserve(64);
@@ -3995,11 +3862,8 @@ bool InstallNear5Typed(const eu4::HookSpec& spec, void* detour, FnPtr* out_orig)
     return ok;
 }
 
-} // namespace
+}
 
-// ============================================================================
-// Public Internal API for Layer 2 (mt_custom)
-// ============================================================================
 uintptr_t GetEu4Base() { return g_eu4_base; }
 int32_t GetLocalVarDepthFast() { return FastGetLocalVarDepth(); }
 uint16_t InternAstStr(const eu4::MsvcString* ast_str) { return InternAstString(ast_str); }
@@ -4154,7 +4018,6 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
               cfg.bytecode_effects ? 1 : 0, cfg.x64_jit ? 1 : 0);
     LogLine(g_cfg.log_path, hdr);
 
-    // Pre-verify ALL non-virtual prologues & vtable slots BEFORE touching a single byte!
     const eu4::HookSpec* req_inline[] = {
         &eu4::kHookDailyUpdate, &eu4::kHookDailySub, &eu4::kHookMonthlySub, &eu4::kHookCountryCalcMod,
         &eu4::kHookRecalcEstate, &eu4::kHookCtryMod34D160, &eu4::kHookCtryMod34DEA0, &eu4::kHookCtryMod2E1670,
@@ -4199,7 +4062,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
     }
 
     bool ok = true;
-    // 1. Minimal 5-Byte Near-Jump Inline Hooks (always-on low-frequency daily/lifecycle hooks!)
+
     ok &= InstallNear5Typed(eu4::kHookDailyUpdate, &DetourDailyUpdateBench, &g_orig_daily_update);
     ok &= InstallNear5Typed(eu4::kHookDailySub, &DetourDailySubXRay, &g_orig_daily_sub);
     ok &= InstallNear5Typed(eu4::kHookMonthlySub, &DetourMonthlySubXRay, &g_orig_monthly_sub);
@@ -4236,7 +4099,6 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
         ok &= InstallNear5Typed(eu4::kHookEventCanTrigger, &DetourEventCanTrigger, &g_orig_event_can_trigger);
     }
 
-    // 2. Pure Atomic VTable Hooks (ZERO .text bytes modified!)
     if (cfg.fast_variables) {
         ok &= InstallVTableTyped(eu4::kVHookFlagsReadMember, &DetourFlagsReadMember, &g_orig_flags_read_member);
         ok &= InstallVTableTyped(eu4::kVHookLocResolve, &DetourLocResolve, &g_orig_loc_resolve);
@@ -4301,7 +4163,6 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
         ok &= InstallVTableTyped(eu4::kVHookHasCtryModTrig, &DetourHasCtryModTrig, &g_orig_has_ctry_mod);
     }
 
-    // v10.0 + v11.0: Universal Algorithmic Native C++ Fixes
     if ((cfg.fast_refresh_knowledge || cfg.fast_truce_check || cfg.fast_rel_noop || cfg.fast_ai_prov_val) && !cfg.verify_mode) {
         eu4_rk::RkConfig rk_cfg{};
         rk_cfg.fast_refresh_knowledge = cfg.fast_refresh_knowledge;
@@ -4313,7 +4174,6 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
         ok &= eu4_rk::InitRkAccel(eu4_base, rk_cfg);
     }
 
-    // M1: Lock-Free 16B Thread-Local Slab Allocator (Zero-.text IAT on EU4 _crtheap!)
     if (cfg.fast_slab_alloc && !cfg.verify_mode) {
         eu4_slab::InitSlabAllocator(eu4_base, cfg.log_path);
     }
@@ -4339,4 +4199,4 @@ void ShutdownVarAccel(bool process_terminating) {
     }
 }
 
-} // namespace eu4_accel
+}

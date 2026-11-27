@@ -39,7 +39,6 @@ FnGetSrcProv g_fn_trig_src_prov = nullptr;
 FnGetSrcCountry g_fn_trig_src_country = nullptr;
 FnLookupProvGroup g_fn_lookup_prov_group = nullptr;
 
-// Telemetry (hot-path counters non-atomic to avoid LOCK XADD pipeline stalls)
 uint64_t g_every_prov_calls = 0;
 uint64_t g_every_prov_fast_calls = 0;
 uint64_t g_every_prov_indexed_calls = 0;
@@ -63,13 +62,8 @@ uint64_t g_and_unwraps = 0;
 uint16_t g_flag_hot_cnt[65536]{};
 uint64_t g_bs_verify_ctr = 0;
 
-// ============================================================================
-// Database-Grade Self-Healing Dense Bitset Inverted Index (O(N^2) -> O(K)!)
-// Maps flag_id -> dense bitset over `all_provs` indices (2 KB, L1-cache resident!)
-// Preserves EXACT native EU4 iteration order & handles live self-mutation!
-// ============================================================================
 constexpr uint32_t kMaxAllProvBits = 16384;
-constexpr uint32_t kBitsetWords    = kMaxAllProvBits / 64; // 256 words = 2 KB
+constexpr uint32_t kBitsetWords    = kMaxAllProvBits / 64;
 
 struct FlagBitset {
     std::atomic<uint32_t> valid_gen{0};
@@ -80,7 +74,6 @@ struct FlagBitset {
 std::atomic<uint32_t> g_flag_idx_gen{1};
 std::atomic<FlagBitset*> g_flag_bitsets[65536]{};
 
-// Mapping pid -> all_provs index (rebuilt lazily per generation alongside first index build)
 SRWLOCK g_map_lock = SRWLOCK_INIT;
 std::atomic<uint32_t> g_pid_map_gen{0};
 int16_t g_pid_to_allprov_idx[16384];
@@ -90,7 +83,7 @@ void EnsurePidMapBuilt(uint8_t* const* all_provs, int32_t prov_cnt, uint32_t gen
     if (g_pid_map_gen.load(std::memory_order_acquire) == gen) return;
     AcquireSRWLockExclusive(&g_map_lock);
     if (g_pid_map_gen.load(std::memory_order_relaxed) != gen) {
-        memset(g_pid_to_allprov_idx, 0xFF, sizeof(g_pid_to_allprov_idx)); // -1
+        memset(g_pid_to_allprov_idx, 0xFF, sizeof(g_pid_to_allprov_idx));
         int32_t lim = (prov_cnt > static_cast<int32_t>(kMaxAllProvBits))
                           ? static_cast<int32_t>(kMaxAllProvBits) : prov_cnt;
         for (int32_t i = 0; i < lim; ++i) {
@@ -127,7 +120,6 @@ FlagBitset* GetOrBuildFlagBitset(uint16_t flag_id, uint8_t* const* all_provs, in
         }
     }
 
-    // Build bitset lazily (once per flag_id per game load/reset, takes ~15 microseconds!)
     int32_t lim = (prov_cnt > static_cast<int32_t>(kMaxAllProvBits))
                       ? static_cast<int32_t>(kMaxAllProvBits) : prov_cnt;
     uint32_t nwords = static_cast<uint32_t>((lim + 63) >> 6);
@@ -148,7 +140,6 @@ FlagBitset* GetOrBuildFlagBitset(uint16_t flag_id, uint8_t* const* all_provs, in
     return bs;
 }
 
-// 2B: Formula Registry storage
 constexpr size_t kMaxFormulas = 64;
 FormulaEntry g_formulas[kMaxFormulas]{};
 size_t g_formula_cnt = 0;
@@ -199,12 +190,10 @@ FormulaExecFn LookupRegisteredFormula(void* eff_void) {
     return nullptr;
 }
 
-// Recursively unwrap nested CAndTrigger wrappers (M&T compiler wraps filters in AND = { ... }!)
 bool ExtractLimitTrigger(void* t, EveryProvPlan* plan, int depth) {
     if (!t) return true;
     uintptr_t vt = *reinterpret_cast<const uintptr_t*>(t);
 
-    // Unwrap nested CAndTrigger / CLimitTrigger (all 8 vtables share RVA_Fn_AndTrigEval @ +0x30)
     if (depth < 8 && *reinterpret_cast<const uintptr_t*>(vt + 0x30) == (g_eu4_base + eu4::RVA_Fn_AndTrigEval)) {
         auto* tr = reinterpret_cast<const uint8_t*>(t);
         auto* arr = *reinterpret_cast<void* const* const*>(tr + 0x08);
@@ -447,10 +436,6 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
     uint64_t l_scan = 0, l_skip_v = 0, l_skip_f = 0, l_exec = 0;
     eu4_accel::EnterBatchScope();
 
-    // ========================================================================
-    // O(K) INVERTED DENSE BITSET FAST PATH (when >= 1 has_province_flag filter!)
-    // Avoids scanning 4,300 provinces (50 MB L3 thrash) -> scans 2 KB L1 bitset!
-    // ========================================================================
     if (plan->flag_cnt >= 1 && prov_cnt <= static_cast<int32_t>(kMaxAllProvBits)) {
         ++g_every_prov_indexed_calls;
         FlagBitset* bsets[4] = {};
@@ -461,8 +446,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
 
         uint64_t local_heals = 0;
         for (uint32_t w = 0; w < nwords; ++w) {
-            // Re-read live words with a cursor `bit_cursor` so live self-mutation inside loop body
-            // (setting/clearing flags on future provinces in the same word or later words) is 100% exact!
+
             uint32_t bit_cursor = 0;
             for (;;) {
                 uint64_t mask = bsets[0]->words[w].load(std::memory_order_acquire);
@@ -483,11 +467,11 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
                 if (idx >= prov_cnt) break;
 
                 uint8_t* p = all_provs[idx];
+                // Check (info[0x228] & 8) live since colonization toggles it dynamically.
                 const uint8_t* info = *reinterpret_cast<const uint8_t* const*>(p + 0x28);
-                if (!info || (info[0x228] & 8) == 0) continue; // live colonized/land check!
+                if (!info || (info[0x228] & 8) == 0) continue;
                 int32_t pid = *reinterpret_cast<const int32_t*>(p + 0x20);
 
-                // Self-healing verification (catches any expired timed flags -> clears stale bit in ~1.5ns!)
                 bool flags_ok = true;
                 for (uint32_t fi = 0; fi < plan->flag_cnt; ++fi) {
                     if (!eu4_accel::HasProvinceFlagFast(pid, plan->flag_ids[fi])) {
@@ -501,7 +485,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
 
                 TestAndRunProvince(eff_void, plan, child_scope, pid, arg3,
                                    resolved_rhs, cross_tbl, cross_cv, cross_valid, any_cross,
-                                   false, // flags already verified!
+                                   false,
                                    l_scan, l_skip_v, l_skip_f, l_exec);
             }
         }
@@ -676,7 +660,7 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
     eu4_accel::EnterBatchScope();
 
     if (lim_cnt == 0) {
-        // v8.0 Zero-limit every_owned_province fast path (zero HeapAlloc, loop-wide mod/estate batching!)
+
         for (int32_t i = 0; i < cnt; ++i) {
             int32_t pid = pids[i];
             if (pid <= 0) continue;
@@ -706,7 +690,6 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
     g_provs_body_exec += l_exec;
 }
 
-// v7.0 M5: Primary province_group / contgroup (vtbl 0x1CA31B8 -> fn 0x632B60, 2.20s on Jan 2!)
 void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t arg3, uint64_t a4) {
     ++g_prov_group2_calls;
     if (!g_cfg.loop_prefilter || eu4_accel::IsVerifyMode() || !eff_void || !parent_scope ||
@@ -768,7 +751,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
     eu4_accel::EnterBatchScope();
 
     if (lim_cnt == 0) {
-        // Zero-limit province_group: skip EU4's per-call HeapAlloc vector copy & run ExecuteCompoundFast directly!
+
         for (ptrdiff_t i = 0; i < cnt; ++i) {
             int32_t pid = beg[i];
             if (pid <= 0) continue;
@@ -798,7 +781,6 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
     g_provs_body_exec += l_exec;
 }
 
-// v7.0 M5: CAnyProvinceTrigger (vtbl 0x1CFDA80 -> fn 0xC1F860) O(K) Bitset Index Accelerator!
 EveryProvPlan* GetOrBuildTrigPlan(void* trig_void) {
     uintptr_t k = reinterpret_cast<uintptr_t>(trig_void) | 1ULL;
     uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 15)) & kPlanCacheMask;
@@ -868,7 +850,6 @@ bool __fastcall DetourAnyProvTrig(void* trig_void, void* parent_scope, uint64_t 
         bsets[fi] = GetOrBuildFlagBitset(plan->flag_ids[fi], all_provs, prov_cnt);
     }
 
-    // Fast O(1) rejection if intersection is completely empty across all 64-bit words!
     bool any_bit = false;
     for (uint32_t w = 0; w < nwords; ++w) {
         uint64_t m = bsets[0]->words[w].load(std::memory_order_acquire);
@@ -911,7 +892,7 @@ bool __fastcall DetourAnyProvTrig(void* trig_void, void* parent_scope, uint64_t 
 
             uint8_t* p = all_provs[idx];
             const uint8_t* info = *reinterpret_cast<const uint8_t* const*>(p + 0x28);
-            // Exact 0xC1F8B3..0xC1F8C3 filter: land (bit3 of +0x228) & not impassable/wasteland (bit3 of +0x229 == 0)
+
             if (!info || (info[0x228] & 8) == 0 || (info[0x229] & 8) != 0) continue;
 
             ++touched;
@@ -1011,7 +992,7 @@ void WriteMtCustomStats() {
     fclose(f);
 }
 
-} // namespace
+}
 
 void NotifyProvFlagSet(int32_t pid, uint16_t flag_id) {
     if (pid <= 0 || pid >= 16384) return;
@@ -1035,7 +1016,7 @@ void NotifyProvFlagClear(int32_t pid, uint16_t flag_id) {
     if (g_pid_map_gen.load(std::memory_order_acquire) != gen) return;
     int16_t idx = g_pid_to_allprov_idx[pid];
     if (idx >= 0 && idx < static_cast<int32_t>(kMaxAllProvBits)) {
-        // Only clear if the flag is NOT also present in the province's other CFlags container!
+
         if (!eu4_accel::HasProvinceFlagFast(pid, flag_id)) {
             bs->words[static_cast<uint32_t>(idx) >> 6].fetch_and(~(1ULL << (idx & 63)), std::memory_order_release);
         }
@@ -1051,7 +1032,7 @@ bool TryQueryProvFlagBitset(int32_t pid, uint16_t flag_id, bool& out_has_flag) {
     uint32_t gen = g_flag_idx_gen.load(std::memory_order_acquire);
     FlagBitset* bs = g_flag_bitsets[flag_id].load(std::memory_order_acquire);
     if (!bs || bs->valid_gen.load(std::memory_order_acquire) != gen) {
-        // Lazily auto-promote hot flags (like Feb 1 flag_id=2430 @ 30.2M checks!) to L1 bitset after 256 checks
+
         if (++g_flag_hot_cnt[flag_id] == 256) {
             uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
             if (gs) {
@@ -1066,10 +1047,10 @@ bool TryQueryProvFlagBitset(int32_t pid, uint16_t flag_id, bool& out_has_flag) {
     }
     if (g_pid_map_gen.load(std::memory_order_acquire) != gen) return false;
     int16_t idx = g_pid_to_allprov_idx[pid];
-    if (idx < 0 || idx >= static_cast<int32_t>(kMaxAllProvBits)) return false; // sea/unmapped -> SSE2 fallback
+    if (idx < 0 || idx >= static_cast<int32_t>(kMaxAllProvBits)) return false;
     uint64_t bit = 1ULL << (idx & 63);
     bool res = (bs->words[static_cast<uint32_t>(idx) >> 6].load(std::memory_order_relaxed) & bit) != 0;
-    // 1-in-4096 self-healing safety check (catches expired timed flags automatically!)
+
     if ((++g_bs_verify_ctr & 4095ULL) == 0) {
         bool real = eu4_accel::HasProvinceFlagFast(pid, flag_id);
         if (real != res) {
@@ -1173,4 +1154,4 @@ void ShutdownMtCustom() {
     WriteMtCustomStats();
 }
 
-} // namespace mt_custom
+}

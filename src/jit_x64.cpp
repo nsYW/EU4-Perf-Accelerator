@@ -29,7 +29,6 @@ constexpr int32_t kRtNativeTrig  = static_cast<int32_t>(offsetof(JitRuntime, nat
 constexpr int32_t kRtProvFlag    = static_cast<int32_t>(offsetof(JitRuntime, prov_flag_cb));
 constexpr int32_t kRtCountryFlag = static_cast<int32_t>(offsetof(JitRuntime, country_flag_cb));
 
-// Executable JIT code slab allocator (2 MB slabs)
 SRWLOCK g_code_lock = SRWLOCK_INIT;
 uint8_t* g_code_slab = nullptr;
 size_t g_code_off = 0;
@@ -58,19 +57,6 @@ void* AllocExecCode(size_t bytes) {
     return out;
 }
 
-// ============================================================================
-// Register-Cached Native x64 Machine-Code Emitter (v4.0)
-//
-// Persistent Register Allocation:
-//   r12 = FlatTable* dst_tbl
-//   r13 = FlatTable* rd_tbl (may be nullptr)
-//   r14 = void*      scope
-//   r15 = uint64_t   arg3
-//   rbx = const JitRuntime* rt
-//   r10 = cached VarChunk* for dst_tbl (valid when cached_dst_ci >= 0; guaranteed NON-NULL when cached_dst_nonnull!)
-//   r11 = cached VarChunk* for rd_tbl  (valid when cached_rd_ci >= 0; may be null if chunk not allocated)
-//   NOTE: r10/r11 are volatile across calls -> invalidated at every helper call AND every branch target!
-// ============================================================================
 struct X64Asm {
     std::vector<uint8_t> code;
     int32_t cached_dst_ci = -1;
@@ -132,41 +118,40 @@ struct X64Asm {
     }
 
     void EmitPrologue() {
-        B(0x53);       // push rbx
-        B(0x55);       // push rbp
-        B(0x56);       // push rsi
-        B(0x57);       // push rdi
-        B(0x41, 0x54); // push r12
-        B(0x41, 0x55); // push r13
-        B(0x41, 0x56); // push r14
-        B(0x41, 0x57); // push r15
-        B(0x48, 0x83, 0xEC, 0x38); // sub rsp, 0x38
-        B(0x49, 0x89, 0xCC); // mov r12, rcx (dst_tbl)
-        B(0x49, 0x89, 0xD5); // mov r13, rdx (rd_tbl)
-        B(0x4D, 0x89, 0xC6); // mov r14, r8  (scope)
-        B(0x4D, 0x89, 0xCF); // mov r15, r9  (arg3)
-        B(0x48, 0x8B, 0x9C, 0x24); I32(0xA0); // mov rbx, [rsp + 0xA0] (rt)
+        B(0x53);
+        B(0x55);
+        B(0x56);
+        B(0x57);
+        B(0x41, 0x54);
+        B(0x41, 0x55);
+        B(0x41, 0x56);
+        B(0x41, 0x57);
+        B(0x48, 0x83, 0xEC, 0x38);
+        B(0x49, 0x89, 0xCC);
+        B(0x49, 0x89, 0xD5);
+        B(0x4D, 0x89, 0xC6);
+        B(0x4D, 0x89, 0xCF);
+        B(0x48, 0x8B, 0x9C, 0x24); I32(0xA0);
     }
 
     void EmitEpilogue() {
-        B(0x48, 0x83, 0xC4, 0x38); // add rsp, 0x38
-        B(0x41, 0x5F); // pop r15
-        B(0x41, 0x5E); // pop r14
-        B(0x41, 0x5D); // pop r13
-        B(0x41, 0x5C); // pop r12
-        B(0x5F);       // pop rdi
-        B(0x5E);       // pop rsi
-        B(0x5D);       // pop rbp
-        B(0x5B);       // pop rbx
-        B(0xC3);       // ret
+        B(0x48, 0x83, 0xC4, 0x38);
+        B(0x41, 0x5F);
+        B(0x41, 0x5E);
+        B(0x41, 0x5D);
+        B(0x41, 0x5C);
+        B(0x5F);
+        B(0x5E);
+        B(0x5D);
+        B(0x5B);
+        B(0xC3);
     }
 
-    // Compact `mov eax, [r10/r11 + disp]`
     void EmitLoadValFromReg(bool is_r11, int32_t val_off) {
-        // r10 = reg 2 (REX.B=1, rm=2); r11 = reg 3 (REX.B=1, rm=3)
+
         uint8_t rm = is_r11 ? 3 : 2;
         if (val_off == 0) {
-            B(0x41, 0x8B, rm); // mov eax, [r10/r11]
+            B(0x41, 0x8B, rm);
         } else if (val_off >= -128 && val_off <= 127) {
             B(0x41, 0x8B, static_cast<uint8_t>(0x40 | rm), static_cast<uint8_t>(val_off));
         } else {
@@ -174,10 +159,9 @@ struct X64Asm {
         }
     }
 
-    // Compact `mov [r10 + disp], eax`
     void EmitStoreValToR10(int32_t val_off) {
         if (val_off == 0) {
-            B(0x41, 0x89, 0x02); // mov [r10], eax
+            B(0x41, 0x89, 0x02);
         } else if (val_off >= -128 && val_off <= 127) {
             B(0x41, 0x89, 0x42, static_cast<uint8_t>(val_off));
         } else {
@@ -185,8 +169,6 @@ struct X64Asm {
         }
     }
 
-    // Register-Cached ReadVar: loads `eax = FlatGetNoImport(use_rd ? r13 : r12, var_id)`
-    // When chunk ci is ALREADY cached in r10 (dst) or r11 (rd), emits as few as 1-4 instructions!
     void EmitReadVar(bool use_rd, uint16_t var_id) {
         int32_t ci = static_cast<int32_t>(var_id >> kChunkShift);
         int32_t val_off = static_cast<int32_t>((var_id & kChunkMask) * 4);
@@ -195,58 +177,53 @@ struct X64Asm {
         if (!use_rd) {
             if (cached_dst_ci == ci) {
                 if (cached_dst_nonnull) {
-                    // HOTTEST PATH: 1 single instruction!
+
                     EmitLoadValFromReg(false, val_off);
                     return;
                 }
-                B(0x31, 0xC0); // xor eax, eax
-                B(0x4D, 0x85, 0xD2); // test r10, r10
+                B(0x31, 0xC0);
+                B(0x4D, 0x85, 0xD2);
                 size_t jz = EmitJcc8(0x74);
                 EmitLoadValFromReg(false, val_off);
                 Patch8(jz);
                 return;
             }
-            // Load chunk into r10: mov r10, [r12 + ch_off] (REX=4D, 8B, ModRM=94, SIB=24, disp32)
+
             B(0x4D, 0x8B, 0x94, 0x24); I32(ch_off);
             cached_dst_ci = ci;
             cached_dst_nonnull = false;
-            B(0x31, 0xC0); // xor eax, eax
-            B(0x4D, 0x85, 0xD2); // test r10, r10
+            B(0x31, 0xC0);
+            B(0x4D, 0x85, 0xD2);
             size_t jz = EmitJcc8(0x74);
             EmitLoadValFromReg(false, val_off);
             Patch8(jz);
             return;
         }
 
-        // use_rd == true (r13 -> cached in r11)
         if (cached_rd_ci == ci) {
-            B(0x31, 0xC0); // xor eax, eax
-            B(0x4D, 0x85, 0xDB); // test r11, r11
+            B(0x31, 0xC0);
+            B(0x4D, 0x85, 0xDB);
             size_t jz = EmitJcc8(0x74);
             EmitLoadValFromReg(true, val_off);
             Patch8(jz);
             return;
         }
 
-        // Load rd chunk into r11 (0 if r13 == nullptr)
-        B(0x45, 0x31, 0xDB); // xor r11d, r11d
-        B(0x4D, 0x85, 0xED); // test r13, r13
+        B(0x45, 0x31, 0xDB);
+        B(0x4D, 0x85, 0xED);
         size_t jz_rd = EmitJcc8(0x74);
-        // mov r11, [r13 + ch_off] (REX=4D, 8B, ModRM=9D, disp32)
+
         B(0x4D, 0x8B, 0x9D); I32(ch_off);
         Patch8(jz_rd);
         cached_rd_ci = ci;
 
-        B(0x31, 0xC0); // xor eax, eax
-        B(0x4D, 0x85, 0xDB); // test r11, r11
+        B(0x31, 0xC0);
+        B(0x4D, 0x85, 0xDB);
         size_t jz_ch = EmitJcc8(0x74);
         EmitLoadValFromReg(true, val_off);
         Patch8(jz_ch);
     }
 
-    // Register-Cached WriteVar: stores `FlatSetNoImport(r12, var_id, eax)`
-    // After writing, r10 is GUARANTEED non-null for chunk `ci` (unless OOM, which jumps past store)!
-    // NOTE: if a write allocates a fresh chunk, invalidate cached_rd_ci in case rd_tbl == dst_tbl!
     void EmitWriteVar(uint16_t var_id) {
         int32_t ci = static_cast<int32_t>(var_id >> kChunkShift);
         uint32_t slot = var_id & kChunkMask;
@@ -261,55 +238,52 @@ struct X64Asm {
 
         if (!already_nonnull) {
             if (cached_dst_ci != ci) {
-                // mov r10, [r12 + ch_off]
+
                 B(0x4D, 0x8B, 0x94, 0x24); I32(ch_off);
             }
-            B(0x4D, 0x85, 0xD2); // test r10, r10
+            B(0x4D, 0x85, 0xD2);
             size_t jnz_have = EmitJcc8(0x75);
 
-            // Cold path: allocate chunk via rt->alloc_chunk(r12, ci)
-            // Note: alloc_chunk clobbers r10 & r11! We restore r10 = rax, and invalidate cached_rd_ci below.
-            B(0x89, 0xC5); // mov ebp, eax (save val)
-            B(0x4C, 0x89, 0xE1); // mov rcx, r12
-            B(0xBA); I32(ci); // mov edx, ci
-            B(0xFF, 0x53, static_cast<uint8_t>(kRtAllocChunk)); // call [rbx + kRtAllocChunk]
-            B(0x49, 0x89, 0xC2); // mov r10, rax
-            B(0x89, 0xE8); // mov eax, ebp
-            B(0x4D, 0x85, 0xD2); // test r10, r10
+            B(0x89, 0xC5);
+            B(0x4C, 0x89, 0xE1);
+            B(0xBA); I32(ci);
+            B(0xFF, 0x53, static_cast<uint8_t>(kRtAllocChunk));
+            B(0x49, 0x89, 0xC2);
+            B(0x89, 0xE8);
+            B(0x4D, 0x85, 0xD2);
             jz_fail = EmitJcc8(0x74);
 
             Patch8(jnz_have);
-            // Because cold path might have run & clobbered r11 (and allocated a chunk rd_tbl may now see):
+
             cached_rd_ci = -1;
         }
 
         EmitStoreValToR10(val_off);
-        // Set present & dirty bit (compact 32-bit imm if bit < 0x80000000, else mov rcx, imm64!)
+
         if (bit < 0x80000000ULL) {
-            // or qword ptr [r10 + pres_off], imm32 (REX=49, 81, ModRM=8A (reg=1, rm=2(r10)), disp32, imm32)
+
             B(0x49, 0x81, 0x8A); I32(pres_off); I32(static_cast<int32_t>(bit));
             B(0x49, 0x81, 0x8A); I32(dirty_off); I32(static_cast<int32_t>(bit));
         } else {
-            B(0x48, 0xB9); U64(bit); // mov rcx, imm64
-            // or qword ptr [r10 + pres_off], rcx (REX=49, 09, ModRM=8A, disp32)
+            B(0x48, 0xB9); U64(bit);
+
             B(0x49, 0x09, 0x8A); I32(pres_off);
             B(0x49, 0x09, 0x8A); I32(dirty_off);
         }
-        // mov byte ptr [r12 + kOffHasDirty], 1
+
         B(0x41, 0xC6, 0x44, 0x24); B(static_cast<uint8_t>(kOffHasDirty), 1);
 
         if (!already_nonnull) {
             Patch8(jz_fail);
-            // If we took jz_fail (OOM), r10 is 0; otherwise r10 is guaranteed non-null for ci.
-            // To be 100% OOM-safe, only mark nonnull when we don't care about OOM (VirtualAlloc never returns null unless out of 128TB VA).
+
             cached_dst_ci = ci;
             cached_dst_nonnull = true;
         }
     }
 
     void EmitFixedAdd() {
-        B(0x89, 0xC1); // mov ecx, eax
-        B(0x01, 0xD0); // add eax, edx
+        B(0x89, 0xC1);
+        B(0x01, 0xD0);
         size_t jno_ok = EmitJcc8(0x71);
         B(0x85, 0xC9);
         size_t jle_neg = EmitJcc8(0x7E);
@@ -342,15 +316,15 @@ struct X64Asm {
     }
 
     void EmitFixedMul() {
-        B(0x89, 0xC6);       // mov esi, eax
-        B(0x48, 0x63, 0xC0); // movsxd rax, eax
-        B(0x48, 0x63, 0xD7); // movsxd rdx, edi
-        B(0x48, 0x0F, 0xAF, 0xC2); // imul rax, rdx
-        B(0x48, 0x99);       // cqo
-        B(0xB9); I32(1000);  // mov ecx, 1000
-        B(0x48, 0xF7, 0xF9); // idiv rcx
-        B(0x48, 0x63, 0xC8); // movsxd rcx, eax
-        B(0x48, 0x39, 0xC1); // cmp rcx, rax
+        B(0x89, 0xC6);
+        B(0x48, 0x63, 0xC0);
+        B(0x48, 0x63, 0xD7);
+        B(0x48, 0x0F, 0xAF, 0xC2);
+        B(0x48, 0x99);
+        B(0xB9); I32(1000);
+        B(0x48, 0xF7, 0xF9);
+        B(0x48, 0x63, 0xC8);
+        B(0x48, 0x39, 0xC1);
         size_t je_ok = EmitJcc8(0x74);
         B(0x85, 0xF6);
         size_t jz_d1 = EmitJcc8(0x74);
@@ -411,21 +385,21 @@ struct X64Asm {
 
     void EmitCall5Helper(void* first_arg_ptr, uint8_t rt_off) {
         B(0x48, 0xB9); U64(reinterpret_cast<uint64_t>(first_arg_ptr));
-        B(0x4C, 0x89, 0xF2); // mov rdx, r14 (scope)
-        B(0x4D, 0x89, 0xF8); // mov r8, r15  (arg3)
-        B(0x4D, 0x89, 0xE1); // mov r9, r12  (dst_tbl)
-        B(0x4C, 0x89, 0x6C, 0x24, 0x20); // mov [rsp+0x20], r13 (rd_tbl)
+        B(0x4C, 0x89, 0xF2);
+        B(0x4D, 0x89, 0xF8);
+        B(0x4D, 0x89, 0xE1);
+        B(0x4C, 0x89, 0x6C, 0x24, 0x20);
         B(0xFF, 0x53, rt_off);
         InvalidateChunkCache();
     }
 };
 
-} // namespace
+}
 
+// Fixed registers: r12=ctx, r13=rd_tbl, r14=wr_tbl, r15=cur_scope, rbx=orig_scope, rdi/rsi=cached chunks.
 JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count) {
     if (!ops || count == 0 || count > 16384) return nullptr;
 
-    // Pre-identify all branch target IPs so we invalidate register-cached chunks at basic-block boundaries!
     std::vector<uint8_t> is_target(count + 1, 0);
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t op = ops[i].op;
@@ -504,7 +478,7 @@ JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count) {
                 break;
 
             case MOP_DIV_IMM: {
-                // Exact EU4 14066484D semantics: divisor == 0 is replaced by 1 (0.001) — ZERO flush, ZERO error.log I/O!
+
                 int32_t div_imm = (m.imm == 0) ? 1 : m.imm;
                 a.EmitReadVar(false, m.lhs_id);
                 a.B(0xBF); a.I32(div_imm);
@@ -514,12 +488,12 @@ JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count) {
             }
 
             case MOP_DIV_VAR: {
-                // Branchless exact EU4 semantics: if (rhs == 0) rhs = 1! (2 CPU cycles, ZERO callbacks, ZERO flushes!)
+
                 a.EmitReadVar(true, m.rhs_id);
-                a.B(0x89, 0xC7);       // mov edi, eax (rhs)
-                a.B(0xB9); a.I32(1);   // mov ecx, 1
-                a.B(0x85, 0xFF);       // test edi, edi
-                a.B(0x0F, 0x44, 0xF9); // cmove edi, ecx (if rhs == 0 -> rhs = 1)
+                a.B(0x89, 0xC7);
+                a.B(0xB9); a.I32(1);
+                a.B(0x85, 0xFF);
+                a.B(0x0F, 0x44, 0xF9);
                 a.EmitReadVar(false, m.lhs_id);
                 a.EmitFixedDivNonZero();
                 a.EmitWriteVar(m.lhs_id);
@@ -629,13 +603,6 @@ JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count) {
     return reinterpret_cast<JitBlockFn>(mem);
 }
 
-// ============================================================================
-// Native x64 Trigger JIT Compiler (v6.0):
-//   bool __fastcall fn(FlatTable* rd_tbl [rcx], void* scope [rdx], const JitRuntime* rt [r8])
-//   target_ip == count     -> return true
-//   target_ip == count + 1 -> return false
-//   Lightweight 3-reg prologue (rbx, r13, r14) — uses volatile ecx for var-vs-var!
-// ============================================================================
 JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_native_calls) {
     if (!ops || count == 0 || count > 2048) return nullptr;
 
@@ -651,14 +618,13 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
     a.code.reserve(count * 24 + 48);
     std::vector<size_t> op_offsets(count + 2, 0);
 
-    // Lightweight prologue: 3 pushes (24B) + 8B retaddr = 32B (16B aligned) + 0x20 shadow = 16B aligned!
-    a.B(0x53);             // push rbx
-    a.B(0x41, 0x55);       // push r13
-    a.B(0x41, 0x56);       // push r14
-    a.B(0x48, 0x83, 0xEC, 0x20); // sub rsp, 0x20
-    a.B(0x49, 0x89, 0xCD); // mov r13, rcx (rd_tbl)
-    a.B(0x49, 0x89, 0xD6); // mov r14, rdx (scope)
-    a.B(0x4C, 0x89, 0xC3); // mov rbx, r8  (rt)
+    a.B(0x53);
+    a.B(0x41, 0x55);
+    a.B(0x41, 0x56);
+    a.B(0x48, 0x83, 0xEC, 0x20);
+    a.B(0x49, 0x89, 0xCD);
+    a.B(0x49, 0x89, 0xD6);
+    a.B(0x4C, 0x89, 0xC3);
 
     for (uint32_t i = 0; i < count; ++i) {
         if (is_target[i]) a.InvalidateChunkCache();
@@ -675,9 +641,9 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
 
             case MOP_JZ_CHECK_VAR:
                 a.EmitReadVar(true, m.rhs_id);
-                a.B(0x89, 0xC1); // mov ecx, eax (volatile! preserves rdi!)
+                a.B(0x89, 0xC1);
                 a.EmitReadVar(true, m.lhs_id);
-                a.B(0x39, 0xC8); // cmp eax, ecx (lhs vs rhs)
+                a.B(0x39, 0xC8);
                 a.EmitJccIp(inv ? 0x8D : 0x8C, m.target_ip);
                 break;
 
@@ -689,14 +655,14 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
 
             case MOP_JZ_ISEQ_VAR:
                 a.EmitReadVar(true, m.rhs_id);
-                a.B(0x89, 0xC1); // mov ecx, eax
+                a.B(0x89, 0xC1);
                 a.EmitReadVar(true, m.lhs_id);
-                a.B(0x39, 0xC8); // cmp eax, ecx
+                a.B(0x39, 0xC8);
                 a.EmitJccIp(inv ? 0x84 : 0x85, m.target_ip);
                 break;
 
             case MOP_JZ_PROV_FLAG:
-                a.B(0x4C, 0x89, 0xF1); // mov rcx, r14 (scope)
+                a.B(0x4C, 0x89, 0xF1);
                 a.B(0xBA); a.I32(static_cast<int32_t>(m.lhs_id));
                 a.B(0xFF, 0x53, static_cast<uint8_t>(kRtProvFlag));
                 a.InvalidateChunkCache();
@@ -715,13 +681,13 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
 
             case MOP_JZ_NATIVE_TRIG:
                 a.B(0x48, 0xB9); a.U64(reinterpret_cast<uint64_t>(m.native_ptr));
-                a.B(0x4C, 0x89, 0xF2); // mov rdx, r14 (scope)
+                a.B(0x4C, 0x89, 0xF2);
                 if (direct_native_calls && m.direct_fn) {
-                    // v9.0 Direct Call: bypasses JitNativeTrigCb, vtable load, X-Ray branch & dirty-batch check!
-                    a.B(0x45, 0x31, 0xC0); // xor r8d, r8d
-                    a.B(0x45, 0x31, 0xC9); // xor r9d, r9d
-                    a.B(0x48, 0xB8); a.U64(reinterpret_cast<uint64_t>(m.direct_fn)); // mov rax, direct_fn
-                    a.B(0xFF, 0xD0);       // call rax
+
+                    a.B(0x45, 0x31, 0xC0);
+                    a.B(0x45, 0x31, 0xC9);
+                    a.B(0x48, 0xB8); a.U64(reinterpret_cast<uint64_t>(m.direct_fn));
+                    a.B(0xFF, 0xD0);
                 } else {
                     a.B(0xFF, 0x53, static_cast<uint8_t>(kRtNativeTrig));
                 }
@@ -740,22 +706,19 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
         }
     }
 
-    // Label count: return true
     op_offsets[count] = a.code.size();
-    a.B(0xB8); a.I32(1); // mov eax, 1
+    a.B(0xB8); a.I32(1);
     size_t jmp_epi = a.EmitJmp8();
 
-    // Label count + 1: return false
     op_offsets[count + 1] = a.code.size();
-    a.B(0x31, 0xC0); // xor eax, eax
+    a.B(0x31, 0xC0);
 
-    // Epilogue
     a.Patch8(jmp_epi);
-    a.B(0x48, 0x83, 0xC4, 0x20); // add rsp, 0x20
-    a.B(0x41, 0x5E); // pop r14
-    a.B(0x41, 0x5D); // pop r13
-    a.B(0x5B);       // pop rbx
-    a.B(0xC3);       // ret
+    a.B(0x48, 0x83, 0xC4, 0x20);
+    a.B(0x41, 0x5E);
+    a.B(0x41, 0x5D);
+    a.B(0x5B);
+    a.B(0xC3);
 
     for (const auto& fx : a.fixups) {
         if (fx.target_ip > count + 1) return nullptr;
@@ -778,4 +741,4 @@ uint64_t GetJitCompiledCount()     { return g_jit_compiled.load(std::memory_orde
 uint64_t GetJitTrigCompiledCount() { return g_jit_trig_compiled.load(std::memory_order_relaxed); }
 uint64_t GetJitBytesEmitted()      { return g_jit_bytes.load(std::memory_order_relaxed); }
 
-} // namespace eu4_jit
+}

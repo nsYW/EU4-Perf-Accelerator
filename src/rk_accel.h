@@ -4,11 +4,11 @@
 namespace eu4_rk {
 
 struct RkConfig {
-    bool fast_refresh_knowledge = true; // v10.0 A1 + v11.0 Outer Fast-Skip: RefreshKnowledge O(N*P) -> O(P_own)
-    bool fast_truce_check       = true; // v10.0 A2: CRelation::UpdateTruce 40B leaf no-op fast-path
-    bool fast_rel_noop          = true; // v11.0 N2: A758C0 + A6BCF0 + 35A470 pure leaf fast-paths (124M+ calls!)
-    bool fast_ai_prov_val       = true; // v11.0 N1: CAIStrategy::CalcProvinceValue (0x187AD0) land+disc prefilter + O(1) harm
-    bool verify_rk              = false;// Dual-track shadow verifier (proves 0 mismatches!)
+    bool fast_refresh_knowledge = true;
+    bool fast_truce_check       = true;
+    bool fast_rel_noop          = true;
+    bool fast_ai_prov_val       = true;
+    bool verify_rk              = false;
     char log_path[512]          = {};
 };
 
@@ -32,7 +32,7 @@ struct RkStats {
     uint32_t static_col_provs;
     double   rk_total_ms;
     double   rk_prep_ms;
-    // v11.0 AI CalcProvinceValue stats
+
     uint64_t pv_calls;
     uint64_t pv_early_ctry_skips;
     uint64_t pv_total_provs;
@@ -48,12 +48,10 @@ struct RkStats {
 bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg);
 void ShutdownRkAccel();
 
-// Mark religion-group ownership index dirty (called from DailySub / MonthlySub / ProvReset)
 void MarkWorldReligDirty();
 
-// Reset static map topology on campaign reload / ProvReset
 void InvalidateStaticMap();
 
 RkStats GetRkStats();
 
-} // namespace eu4_rk
+}

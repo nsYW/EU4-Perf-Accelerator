@@ -15,7 +15,7 @@ enum Bucket : int {
     B_DAILY_SUB = 0,
     B_MONTHLY_SUB,
     B_YEARLY_SUB,
-    // Top-level variable effects & triggers (non-overlapping with each other)
+
     B_SET_VAR_EFF,
     B_CHANGE_VAR_EFF,
     B_SUB_VAR_EFF,
@@ -24,15 +24,15 @@ enum Bucket : int {
     B_EXPORT_VAR_EFF,
     B_CHECK_VAR_TRIG,
     B_ISEQ_VAR_TRIG,
-    // Low-level CVariables helpers (called inside Effects/Triggers AND directly by engine/UI)
+
     B_GET_FROM_SCOPE,
     B_GET_TARGET_VARS,
     B_GET_VARIABLE,
     B_SET_VARIABLE,
-    // Modifiers
+
     B_COUNTRY_CALC_MOD,
     B_ADD_TEMP_MOD_EFF,
-    // Special composite bucket: union (non-double-counted) of all Variable Effect/Trigger/CVariables time
+
     B_VAR_UNION,
     B_COUNT
 };
@@ -93,7 +93,6 @@ bool g_in_daily_update = false;
 DayStats g_day{};
 CumulativeStats g_cum{};
 
-// Nesting depth to track exact non-overlapping union of all variable-engine time
 thread_local int t_var_depth = 0;
 thread_local uint64_t t_var_enter_tsc = 0;
 
@@ -206,11 +205,10 @@ void CalibrateTsc() {
     if (t1 > t0 && elapsed_ms > 1.0) {
         g_tsc_to_ms = elapsed_ms / static_cast<double>(t1 - t0);
     } else {
-        g_tsc_to_ms = 1.0 / 3000000.0; // fallback 3 GHz
+        g_tsc_to_ms = 1.0 / 3000000.0;
     }
 }
 
-// Generic wrapper for non-var buckets
 template <int B, Fn4* OrigPtr>
 uint64_t __fastcall HookSimple(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     if (!g_in_daily_update) {
@@ -224,7 +222,6 @@ uint64_t __fastcall HookSimple(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     return ret;
 }
 
-// Generic wrapper for variable-engine buckets (also updates non-overlapping B_VAR_UNION)
 template <int B, Fn4* OrigPtr>
 uint64_t __fastcall HookVar(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     if (!g_in_daily_update) {
@@ -261,7 +258,7 @@ uint64_t __fastcall HookDailyUpdate(uint64_t gs, uint64_t a2, uint64_t a3, uint6
     g_in_daily_update = false;
 
     double day_ms = static_cast<double>(q1.QuadPart - q0.QuadPart) * g_qpc_to_ms;
-    // Refine tsc_to_ms continuously on heavy days (>= 20ms) for drift-free accuracy
+
     if (day_ms >= 20.0 && tsc1 > tsc0) {
         double instant = day_ms / static_cast<double>(tsc1 - tsc0);
         g_tsc_to_ms = g_tsc_to_ms * 0.7 + instant * 0.3;
@@ -333,7 +330,6 @@ uint64_t __fastcall HookDailyUpdate(uint64_t gs, uint64_t a2, uint64_t a3, uint6
         LogLine(g_cfg.csv_path, line);
     }
 
-    // Flush summary on every 1st of month and every 30 days
     if (dt.day == 1 || (g_cum.days % 30) == 0) {
         WriteSummaryFile();
     }
@@ -351,7 +347,7 @@ bool InstallOne(const eu4::HookSpec& spec, void* detour, Fn4* out_orig) {
     return ok;
 }
 
-} // namespace
+}
 
 bool InitProfiler(uintptr_t eu4_base, const ProfilerConfig& cfg) {
     g_eu4_base = eu4_base;
@@ -399,4 +395,4 @@ void ShutdownProfiler(bool process_terminating) {
     }
 }
 
-} // namespace eu4_prof
+}

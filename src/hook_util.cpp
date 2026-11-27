@@ -18,12 +18,11 @@ bool g_pool_is_near = false;
 HookRecord g_hooks[kMaxHooks] = {};
 size_t g_hook_count = 0;
 
-// Allocate executable relay/trampoline memory within ±1.8 GB of anchor_addr so 5-byte E9 rel32 reaches!
 unsigned char* AllocNearExecutablePool(uintptr_t anchor_addr) {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
-    const uintptr_t max_dist = 0x70000000ULL; // 1.75 GB safety margin (< 2 GB rel32 limit)
+    const uintptr_t max_dist = 0x70000000ULL;
 
     uintptr_t min_addr = (anchor_addr > max_dist) ? (anchor_addr - max_dist) : gran;
     if (min_addr < reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress))
@@ -32,7 +31,6 @@ unsigned char* AllocNearExecutablePool(uintptr_t anchor_addr) {
     if (max_addr > reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress))
         max_addr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
 
-    // First search upward from anchor_addr + 64MB, then downward from anchor_addr - 64MB
     for (int dir = 0; dir < 2; ++dir) {
         uintptr_t cur = (dir == 0) ? ((anchor_addr + 0x04000000ULL) & ~(gran - 1))
                                    : ((anchor_addr > 0x04000000ULL) ? ((anchor_addr - 0x04000000ULL) & ~(gran - 1)) : min_addr);
@@ -98,9 +96,6 @@ void WriteAbsJmp64(unsigned char* dst, uint64_t target) {
     *reinterpret_cast<uint64_t*>(dst + 6) = target;
 }
 
-// ============================================================================
-// Thread-Suspended Atomic Code Patching (Microsoft Detours / SafetyHook grade!)
-// ============================================================================
 struct SuspendedThreads {
     std::vector<HANDLE> handles;
 
@@ -118,7 +113,7 @@ struct SuspendedThreads {
                     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
                     if (h) {
                         if (SuspendThread(h) != static_cast<DWORD>(-1)) {
-                            // Verify thread RIP is not sitting inside [patch_start, patch_start + patch_len)
+
                             for (int retry = 0; retry < 8; ++retry) {
                                 CONTEXT ctx{};
                                 ctx.ContextFlags = CONTEXT_CONTROL;
@@ -154,7 +149,7 @@ struct SuspendedThreads {
     }
 };
 
-} // namespace
+}
 
 bool InitNearPool(uintptr_t anchor_addr) {
     if (g_pool && g_pool_is_near) return true;
@@ -232,7 +227,7 @@ bool InstallVTableHook(const char* name,
         return false;
     }
 
-    // Expose original BEFORE swapping so concurrent readers immediately have valid orig ptr!
+    // Publish original pointer before atomic swap so concurrent readers never observe null.
     *out_orig = cur;
 
     DWORD old_prot = 0;
@@ -241,7 +236,6 @@ bool InstallVTableHook(const char* name,
         return false;
     }
 
-    // Single 8-byte hardware-atomic pointer swap! ZERO .text bytes touched!
     void* prev = InterlockedExchangePointer(slot, detour_fn);
 
     DWORD tmp = 0;
@@ -291,11 +285,8 @@ bool InstallHookNear5(const char* name,
     auto* target = reinterpret_cast<unsigned char*>(target_addr);
     if (memcmp(target, expected_full, verify_len) != 0) return false;
 
-    // Ensure near pool is initialized if possible
     if (!g_pool) InitNearPool(target_addr);
 
-    // Check if our near pool can be reached with a 5-byte E9 rel32!
-    // Layout in near pool: [14B relay jmp to detour_fn] [near_len copied prologue + 14B jmp back to target+near_len]
     auto* relay = reinterpret_cast<unsigned char*>(AllocCode(16 + near_len + 16));
     if (!relay) return false;
 
@@ -399,4 +390,4 @@ HookStats GetHookStats() {
     return st;
 }
 
-} // namespace perf_hook
+}

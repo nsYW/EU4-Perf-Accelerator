@@ -13,8 +13,8 @@ namespace eu4_detect {
 
 namespace {
 
-constexpr uint32_t kMinSysFilesThreshold  = 10;                  // M&T 3.0 has 97 SYS-*.txt files
-constexpr uint64_t kMinSeBytesThreshold   = 12ULL * 1024 * 1024; // 12 MB of scripted_effects (M&T=18.4 MB, Anbennar=7.1 MB)
+constexpr uint32_t kMinSysFilesThreshold  = 10;
+constexpr uint64_t kMinSeBytesThreshold   = 12ULL * 1024 * 1024;
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -88,7 +88,7 @@ bool StartsWithICaseW(const wchar_t* s, const wchar_t* prefix) {
 }
 
 std::wstring GetEu4UserDir(const char* eu4_exe_dir) {
-    // 1. Respect Paradox userdir.txt next to eu4.exe if present
+
     if (eu4_exe_dir && eu4_exe_dir[0]) {
         std::wstring ud_file = Utf8ToWide(std::string(eu4_exe_dir) + "userdir.txt");
         std::string txt = ReadSmallFileUtf8(ud_file.c_str(), 4096);
@@ -98,7 +98,6 @@ std::wstring GetEu4UserDir(const char* eu4_exe_dir) {
         }
     }
 
-    // 2. Standard Windows Documents\Paradox Interactive\Europa Universalis IV
     wchar_t docs[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docs))) {
         std::wstring res = NormalizeSlashes(docs);
@@ -108,7 +107,6 @@ std::wstring GetEu4UserDir(const char* eu4_exe_dir) {
     return {};
 }
 
-// Parse `"enabled_mods": [ "mod/xxx.mod", ... ]` from dlc_load.json
 void ParseDlcLoadJson(const std::string& json, std::vector<std::string>& out_mods) {
     size_t key = json.find("\"enabled_mods\"");
     if (key == std::string::npos) return;
@@ -134,7 +132,6 @@ void ParseDlcLoadJson(const std::string& json, std::vector<std::string>& out_mod
     }
 }
 
-// Parse `-mod=mod/xxx.mod` arguments from GetCommandLineW()
 void ParseCommandLineMods(std::vector<std::string>& out_mods) {
     const wchar_t* cmd = GetCommandLineW();
     if (!cmd) return;
@@ -171,7 +168,7 @@ struct ModDescriptorInfo {
     bool replaces_scripted_effects = false;
 };
 
-// Line-oriented parser for .mod descriptor (exact line-start match prevents `replace_path=` matching `path=`!)
+// Line-start key matching prevents replace_path= from matching path=.
 ModDescriptorInfo ParseModDescriptor(const std::string& content) {
     ModDescriptorInfo info{};
     size_t pos = 0;
@@ -181,7 +178,6 @@ ModDescriptorInfo ParseModDescriptor(const std::string& content) {
         std::string line = content.substr(pos, nl - pos);
         pos = (nl < content.size()) ? (nl + 1) : nl;
 
-        // Strip UTF-8 BOM & leading whitespace
         if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
             static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
             line.erase(0, 3);
@@ -230,14 +226,12 @@ void InspectSingleMod(const wchar_t* mod_file_path, const wchar_t* eu4_user_dir,
 
     ModDescriptorInfo desc = ParseModDescriptor(raw);
 
-    // Resolve mod content directory if unpacked (`path=`)
     if (!desc.path.empty()) {
         std::wstring mod_dir = NormalizeSlashes(Utf8ToWide(desc.path));
         if (!IsAbsolutePathW(mod_dir) && eu4_user_dir && eu4_user_dir[0]) {
             mod_dir = std::wstring(eu4_user_dir) + L"\\" + mod_dir;
         }
 
-        // Fast metadata-only scan of <mod_dir>\common\scripted_effects\*.txt (no file opens, ~0.3 ms!)
         std::wstring pattern = mod_dir + L"\\common\\scripted_effects\\*.txt";
         WIN32_FIND_DATAW fd{};
         HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
@@ -271,8 +265,6 @@ void InspectSingleMod(const wchar_t* mod_file_path, const wchar_t* eu4_user_dir,
         }
     }
 
-    // Fallback for .zip-packed M&T archives (requires BOTH MEIOU name AND replace_path="common/scripted_effects"
-    // so tiny graphics/localization submods without M&T core do NOT trigger false positives!)
     if (!out.is_heavy_script && !desc.archive.empty() && desc.replaces_scripted_effects &&
         (ContainsAsciiICase(desc.name, "MEIOU") || ContainsAsciiICase(desc.name, "M&T"))) {
         out.is_heavy_script = true;
@@ -281,7 +273,7 @@ void InspectSingleMod(const wchar_t* mod_file_path, const wchar_t* eu4_user_dir,
     }
 }
 
-} // namespace
+}
 
 ModDetectResult DetectActiveModProfile(const char* eu4_exe_dir) {
     ModDetectResult res{};
@@ -299,7 +291,6 @@ ModDetectResult DetectActiveModProfile(const char* eu4_exe_dir) {
         }
     }
 
-    // Deduplicate enabled mod entries
     std::sort(mod_entries.begin(), mod_entries.end());
     mod_entries.erase(std::unique(mod_entries.begin(), mod_entries.end()), mod_entries.end());
     res.enabled_mod_count = static_cast<uint32_t>(mod_entries.size());
@@ -338,4 +329,4 @@ ModDetectResult InspectSingleModDescriptorForTest(const wchar_t* mod_file_path, 
     return res;
 }
 
-} // namespace eu4_detect
+}

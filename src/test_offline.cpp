@@ -32,7 +32,6 @@ static bool RvaToFileOffset(const std::vector<unsigned char>& pe, uintptr_t rva,
     return false;
 }
 
-// --- Hook Engine Unit Tests (VTable Atomic + 5-Byte Near Jump) ---
 static int g_dummy_calls = 0;
 using DummyFn = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t);
 static DummyFn g_orig_dummy = nullptr;
@@ -50,7 +49,6 @@ static uint64_t __fastcall DetourVFunc(uint64_t a, uint64_t b, uint64_t c, uint6
     return g_orig_vfunc(a, b, c, d) + 1000;
 }
 
-// --- Native x64 JIT Bit-Exactness Unit Tests ---
 static int g_div0_hits = 0;
 static int g_native_child_hits = 0;
 static bool g_flag_ret = true;
@@ -74,31 +72,6 @@ static bool RunJitUnitTests() {
     using namespace eu4_accel;
     JitRuntime rt = {&TestAllocChunk, &TestDivZero, &TestNativeChild, &TestNativeTrig, &TestFlagCb, &TestFlagCb};
 
-    // 1. Test full arithmetic + saturation + div-by-zero + if/else_if/else control-flow!
-    // Program:
-    //   0: v[1] = 1500
-    //   1: v[2] = 2000
-    //   2: v[1] += v[2]       -> 3500
-    //   3: v[1] -= 500        -> 3000
-    //   4: v[1] *= v[2]       -> 3000 * 2000 / 1000 = 6000
-    //   5: v[1] /= 1500       -> 6000 * 1000 / 1500 = 4000
-    //   6: v[3] = 0x7FFFFFF0
-    //   7: v[3] += 100        -> saturates to 0x7FFFFFFF!
-    //   8: v[4] = -1000000000
-    //   9: v[4] /= 1          -> saturates to 0x80000000!
-    //  10: v[5] = 0
-    //  11: v[1] /= v[5]       -> branchless div0 -> rhs=1 -> 4000 * 1000 / 1 = 4000000!
-    //  12: if (v[1] >= 4000000) goto 13 else goto 15
-    //  13:   v[10] = 777
-    //  14:   jmp 16
-    //  15:   v[10] = 999
-    //  16: if (v[1] == 1234) goto 17 else goto 19
-    //  17:   v[11] = 111
-    //  18:   jmp 20
-    //  19:   v[11] = 222
-    //  20: if (prov_flag 42) goto 21 else goto 22
-    //  21:   v[600] = 555     (tests chunk #1 allocation via JIT cold path!)
-    //  22: native_child
     std::vector<MicroOp> ops(23);
     memset(ops.data(), 0, ops.size() * sizeof(MicroOp));
     ops[0].op = MOP_SET_IMM; ops[0].lhs_id = 1; ops[0].imm = 1500;
@@ -152,15 +125,8 @@ static bool RunJitUnitTests() {
         return false;
     }
 
-    // 2. Test v6.0 De Morgan Inverted Jumps (MOP_FLAG_INVERT) & Native x64 Trigger JIT (AND / OR / NOT)!
     {
-        // Trigger graph: NOT(AND(v[1] >= 1000)) || (v[2] == 500 && prov_flag(42))
-        // Represented as:
-        //   0: JZ_CHECK_IMM(v1 >= 1000, invert=0) -> target=4 (if v1 < 1000 => TRUE!)
-        //   1: JZ_ISEQ_IMM(v2 == 500, invert=0)   -> target=5 (if v2 != 500 => FALSE!)
-        //   2: JZ_PROV_FLAG(42, invert=0)         -> target=5 (if !flag => FALSE!)
-        //   3: JMP -> target=4 (TRUE!)
-        //   (label 4 = RetTrue, label 5 = RetFalse)
+
         std::vector<MicroOp> tops(4);
         memset(tops.data(), 0, tops.size() * sizeof(MicroOp));
         tops[0].op = MOP_JZ_CHECK_IMM; tops[0].flags = 0; tops[0].lhs_id = 1; tops[0].imm = 1000; tops[0].target_ip = 4;
@@ -178,10 +144,9 @@ static bool RunJitUnitTests() {
         if (!tfn(&tt, nullptr, &rt)) { printf("[FAIL] TrigJIT case 2 failed!\n"); return false; }
         tc->val[1] = 1500; tc->val[2] = 500; g_flag_ret = false;
         if (tfn(&tt, nullptr, &rt)) { printf("[FAIL] TrigJIT case 3 failed!\n"); return false; }
-        // Null rd_tbl must read all vars as 0 -> v[1]=0 < 1000 => TRUE!
+
         if (!tfn(nullptr, nullptr, &rt)) { printf("[FAIL] TrigJIT null rd_tbl failed!\n"); return false; }
 
-        // Test inverted var-vs-var comparison (NOT(v[1] >= v[2]), i.e., jump to FALSE if v[1] >= v[2]!)
         std::vector<MicroOp> tops2(1);
         memset(tops2.data(), 0, sizeof(MicroOp));
         tops2[0].op = MOP_JZ_CHECK_VAR; tops2[0].flags = MOP_FLAG_INVERT; tops2[0].lhs_id = 1; tops2[0].rhs_id = 2; tops2[0].target_ip = 2;
@@ -192,7 +157,6 @@ static bool RunJitUnitTests() {
         tc->val[1] = 200; tc->val[2] = 200;
         if (tfn2(&tt, nullptr, &rt)) { printf("[FAIL] TrigJIT inv var-vs-var (200 < 200) failed!\n"); return false; }
 
-        // Test v9.0 direct_native_calls=true (direct call rax + xor r8d,r8d + xor r9d,r9d!)
         struct DirectTrigArg { int expected; };
         auto direct_cb = [](void* trig, void* scope, uint64_t a3, uint64_t a4) -> bool {
             if (a3 != 0 || a4 != 0) return false;
@@ -208,7 +172,7 @@ static bool RunJitUnitTests() {
         tops3[0].flags = 0;
         tops3[0].native_ptr = &darg;
         tops3[0].direct_fn = reinterpret_cast<void*>(fn_dir);
-        tops3[0].target_ip = 2; // FALSE
+        tops3[0].target_ip = 2;
         JitTrigFn tfn3 = eu4_jit::CompileTriggerToX64(tops3.data(), 1, true);
         if (!tfn3) { printf("[FAIL] CompileTriggerToX64 direct_native_calls returned null!\n"); return false; }
         if (!tfn3(nullptr, reinterpret_cast<void*>(uintptr_t(77)), &rt)) {
@@ -220,7 +184,6 @@ static bool RunJitUnitTests() {
         delete tc;
     }
 
-    // 3. Randomized 10,000-op stress test comparing Native x64 JIT vs C++ eu4::Fixed* bit-for-bit!
     srand(0x13561444);
     const int32_t edge_vals[] = {0, 1, -1, 999, -999, 1000, -1000, 12345, -67890,
                                  0x7FFFFFFF, static_cast<int32_t>(0x80000000u), 0x7FFFFF00, -1000000000, 1000000000};
@@ -266,7 +229,6 @@ static bool RunSlabStressTests() {
         return false;
     }
 
-    // 1. Verify 16-byte alignment, HeapSize, HEAP_ZERO_MEMORY, and ReAlloc (grow/shrink/in_place) across ALL sizes 0..1024!
     for (size_t sz = 0; sz <= 1024; ++sz) {
         void* p = eu4_slab::TestSlabAlloc(sz, true);
         if (!p || !eu4_slab::TestIsInSlabArena(p)) {
@@ -287,14 +249,14 @@ static bool RunSlabStressTests() {
             if (bytes[i] != 0) { printf("[FAIL] HEAP_ZERO_MEMORY violated at sz=%zu off=%zu!\n", sz, i); return false; }
             bytes[i] = static_cast<uint8_t>((i ^ sz) & 0xFF);
         }
-        // Test IN_PLACE_ONLY: shrinking/same class succeeds, growing past class returns nullptr!
+
         void* ip_same = eu4_slab::TestSlabReAlloc(p, bsz, false, true);
         if (ip_same != p) { printf("[FAIL] ReAlloc IN_PLACE same failed at sz=%zu!\n", sz); return false; }
         if (bsz < 1024) {
             void* ip_grow = eu4_slab::TestSlabReAlloc(p, bsz + 1, false, true);
             if (ip_grow != nullptr) { printf("[FAIL] ReAlloc IN_PLACE grow should return null!\n"); return false; }
         }
-        // Test ReAlloc grow + data preservation + zero tail
+
         size_t new_sz = (sz <= 512) ? (sz + 177) : 1024;
         void* p2 = eu4_slab::TestSlabReAlloc(p, new_sz, true, false);
         if (!p2 || (reinterpret_cast<uintptr_t>(p2) & 15ULL) != 0) {
@@ -311,7 +273,6 @@ static bool RunSlabStressTests() {
         eu4_slab::TestSlabFree(p2);
     }
 
-    // 2. 16-thread concurrent stress test (1.6M ops + cross-thread producer->consumer frees + short-lived thread FLS orphan adoption!)
     static constexpr int kThreads = 16;
     static constexpr int kOpsPerThread = 50000;
     static constexpr int kCrossSlots = 4096;
@@ -344,7 +305,7 @@ static bool RunSlabStressTests() {
                         failed.store(true, std::memory_order_relaxed);
                         return;
                     }
-                    // Half freed locally, half handed off cross-thread!
+
                     if ((rng & 1u) == 0) {
                         eu4_slab::TestSlabFree(local_ring[slot]);
                     } else {
@@ -368,7 +329,6 @@ static bool RunSlabStressTests() {
         if (p) eu4_slab::TestSlabFree(p);
     }
 
-    // 3. Test short-lived thread exit (FLS orphan adoption) -> fresh thread adopts freed pages!
     for (int r = 0; r < 8; ++r) {
         std::thread([&failed]() {
             void* ptrs[256]{};
@@ -404,7 +364,6 @@ int main(int argc, char** argv) {
     }
     printf("[PASS] CDate decoder exact\n");
 
-    // Verify FixedRound & FixedMod exact EU4 semantics
     if (eu4::FixedRound(1200, 1) != 2000 || eu4::FixedRound(1000, 1) != 1000 ||
         eu4::FixedRound(-1200, 1) != -1000 || eu4::FixedRound(1500, 0) != 2000 ||
         eu4::FixedRound(1499, 0) != 1000 || eu4::FixedRound(-1500, 0) != -2000 ||
@@ -418,7 +377,6 @@ int main(int argc, char** argv) {
     if (!RunJitUnitTests()) return 1;
     if (!RunSlabStressTests()) return 1;
 
-    // 0. Smart Mod Auto-Detector check (verifies <2ms dlc_load.json / .mod inspection without crashing!)
     {
         auto det = eu4_detect::DetectActiveModProfile(nullptr);
         printf("[PASS] Smart Mod Auto-Detector ran cleanly: heavy_script=%d (%s%s%s)\n",
@@ -428,7 +386,6 @@ int main(int argc, char** argv) {
                det.reason);
     }
 
-    // Locate eu4.exe via argv[1], EU4_EXE_PATH env var, or common Steam library paths (optional for CI!)
     std::string eu4_path;
     if (argc >= 2 && argv[1] && argv[1][0]) {
         eu4_path = argv[1];
@@ -463,7 +420,6 @@ int main(int argc, char** argv) {
     fread(pe.data(), 1, pe.size(), f);
     fclose(f);
 
-    // 1. Verify all 21 minimal 5B/7B near-jump inline hook prologues!
     const eu4::HookSpec* inline_specs[] = {
         &eu4::kHookDailyUpdate, &eu4::kHookDailySub, &eu4::kHookMonthlySub, &eu4::kHookYearlySub, &eu4::kHookCountryCalcMod,
         &eu4::kHookRecalcEstate, &eu4::kHookCtryMod34D160, &eu4::kHookCtryMod34DEA0, &eu4::kHookCtryMod2E1670,
@@ -487,7 +443,7 @@ int main(int argc, char** argv) {
         }
         ++inline_ok;
     }
-    // Also verify v10.0 + v11.0 mid-function patch sites (0x94152D, 0x941DC7, 0x941FD7, 0x188C3B)
+
     {
         static const unsigned char kOuterStart[5] = {0x41, 0xF6, 0x45, 0x46, 0x02};
         static const unsigned char kMidStart[8]   = {0x45, 0x32, 0xFF, 0x32, 0xC9, 0x45, 0x32, 0xC0};
@@ -504,7 +460,6 @@ int main(int argc, char** argv) {
     }
     printf("[PASS] Verified all %d minimal near-jump inline prologues + 4 v11.0 mid-sites in eu4.exe!\n", inline_ok);
 
-    // 2. Verify all 37 single-slot Pure VTable hooks + 8 CCompoundEffect VTable slots (45 slots total!)
     const eu4::VTableHookSpec* v_specs[] = {
         &eu4::kVHookSetVarEff, &eu4::kVHookChangeVarEff, &eu4::kVHookSubVarEff,
         &eu4::kVHookMulVarEff, &eu4::kVHookDivVarEff,
@@ -551,7 +506,6 @@ int main(int argc, char** argv) {
     printf("[PASS] Verified all %d/45 Pure VTable slots (0 .text bytes modified!) in eu4.exe!\n", v_ok);
     }
 
-    // 3. Test live Pure VTable Atomic Hook + live 5-Byte Near-Jump Hook + clean Uninstall!
     DummyFn fake_vtable[2] = { &BaseVFunc, nullptr };
     if (!perf_hook::InstallVTableHook("TestVTable", reinterpret_cast<uintptr_t>(&fake_vtable[0]),
                                       reinterpret_cast<uintptr_t>(&BaseVFunc),
