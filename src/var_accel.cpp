@@ -242,6 +242,7 @@ thread_local uint32_t t_dirty_prov_mod_cnt = 0;
 thread_local DirtyCtryModEntry t_dirty_ctry_mods[kMaxDirtyCtryMods]{};
 thread_local uint32_t t_dirty_ctry_mod_cnt = 0;
 thread_local int32_t  t_in_ctry_mod_eff = 0;
+thread_local int32_t  t_bypass_flat_vars = 0;
 
 __forceinline bool HasAnyDirtyBatch() {
     return (t_dirty_estate_cnt | t_dirty_prov_mod_cnt | t_dirty_ctry_mod_cnt) != 0;
@@ -313,6 +314,7 @@ Fn4 g_orig_ctry_2e1670 = nullptr;
 Fn4 g_orig_loc_resolve = nullptr;
 Fn4 g_orig_flags_set = nullptr;
 Fn4 g_orig_flags_clear = nullptr;
+Fn4 g_orig_flags_clear_all = nullptr;
 Fn4 g_orig_flags_read_member = nullptr;
 FnGetVar g_orig_get_var = nullptr;
 FnSetVar g_orig_set_var = nullptr;
@@ -325,7 +327,6 @@ FnEffExec g_orig_mul_var_eff = nullptr;
 FnEffExec g_orig_div_var_eff = nullptr;
 FnEffExec g_orig_round_var_eff = nullptr;
 FnEffExec g_orig_sqrt_var_eff = nullptr;
-FnEffExec g_orig_rand_var_eff = nullptr;
 FnEffExec g_orig_mod_var_eff = nullptr;
 FnTrigEval g_orig_check_trig = nullptr;
 FnTrigEval g_orig_iseq_trig = nullptr;
@@ -342,6 +343,8 @@ Fn4 g_orig_map_clear = nullptr;
 Fn4 g_orig_mut1 = nullptr;
 Fn4 g_orig_mut2 = nullptr;
 Fn4 g_orig_mut3 = nullptr;
+Fn4 g_orig_mut4 = nullptr;
+Fn4 g_orig_change_tags = nullptr;
 FnEffExec g_orig_compound_eff = nullptr;
 FnEffExec g_orig_if_eff = nullptr;
 FnEffExec g_orig_while_eff = nullptr;
@@ -482,6 +485,8 @@ __forceinline bool CheckCountryFlagSimd(int16_t cid, uint16_t flag_id) {
     if (cid < 0 || static_cast<uint32_t>(cid) >= kMaxCountries) return false;
     uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
     if (!cm) return false;
+    int32_t cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C);
+    if (cnt <= 0 || cid >= cnt) return false;
     const auto* arr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
     if (!arr || !arr[cid]) return false;
     const auto* country = reinterpret_cast<const uint8_t*>(arr[cid]);
@@ -516,7 +521,7 @@ bool __fastcall JitCountryFlagCb(void* scope, uint16_t flag_id) {
 }
 
 uint16_t FindExistingVarId(const char* s, size_t len) {
-    if (!s || len == 0 || len > 128) return 0;
+    if (!s || len == 0 || len > 512) return 0;
     std::string key(s, len);
     AcquireSRWLockShared(&g_intern_lock);
     auto it = g_str_to_id.find(key);
@@ -597,30 +602,6 @@ __forceinline uint16_t InternAstString(const eu4::MsvcString* ast_str) {
     return InternByContent(ast_str);
 }
 
-void RegisterCountryPtr(uintptr_t cv, uint32_t cid) {
-    uint32_t idx = static_cast<uint32_t>((cv * 0x9e3779b97f4a7c15ULL) >> (64 - 14)) & kCountryMapMask;
-    for (uint32_t probe = 0; probe < 64; ++probe) {
-        CountryPtrSlot& slot = g_country_ptr_map[(idx + probe) & kCountryMapMask];
-        uintptr_t cur = slot.cv_ptr.load(std::memory_order_acquire);
-        if (cur == cv) {
-            slot.country_id.store(cid, std::memory_order_release);
-            return;
-        }
-        if (cur == 0) {
-            uintptr_t expected = 0;
-            if (slot.cv_ptr.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-                slot.country_id.store(cid, std::memory_order_relaxed);
-                slot.cv_ptr.store(cv, std::memory_order_release);
-                return;
-            }
-            if (expected == cv) {
-                slot.country_id.store(cid, std::memory_order_release);
-                return;
-            }
-        }
-    }
-}
-
 __forceinline bool VerifyCountryPtrCid(uintptr_t cv, uint32_t cid) {
     if (cid >= kMaxCountries) return false;
     uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
@@ -631,6 +612,59 @@ __forceinline bool VerifyCountryPtrCid(uintptr_t cv, uint32_t cid) {
     if (!arr) return false;
     uintptr_t cptr = arr[cid];
     return cptr != 0 && (cptr + eu4::OFF_Country_Variables) == cv;
+}
+
+void RegisterCountryPtr(uintptr_t cv, uint32_t cid) {
+    uint32_t idx = static_cast<uint32_t>((cv * 0x9e3779b97f4a7c15ULL) >> (64 - 14)) & kCountryMapMask;
+    uint32_t first_stale = UINT32_MAX;
+    uint32_t first_empty = UINT32_MAX;
+    for (uint32_t probe = 0; probe < 64; ++probe) {
+        uint32_t sidx = (idx + probe) & kCountryMapMask;
+        CountryPtrSlot& slot = g_country_ptr_map[sidx];
+        uintptr_t cur = slot.cv_ptr.load(std::memory_order_acquire);
+        while (cur == 1) {
+            _mm_pause();
+            cur = slot.cv_ptr.load(std::memory_order_acquire);
+        }
+        if (cur == cv) {
+            slot.country_id.store(cid, std::memory_order_release);
+            return;
+        }
+        if (cur == 0) {
+            if (first_empty == UINT32_MAX) first_empty = sidx;
+            break;
+        }
+        if (first_stale == UINT32_MAX && !VerifyCountryPtrCid(cur, slot.country_id.load(std::memory_order_acquire))) {
+            first_stale = sidx;
+        }
+    }
+
+    uint32_t start = (first_stale != UINT32_MAX) ? first_stale
+                   : ((first_empty != UINT32_MAX) ? first_empty : idx);
+    for (uint32_t step = 0; step < 64; ++step) {
+        CountryPtrSlot& slot = g_country_ptr_map[(start + step) & kCountryMapMask];
+        for (;;) {
+            uintptr_t cur = slot.cv_ptr.load(std::memory_order_acquire);
+            if (cur == 1) {
+                _mm_pause();
+                continue;
+            }
+            if (cur == cv) {
+                slot.country_id.store(cid, std::memory_order_release);
+                return;
+            }
+            if (cur == 0 || !VerifyCountryPtrCid(cur, slot.country_id.load(std::memory_order_acquire))) {
+                uintptr_t expected = cur;
+                if (slot.cv_ptr.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+                    slot.country_id.store(cid, std::memory_order_relaxed);
+                    slot.cv_ptr.store(cv, std::memory_order_release);
+                    return;
+                }
+                continue;
+            }
+            break;
+        }
+    }
 }
 
 __forceinline FlatTable* LookupTableForCVariables(void* cv_void) {
@@ -658,6 +692,10 @@ __forceinline FlatTable* LookupTableForCVariables(void* cv_void) {
     for (uint32_t probe = 0; probe < 64; ++probe) {
         CountryPtrSlot& slot = g_country_ptr_map[(idx + probe) & kCountryMapMask];
         uintptr_t cur = slot.cv_ptr.load(std::memory_order_acquire);
+        while (cur == 1) {
+            _mm_pause();
+            cur = slot.cv_ptr.load(std::memory_order_acquire);
+        }
         if (cur == cv) {
             uint32_t cid = slot.country_id.load(std::memory_order_acquire);
             if (VerifyCountryPtrCid(cv, cid)) {
@@ -683,6 +721,22 @@ __forceinline FlatTable* LookupTableForCVariables(void* cv_void) {
         if (cur == 0) break;
     }
 
+    uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
+    if (cm) {
+        const auto* arr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
+        int32_t cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C);
+        if (arr && cnt > 0) {
+            uint32_t lim = static_cast<uint32_t>(cnt);
+            if (lim > kMaxCountries) lim = kMaxCountries;
+            for (uint32_t i = 0; i < lim; ++i) {
+                if (arr[i] && (arr[i] + eu4::OFF_Country_Variables) == cv) {
+                    RegisterCountryPtr(cv, i);
+                    return &g_country_tables[i];
+                }
+            }
+        }
+    }
+
     return nullptr;
 }
 
@@ -700,6 +754,8 @@ __forceinline FlatTable* ResolveCountryTable(int16_t cid, void*& out_cv) {
     if (cid < 0 || static_cast<uint32_t>(cid) >= kMaxCountries) return nullptr;
     uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
     if (!cm) return nullptr;
+    int32_t cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C);
+    if (cnt <= 0 || cid >= cnt) return nullptr;
     const auto* arr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
     if (!arr) return nullptr;
     uintptr_t cptr = arr[cid];
@@ -779,23 +835,16 @@ void EnsureImported(FlatTable* tbl, void* cv) {
         return;
     }
 
-    for (;;) {
-        st = tbl->state.load(std::memory_order_acquire);
-        if (st == 2) {
-            if (tbl->bound_cv.load(std::memory_order_relaxed) == cv_addr &&
-                tbl->bound_head.load(std::memory_order_relaxed) == native_head) {
-                return;
-            }
-            uint8_t expected = 2;
-            if (tbl->state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) break;
-        } else if (st == 0) {
-            uint8_t expected = 0;
-            if (tbl->state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) break;
-        } else {
-            _mm_pause();
-        }
+    AcquireSRWLockExclusive(&tbl->flush_lock);
+    st = tbl->state.load(std::memory_order_acquire);
+    if (st == 2 &&
+        tbl->bound_cv.load(std::memory_order_relaxed) == cv_addr &&
+        tbl->bound_head.load(std::memory_order_relaxed) == native_head) {
+        ReleaseSRWLockExclusive(&tbl->flush_lock);
+        return;
     }
 
+    tbl->state.store(1, std::memory_order_release);
     ClearTableChunks(tbl);
     g_import_count.fetch_add(1, std::memory_order_relaxed);
 
@@ -824,6 +873,7 @@ void EnsureImported(FlatTable* tbl, void* cv) {
     tbl->bound_cv.store(cv_addr, std::memory_order_relaxed);
     tbl->bound_head.store(native_head, std::memory_order_relaxed);
     tbl->state.store(2, std::memory_order_release);
+    ReleaseSRWLockExclusive(&tbl->flush_lock);
 }
 
 __forceinline int32_t FlatGetNoImport(FlatTable* tbl, uint16_t var_id) {
@@ -840,8 +890,8 @@ __forceinline void FlatSetNoImport(FlatTable* tbl, uint16_t var_id, int32_t val)
     uint64_t bit = 1ULL << (slot & 63);
     c->present[slot >> 6].fetch_or(bit, std::memory_order_relaxed);
     if (!g_cfg.verify_mode) {
-        c->dirty[slot >> 6].fetch_or(bit, std::memory_order_relaxed);
-        if (tbl->has_dirty.load(std::memory_order_relaxed) == 0) {
+        c->dirty[slot >> 6].fetch_or(bit, std::memory_order_acq_rel);
+        if (tbl->has_dirty.load(std::memory_order_acquire) == 0) {
             tbl->has_dirty.store(1, std::memory_order_release);
         }
     }
@@ -899,6 +949,7 @@ void FlushTableToNative(FlatTable* tbl, void* cv) {
         tbl->bound_cv.load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>(cv) &&
         tbl->has_dirty.load(std::memory_order_acquire)) {
         g_flush_count.fetch_add(1, std::memory_order_relaxed);
+        tbl->has_dirty.store(0, std::memory_order_seq_cst);
         uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
         for (uint32_t ci = 0; ci < mc; ++ci) {
             VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
@@ -916,15 +967,16 @@ void FlushTableToNative(FlatTable* tbl, void* cv) {
                 }
             }
         }
-        tbl->has_dirty.store(0, std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&tbl->flush_lock);
 }
 
 void InvalidateTable(FlatTable* tbl) {
     if (!tbl) return;
+    AcquireSRWLockExclusive(&tbl->flush_lock);
     tbl->state.store(0, std::memory_order_release);
     tbl->has_dirty.store(0, std::memory_order_release);
+    ReleaseSRWLockExclusive(&tbl->flush_lock);
 }
 
 void FlushAllDirtyTables() {
@@ -967,6 +1019,43 @@ void FlushDirtyEstatesInternal(const char* reason = "unspecified", uintptr_t vtb
     if (t_flushing_estates || !HasAnyDirtyBatch()) return;
     t_flushing_estates = true;
 
+    // Dependency order: RecalcEstate (updates country+0x28C0 & prov+0x2DF0) -> CountryCalcMod (bit 1)
+    // -> ProvCalcRevolt/ProvCalcMod -> Country secondary recalcs (bits 2/4/8).
+    uint64_t estate_snap[kMaxDirtyEstates];
+    uint32_t estate_cnt = 0;
+    if (t_dirty_estate_cnt > 0) {
+        estate_cnt = t_dirty_estate_cnt;
+        t_dirty_estate_cnt = 0;
+        memcpy(estate_snap, t_dirty_estates, estate_cnt * sizeof(uint64_t));
+        uint64_t t0 = eu4_xray::IsDeepXRayEnabled() ? __rdtsc() : 0;
+        for (uint32_t i = 0; i < estate_cnt; ++i) {
+            g_orig_recalc_estate(estate_snap[i], 0, 0, 0);
+            ++g_estate_executed;
+        }
+        if (t0) eu4_xray::RecordEstateFlush(reason, vtbl_rva, estate_cnt, __rdtsc() - t0);
+    }
+
+    DirtyCtryModEntry csnap[kMaxDirtyCtryMods];
+    uint32_t ccnt = 0;
+    if (t_dirty_ctry_mod_cnt > 0) {
+        ccnt = t_dirty_ctry_mod_cnt;
+        t_dirty_ctry_mod_cnt = 0;
+        memcpy(csnap, t_dirty_ctry_mods, ccnt * sizeof(DirtyCtryModEntry));
+        for (uint32_t i = 0; i < ccnt; ++i) {
+            if (csnap[i].mask & 1u) {
+                bool already_calc = false;
+                if (csnap[i].flag_r8 == 0) {
+                    for (uint32_t j = 0; j < estate_cnt; ++j) {
+                        if (estate_snap[j] == csnap[i].country) { already_calc = true; break; }
+                    }
+                }
+                if (!already_calc) {
+                    g_orig_country_calc_mod(csnap[i].country, csnap[i].src_file, csnap[i].flag_r8, 0);
+                }
+            }
+        }
+    }
+
     if (t_dirty_prov_mod_cnt > 0) {
         uint32_t pcnt = t_dirty_prov_mod_cnt;
         t_dirty_prov_mod_cnt = 0;
@@ -981,33 +1070,15 @@ void FlushDirtyEstatesInternal(const char* reason = "unspecified", uintptr_t vtb
         }
     }
 
-    if (t_dirty_ctry_mod_cnt > 0) {
-        uint32_t ccnt = t_dirty_ctry_mod_cnt;
-        t_dirty_ctry_mod_cnt = 0;
-        DirtyCtryModEntry csnap[kMaxDirtyCtryMods];
-        memcpy(csnap, t_dirty_ctry_mods, ccnt * sizeof(DirtyCtryModEntry));
+    if (ccnt > 0) {
         for (uint32_t i = 0; i < ccnt; ++i) {
             uint64_t c = csnap[i].country;
             uint8_t m = csnap[i].mask;
-            if (m & 1u) g_orig_country_calc_mod(c, csnap[i].src_file, csnap[i].flag_r8, 0);
             if (m & 2u) g_orig_ctry_34d160(c, 0, 0, 0);
             if (m & 4u) g_orig_ctry_34dea0(c, 0, 0, 0);
             if (m & 8u) g_orig_ctry_2e1670(c, 0, 0, 0);
             ++g_ctry_mod_flushed;
         }
-    }
-
-    if (t_dirty_estate_cnt > 0) {
-        uint32_t cnt = t_dirty_estate_cnt;
-        t_dirty_estate_cnt = 0;
-        uint64_t snap[kMaxDirtyEstates];
-        memcpy(snap, t_dirty_estates, cnt * sizeof(uint64_t));
-        uint64_t t0 = eu4_xray::IsDeepXRayEnabled() ? __rdtsc() : 0;
-        for (uint32_t i = 0; i < cnt; ++i) {
-            g_orig_recalc_estate(snap[i], 0, 0, 0);
-            ++g_estate_executed;
-        }
-        if (t0) eu4_xray::RecordEstateFlush(reason, vtbl_rva, cnt, __rdtsc() - t0);
     }
 
     t_flushing_estates = false;
@@ -1035,8 +1106,10 @@ bool IsPureCompoundVtbl(uintptr_t vtbl);
 __forceinline bool IsEstateBatchSafeEffect(void* child_void) {
     if (!child_void) return true;
     uintptr_t vt = *reinterpret_cast<const uintptr_t*>(child_void);
-    return vt == g_vtbl_estate1 || vt == g_vtbl_estate2 ||
-           vt == g_vtbl_custom_tooltip ||
+    if (vt == g_vtbl_estate1) {
+        return (t_dirty_prov_mod_cnt == 0 && t_dirty_ctry_mod_cnt == 0);
+    }
+    return vt == g_vtbl_custom_tooltip ||
            vt == g_vtbl_add_prov_mod || vt == g_vtbl_rem_prov_mod ||
            vt == g_vtbl_add_ctry_mod || vt == g_vtbl_rem_ctry_mod ||
            vt == g_vtbl_if || IsPureCompoundVtbl(vt) ||
@@ -1101,6 +1174,8 @@ __forceinline const uint8_t* GetCountryFromScopeFast(void* scope) {
     int16_t cid = static_cast<int16_t>(tag >> 32);
     uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
     if (!cm || cid < 0) return nullptr;
+    int32_t cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C);
+    if (cnt <= 0 || cid >= cnt) return nullptr;
     const auto* carr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
     if (!carr) return nullptr;
     return reinterpret_cast<const uint8_t*>(carr[cid]);
@@ -1363,18 +1438,6 @@ void EmitTrigBranch(void* trig_void, bool jump_if_true, std::vector<MicroOp>& ou
         }
     }
 
-    if (g_cfg.fast_native_triggers && !g_cfg.verify_mode && vt == g_vtbl_has_dlc && g_fn_has_dlc_eval) {
-        bool dlc_val = g_fn_has_dlc_eval(trig_void, nullptr, 0, 0);
-        ++g_has_dlc_folded;
-        ++st.pure_cnt;
-        if (dlc_val == jump_if_true) {
-            MicroOp jmp{}; jmp.op = MOP_JMP;
-            target_jumps.push_back(out_ops.size());
-            out_ops.push_back(jmp);
-        }
-        return;
-    }
-
     uint8_t flg = jump_if_true ? MOP_FLAG_INVERT : 0u;
     if (vt == g_vtbl_chk || vt == g_vtbl_iseq) {
         auto* ct = reinterpret_cast<const uint8_t*>(trig_void);
@@ -1431,7 +1494,7 @@ bool EmitIfEffectIR(void* if_void, std::vector<MicroOp>& out_ops,
 
     auto* lim_arr = *reinterpret_cast<void* const* const*>(ie + 0x40);
     int32_t lim_cnt = *reinterpret_cast<const int32_t*>(ie + 0x4C);
-    if (lim_cnt < 0 || lim_cnt > 64) return false;
+    if (lim_cnt < 0 || lim_cnt > 64 || (lim_cnt > 0 && !lim_arr)) return false;
 
     std::vector<size_t> fail_jumps;
     fail_jumps.reserve(static_cast<size_t>(lim_cnt) * 2 + 4);
@@ -1820,7 +1883,8 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
 
 void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64_t a4) {
     eu4_xray::NoteSimThread();
-    if (!g_cfg.bytecode_effects || g_cfg.verify_mode || !eff || !scope || FastGetLocalVarDepth() > 0) {
+    if (!g_cfg.bytecode_effects || g_cfg.verify_mode || !eff || !scope ||
+        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("compound_bypass", 0);
         g_orig_compound_eff(eff, scope, a3, a4);
         return;
@@ -1869,7 +1933,8 @@ void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64
 }
 
 void __fastcall DetourIfEffect(void* eff, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.bytecode_effects || g_cfg.verify_mode || !eff || !scope || FastGetLocalVarDepth() > 0) {
+    if (!g_cfg.bytecode_effects || g_cfg.verify_mode || !eff || !scope ||
+        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("if_bypass", 0);
         g_orig_if_eff(eff, scope, a3, a4);
         return;
@@ -2099,7 +2164,8 @@ bool __fastcall DetourLogicTrigger(void* trig_void, void* scope, uint64_t a3, ui
     FnTrigEval orig_fn = (LogicMode == 0) ? g_orig_and_trig
                        : ((LogicMode == 1) ? g_orig_or_trig
                        : ((LogicMode == 2) ? g_orig_not_trig : g_orig_and_bool_wrap));
-    if (!g_cfg.bytecode_triggers || g_cfg.verify_mode || !trig_void || !scope || FastGetLocalVarDepth() > 0) {
+    if (!g_cfg.bytecode_triggers || g_cfg.verify_mode || !trig_void || !scope ||
+        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("logic_trig_bypass", 0);
         return orig_fn(trig_void, scope, a3, a4);
     }
@@ -2118,7 +2184,7 @@ bool __fastcall DetourLogicTrigger(void* trig_void, void* scope, uint64_t a3, ui
 
 bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
     if (!g_cfg.bytecode_triggers || !g_cfg.fast_native_triggers || g_cfg.verify_mode ||
-        !trig_void || !scope || FastGetLocalVarDepth() > 0) {
+        !trig_void || !scope || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         return g_orig_scope_switch_trig(trig_void, scope, a3, a4);
     }
     alignas(16) uint8_t new_scope[0x100];
@@ -2165,8 +2231,15 @@ bool CheckEventDlcFlagsExact(const uint8_t* ev) {
 }
 
 bool __fastcall DetourEventCanTrigger(void* ev_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.fast_event_triggers || g_cfg.verify_mode || !ev_void || !scope || FastGetLocalVarDepth() > 0) {
+    if (!g_cfg.fast_event_triggers || g_cfg.verify_mode || !ev_void || !scope ||
+        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         return g_orig_event_can_trigger(ev_void, scope, a3, a4);
+    }
+    auto* ev = reinterpret_cast<const uint8_t*>(ev_void);
+    if (!CheckEventDlcFlagsExact(ev)) {
+        ++g_fast_event_can_trig;
+        ++g_fast_event_dlc_skips;
+        return false;
     }
     uintptr_t k = reinterpret_cast<uintptr_t>(ev_void);
     uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 15)) & kEventCacheMask;
@@ -2182,22 +2255,17 @@ bool __fastcall DetourEventCanTrigger(void* ev_void, void* scope, uint64_t a3, u
             return g_orig_event_can_trigger(ev_void, scope, a3, a4);
         }
         if (cur == 0) {
-            auto* ev = reinterpret_cast<const uint8_t*>(ev_void);
             uint8_t st = EV_FALLBACK;
             CompiledTrigger* ct = nullptr;
-            if (!CheckEventDlcFlagsExact(ev)) {
-                st = EV_FALSE;
+            int32_t cnt = *reinterpret_cast<const int32_t*>(ev + 0x40 + 0x14);
+            if (cnt == 0) {
+                st = EV_TRUE;
             } else {
-                int32_t cnt = *reinterpret_cast<const int32_t*>(ev + 0x40 + 0x14);
-                if (cnt == 0) {
-                    st = EV_TRUE;
-                } else {
-                    ct = GetOrCompileTrigger(const_cast<uint8_t*>(ev + 0x40), true, false);
-                    if (ct) {
-                        if (ct->const_result == 1)      st = EV_FALSE;
-                        else if (ct->const_result == 2) st = EV_TRUE;
-                        else                            st = EV_COMPILED;
-                    }
+                ct = GetOrCompileTrigger(const_cast<uint8_t*>(ev + 0x40), true, false);
+                if (ct) {
+                    if (ct->const_result == 1)      st = EV_FALSE;
+                    else if (ct->const_result == 2) st = EV_TRUE;
+                    else                            st = EV_COMPILED;
                 }
             }
             uintptr_t expected = 0;
@@ -2276,13 +2344,16 @@ CompiledVarArith* GetOrCompileVarArith(void* va_void) {
         if (cur == k) return slot.va;
         if (cur == 0) {
             auto* va = reinterpret_cast<const uint8_t*>(va_void);
+            // Only pure local blocks without export_to_variable (va+0x68..0x70) can bypass native setup.
+            auto* exp_beg  = *reinterpret_cast<void* const* const*>(va + 0x68);
+            auto* exp_end  = *reinterpret_cast<void* const* const*>(va + 0x70);
             auto* trig_beg = *reinterpret_cast<void* const* const*>(va + 0x80);
             auto* trig_end = *reinterpret_cast<void* const* const*>(va + 0x88);
             auto* eff_beg  = *reinterpret_cast<void* const* const*>(va + 0x98);
             ptrdiff_t cnt = trig_end - trig_beg;
 
             CompiledVarArith* out = nullptr;
-            if (trig_beg && eff_beg && cnt > 0 && cnt <= 64) {
+            if (exp_beg == exp_end && trig_beg && eff_beg && cnt > 0 && cnt <= 64) {
                 std::vector<LocalArithStep> steps(static_cast<size_t>(cnt));
                 bool pure = true;
                 for (ptrdiff_t i = 0; i < cnt && pure; ++i) {
@@ -2292,26 +2363,10 @@ CompiledVarArith* GetOrCompileVarArith(void* va_void) {
 
                     void* e = eff_beg[i];
                     if (e) {
-                        uintptr_t vt = *reinterpret_cast<const uintptr_t*>(e);
-                        int op_kind = -1;
-                        if (vt == g_vtbl_set) op_kind = 0;
-                        else if (vt == g_vtbl_chg) op_kind = 1;
-                        else if (vt == g_vtbl_sub) op_kind = 2;
-                        else if (vt == g_vtbl_mul) op_kind = 3;
-                        else if (vt == g_vtbl_div) op_kind = 4;
-                        if (op_kind < 0) { pure = false; break; }
-                        auto* eb = reinterpret_cast<const uint8_t*>(e);
-                        if ((*reinterpret_cast<const uint32_t*>(eb + 0x2C) & 0x400u) != 0) { pure = false; break; }
-                        uint16_t lhs = InternAstString(reinterpret_cast<const eu4::MsvcString*>(eb + 0x38));
-                        bool has_rhs = (*reinterpret_cast<const uint64_t*>(eb + 0x68) != 0);
-                        uint16_t rhs = has_rhs ? InternAstString(reinterpret_cast<const eu4::MsvcString*>(eb + 0x58)) : 0;
-                        if (lhs == 0 || (has_rhs && rhs == 0)) { pure = false; break; }
-                        static constexpr MicroOpCode kImm[5] = {MOP_SET_IMM, MOP_ADD_IMM, MOP_SUB_IMM, MOP_MUL_IMM, MOP_DIV_IMM};
-                        static constexpr MicroOpCode kVar[5] = {MOP_SET_VAR, MOP_ADD_VAR, MOP_SUB_VAR, MOP_MUL_VAR, MOP_DIV_VAR};
-                        st.eff_op = has_rhs ? kVar[op_kind] : kImm[op_kind];
-                        st.eff_lhs = lhs;
-                        st.eff_rhs = rhs;
-                        st.eff_imm = *reinterpret_cast<const int32_t*>(eb + 0x78);
+                        // Native VarArithTrig without export_to_variable routes effect writes to
+                        // TLS fallback 0x1FD6008 (invisible to subsequent checks); fall back natively.
+                        pure = false;
+                        break;
                     }
 
                     void* t = trig_beg[i];
@@ -2362,7 +2417,8 @@ CompiledVarArith* GetOrCompileVarArith(void* va_void) {
 }
 
 bool __fastcall DetourVarArithTrig(void* va_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.fast_localvar || g_cfg.verify_mode || !va_void || !scope || FastGetLocalVarDepth() > 0) {
+    if (!g_cfg.fast_localvar || g_cfg.verify_mode || !va_void || !scope ||
+        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         return g_orig_var_arith_trig(va_void, scope, a3, a4);
     }
 
@@ -2523,7 +2579,7 @@ bool TryReadLocalOverlay(void* scope, const eu4::MsvcString* name, int32_t& out_
         if (node && node != head) {
             const uintptr_t only_key = *reinterpret_cast<const uintptr_t*>(node + 0x10);
             void* cur = scope;
-            for (int depth = 0; depth < 32 && cur; ++depth) {
+            for (int depth = 0; depth < 256 && cur; ++depth) {
                 if (reinterpret_cast<uintptr_t>(cur) == only_key) {
                     auto* beg = *reinterpret_cast<void* const* const*>(node + 0x18);
                     auto* end = *reinterpret_cast<void* const* const*>(node + 0x20);
@@ -2551,7 +2607,7 @@ bool TryReadLocalOverlay(void* scope, const eu4::MsvcString* name, int32_t& out_
     if (!buckets) return false;
 
     void* cur = scope;
-    for (int depth = 0; depth < 32 && cur; ++depth) {
+    for (int depth = 0; depth < 256 && cur; ++depth) {
         uintptr_t key = reinterpret_cast<uintptr_t>(cur);
 
         uint64_t h = 0xcbf29ce484222325ULL;
@@ -2590,7 +2646,7 @@ bool TryReadLocalOverlay(void* scope, const eu4::MsvcString* name, int32_t& out_
 }
 
 int32_t* __fastcall DetourGetFromScope(int32_t* out, void* scope, const eu4::MsvcString* name) {
-    if (!scope || !name) {
+    if (!scope || !name || t_bypass_flat_vars > 0) {
         return g_orig_get_from_scope(out, scope, name);
     }
 
@@ -2640,6 +2696,7 @@ int32_t* __fastcall DetourGetFromScope(int32_t* out, void* scope, const eu4::Msv
 }
 
 int32_t* __fastcall DetourGetVariable(void* cv, int32_t* out, const eu4::MsvcString* name) {
+    if (t_bypass_flat_vars > 0) return g_orig_get_var(cv, out, name);
     FlatTable* tbl = LookupTableForCVariables(cv);
     if (!tbl || !name) return g_orig_get_var(cv, out, name);
     uint16_t id = InternByContent(name);
@@ -2661,6 +2718,11 @@ int32_t* __fastcall DetourGetVariable(void* cv, int32_t* out, const eu4::MsvcStr
 }
 
 void __fastcall DetourSetVariable(void* cv, const eu4::MsvcString* name, const int32_t* val) {
+    if (t_bypass_flat_vars > 0) {
+        g_orig_set_var(cv, name, val);
+        if (FlatTable* tbl = LookupTableForCVariables(cv)) InvalidateTable(tbl);
+        return;
+    }
     FlatTable* tbl = LookupTableForCVariables(cv);
     if (!tbl || !name || !val) {
         g_orig_set_var(cv, name, val);
@@ -2680,6 +2742,7 @@ void __fastcall DetourSetVariable(void* cv, const eu4::MsvcString* name, const i
 }
 
 bool __fastcall DetourHasVariable(void* cv, const eu4::MsvcString* name) {
+    if (t_bypass_flat_vars > 0) return g_orig_has_var(cv, name);
     FlatTable* tbl = LookupTableForCVariables(cv);
     if (!tbl || !name) return g_orig_has_var(cv, name);
     uint16_t id = InternByContent(name);
@@ -2700,7 +2763,7 @@ bool __fastcall DetourHasVariable(void* cv, const eu4::MsvcString* name) {
 template <bool IsEq>
 bool __fastcall DetourVarTrigger(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
     auto orig_fn = IsEq ? g_orig_iseq_trig : g_orig_check_trig;
-    if (!trig_void || !scope) {
+    if (!trig_void || !scope || t_bypass_flat_vars > 0) {
         return orig_fn(trig_void, scope, a3, a4);
     }
 
@@ -2803,8 +2866,8 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
         case VarOp::Div: orig_fn = g_orig_div_var_eff; op_name = "DivVarEff"; break;
     }
 
-    if (!eff_void || !scope || FastGetLocalVarDepth() > 0) {
-        if (FastGetLocalVarDepth() > 0) {
+    if (!eff_void || !scope || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
+        if (t_bypass_flat_vars == 0 && FastGetLocalVarDepth() > 0) {
 
             if (g_cfg.verify_mode || !g_cfg.fast_localvar) {
                 ++g_fallback_localvar;
@@ -2862,7 +2925,7 @@ void __fastcall DetourVarEffect(void* eff_void, void* scope, uint64_t a3, uint64
 }
 
 void __fastcall DetourRoundVarEff(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!eff_void || !scope || g_cfg.verify_mode || FastGetLocalVarDepth() > 0) {
+    if (!eff_void || !scope || g_cfg.verify_mode || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         g_orig_round_var_eff(eff_void, scope, a3, a4);
         return;
     }
@@ -2884,7 +2947,7 @@ void __fastcall DetourRoundVarEff(void* eff_void, void* scope, uint64_t a3, uint
 }
 
 void __fastcall DetourModVarEff(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!eff_void || !scope || g_cfg.verify_mode || FastGetLocalVarDepth() > 0) {
+    if (!eff_void || !scope || g_cfg.verify_mode || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         g_orig_mod_var_eff(eff_void, scope, a3, a4);
         return;
     }
@@ -2905,26 +2968,30 @@ void __fastcall DetourModVarEff(void* eff_void, void* scope, uint64_t a3, uint64
     ++g_mod_fast_cnt;
 }
 
-template <FnEffExec* OrigPtr>
-void __fastcall DetourRareVarEffect(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (eff_void && scope && !g_cfg.verify_mode && FastGetLocalVarDepth() == 0) {
+void __fastcall DetourSqrtVarEff(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
+    if (eff_void && scope && !g_cfg.verify_mode && t_bypass_flat_vars == 0 && FastGetLocalVarDepth() == 0) {
         auto* eff = reinterpret_cast<const uint8_t*>(eff_void);
         const auto* lhs_str = reinterpret_cast<const eu4::MsvcString*>(eff + 0x38);
         uint16_t lhs_id = InternAstString(lhs_str);
         void* dst_cv = nullptr;
         FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
-        if (lhs_id != 0 && dst_tbl && dst_cv) {
-            int32_t cur_v = FlatGet(dst_tbl, dst_cv, lhs_id);
-
-            g_orig_set_var(dst_cv, lhs_str, &cur_v);
-            (*OrigPtr)(eff_void, scope, a3, a4);
-            int32_t new_v = 0;
-            g_orig_get_var(dst_cv, &new_v, lhs_str);
-            FlatSetNoImport(dst_tbl, lhs_id, new_v);
-            return;
+        if (dst_tbl && dst_cv) {
+            if (lhs_id != 0) {
+                int32_t cur_v = FlatGet(dst_tbl, dst_cv, lhs_id);
+                // SqrtVarEff reads lhs directly from the native CVariables map (bypassing
+                // GetVariable), then writes the result through CVariables::SetVariable
+                // (DetourSetVariable -> FlatTable). Sync cur_v under flush_lock, then release
+                // before invoking g_orig_sqrt_var_eff.
+                AcquireSRWLockExclusive(&dst_tbl->flush_lock);
+                g_orig_set_var(dst_cv, lhs_str, &cur_v);
+                ReleaseSRWLockExclusive(&dst_tbl->flush_lock);
+                g_orig_sqrt_var_eff(eff_void, scope, a3, a4);
+                return;
+            }
+            FlushTableToNative(dst_tbl, dst_cv);
         }
     }
-    (*OrigPtr)(eff_void, scope, a3, a4);
+    g_orig_sqrt_var_eff(eff_void, scope, a3, a4);
 }
 
 uint64_t __fastcall DetourWriteMembers(uint64_t cv, uint64_t a2, uint64_t a3, uint64_t a4) {
@@ -2971,8 +3038,9 @@ uint64_t __fastcall DetourReadMember(uint64_t cv_u, uint64_t reader_u, uint64_t 
             }
         }
     }
-    uint64_t r = g_orig_read_member(cv_u, reader_u, a3, a4);
     FlatTable* tbl = LookupTableForCVariables(cv);
+    if (tbl && cv) FlushTableToNative(tbl, cv);
+    uint64_t r = g_orig_read_member(cv_u, reader_u, a3, a4);
     if (tbl) InvalidateTable(tbl);
     return r;
 }
@@ -2987,13 +3055,14 @@ uint64_t __fastcall DetourProvReset(uint64_t prov, uint64_t a2, uint64_t a3, uin
             }
         }
     }
+    uint64_t r = g_orig_prov_reset(prov, a2, a3, a4);
     if (prov && g_prov_tables) {
         FlatTable* tbl = LookupTableForCVariables(reinterpret_cast<void*>(prov + eu4::OFF_Province_Variables));
         if (tbl) InvalidateTable(tbl);
     }
     mt_custom::InvalidateFlagIndex();
     eu4_rk::InvalidateStaticMap();
-    return g_orig_prov_reset(prov, a2, a3, a4);
+    return r;
 }
 
 __forceinline int32_t ResolveProvIdFromFlagsPtr(uintptr_t fptr) {
@@ -3011,8 +3080,9 @@ __forceinline int32_t ResolveProvIdFromFlagsPtr(uintptr_t fptr) {
 
 uint64_t __fastcall DetourFlagsSet(uint64_t flags_u, uint64_t flag_id_u, uint64_t date_u, uint64_t a4) {
     uint64_t r = g_orig_flags_set(flags_u, flag_id_u, date_u, a4);
+    uint16_t fid = static_cast<uint16_t>(flag_id_u);
     int32_t pid = ResolveProvIdFromFlagsPtr(static_cast<uintptr_t>(flags_u));
-    if (pid > 0) mt_custom::NotifyProvFlagSet(pid, static_cast<uint16_t>(flag_id_u));
+    if (pid > 0 && fid != 0xFFFFu) mt_custom::NotifyProvFlagSet(pid, fid);
     return r;
 }
 
@@ -3023,9 +3093,17 @@ uint64_t __fastcall DetourFlagsClear(uint64_t flags_u, uint64_t flag_id_u, uint6
     return r;
 }
 
+uint64_t __fastcall DetourFlagsClearAll(uint64_t flags_u, uint64_t a2, uint64_t a3, uint64_t a4) {
+    uint64_t r = g_orig_flags_clear_all(flags_u, a2, a3, a4);
+    int32_t pid = ResolveProvIdFromFlagsPtr(static_cast<uintptr_t>(flags_u));
+    if (pid > 0) mt_custom::InvalidateFlagIndex();
+    return r;
+}
+
 uint64_t __fastcall DetourFlagsReadMember(uint64_t flags_u, uint64_t reader_u, uint64_t a3, uint64_t a4) {
+    uint64_t r = g_orig_flags_read_member(flags_u, reader_u, a3, a4);
     mt_custom::InvalidateFlagIndex();
-    return g_orig_flags_read_member(flags_u, reader_u, a3, a4);
+    return r;
 }
 
 uint64_t __fastcall DetourDailySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
@@ -3257,6 +3335,8 @@ void __fastcall DetourRemProvModEff(void* eff_void, void* scope, uint64_t a3, ui
     int16_t cid = static_cast<int16_t>(tag >> 32);
     uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
     if (!cm || cid < 0) return;
+    int32_t ctry_cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C);
+    if (ctry_cnt <= 0 || cid >= ctry_cnt) return;
     const auto* carr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
     if (!carr || !carr[cid]) return;
     const auto* country = reinterpret_cast<const uint8_t*>(carr[cid]);
@@ -3300,7 +3380,8 @@ void __fastcall DetourRemCtryModEff(void* eff_void, void* scope, uint64_t a3, ui
 }
 
 void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.fast_while_loop || g_cfg.verify_mode || !eff_void || !scope || FastGetLocalVarDepth() > 0) {
+    if (!g_cfg.fast_while_loop || g_cfg.verify_mode || !eff_void || !scope ||
+        t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("while_bypass", 0);
         g_orig_while_eff(eff_void, scope, a3, a4);
         return;
@@ -3338,14 +3419,23 @@ void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint
 
     uint32_t iter = 0;
     for (; iter < 100000u; ++iter) {
+        EnsureImported(dst_tbl, dst_cv);
+        if (rd_tbl && rd_cv && rd_tbl != dst_tbl) EnsureImported(rd_tbl, rd_cv);
         bool cond = true;
         if (lim_ct) {
-            JitTrigFn tj = lim_ct->jit_fn.load(std::memory_order_acquire);
-            if (tj) {
-                ++g_trig_jit_calls;
-                cond = tj(rd_tbl, scope, &g_jit_runtime);
+            if (lim_ct->const_result != 0) {
+                cond = (lim_ct->const_result == 2);
             } else {
-                cond = DetourLogicTrigger<0>(we + 0x38, scope, 0, 0);
+                JitTrigFn tj = lim_ct->jit_fn.load(std::memory_order_acquire);
+                if (tj) {
+                    if (lim_ct->has_native_trig && HasAnyDirtyBatch()) {
+                        FlushDirtyEstatesInternal("while_lim_jit", 0);
+                    }
+                    ++g_trig_jit_calls;
+                    cond = tj(rd_tbl, scope, &g_jit_runtime);
+                } else {
+                    cond = DetourLogicTrigger<0>(we + 0x38, scope, 0, 0);
+                }
             }
         } else {
             if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("while_lim_nat", 0);
@@ -3420,6 +3510,8 @@ bool __fastcall DetourHasCtryModTrig(void* trig_void, void* scope, uint64_t a3, 
     int16_t cid = static_cast<int16_t>(tag >> 32);
     uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
     if (!cm || cid < 0) return g_orig_has_ctry_mod(trig_void, scope, a3, a4);
+    int32_t ctry_cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C);
+    if (ctry_cnt <= 0 || cid >= ctry_cnt) return g_orig_has_ctry_mod(trig_void, scope, a3, a4);
     const auto* carr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
     if (!carr || !carr[cid]) return false;
     const auto* country = reinterpret_cast<const uint8_t*>(carr[cid]);
@@ -3446,22 +3538,38 @@ uint64_t __fastcall DetourLocResolve(uint64_t parser_u, uint64_t slice_u, uint64
         auto* parser = reinterpret_cast<const uint8_t*>(parser_u);
         int32_t stype = *reinterpret_cast<const int32_t*>(parser + 0x28);
         void* cv = nullptr;
+        FlatTable* tbl = nullptr;
         if (stype == 2) {
             uintptr_t prov = *reinterpret_cast<const uintptr_t*>(parser + 0x40);
-            if (prov) cv = reinterpret_cast<void*>(prov + eu4::OFF_Province_Variables);
+            if (prov) {
+                cv = reinterpret_cast<void*>(prov + eu4::OFF_Province_Variables);
+                tbl = LookupTableForCVariables(cv);
+            }
         } else if (stype == 1) {
             uintptr_t ctry = *reinterpret_cast<const uintptr_t*>(parser + 0x38);
-            if (ctry) cv = reinterpret_cast<void*>(ctry + eu4::OFF_Country_Variables);
+            if (ctry) {
+                cv = reinterpret_cast<void*>(ctry + eu4::OFF_Country_Variables);
+                tbl = LookupTableForCVariables(cv);
+            }
+        } else if (stype == 0) {
+            void* sc = *reinterpret_cast<void* const*>(parser + 0x30);
+            if (sc) tbl = ResolveTargetScope(sc, cv);
         }
-        if (cv) {
+        if (tbl && cv) {
             const char* ptr = *reinterpret_cast<const char* const*>(slice_u);
             uint32_t len = *reinterpret_cast<const uint32_t*>(slice_u + 8);
-            if (ptr && len > 0 && len <= 128) {
-                uint16_t vid = FindExistingVarId(ptr, len);
-                if (vid != 0) {
-                    FlatTable* tbl = LookupTableForCVariables(cv);
-                    if (tbl) SyncSingleVarIfDirty(tbl, cv, vid);
+            if (ptr && len > 0) {
+                uint16_t vid = (len <= 512) ? FindExistingVarId(ptr, len) : 0;
+                if (vid == 0) {
+                    const void* dot = memchr(ptr, '.', len);
+                    if (dot) {
+                        size_t tok_len = static_cast<size_t>(reinterpret_cast<const char*>(dot) - ptr);
+                        if (tok_len > 0 && tok_len <= 512) {
+                            vid = FindExistingVarId(ptr, tok_len);
+                        }
+                    }
                 }
+                if (vid != 0) SyncSingleVarIfDirty(tbl, cv, vid);
             }
         }
     }
@@ -3511,40 +3619,48 @@ uint64_t __fastcall DetourCountryReset(uint64_t country, uint64_t a2, uint64_t a
             }
         }
     }
+    uint64_t r = g_orig_country_reset(country, a2, a3, a4);
     if (country) {
         FlatTable* tbl = LookupTableForCVariables(reinterpret_cast<void*>(country + eu4::OFF_Country_Variables));
         if (tbl) InvalidateTable(tbl);
     }
-    return g_orig_country_reset(country, a2, a3, a4);
+    return r;
 }
 
 uint64_t __fastcall DetourMapClear(uint64_t map_ptr, uint64_t a2, uint64_t a3, uint64_t a4) {
+    uint64_t r = g_orig_map_clear(map_ptr, a2, a3, a4);
     if (map_ptr > 0x10) {
         FlatTable* tbl = LookupTableForCVariables(reinterpret_cast<void*>(map_ptr - 0x10));
         if (tbl) InvalidateTable(tbl);
     }
-    return g_orig_map_clear(map_ptr, a2, a3, a4);
+    return r;
 }
 
-uint64_t __fastcall DetourNativeMutCountry(uint64_t country, uint64_t a2, uint64_t a3, uint64_t a4, Fn4 orig) {
-    FlatTable* tbl = country ? LookupTableForCVariables(reinterpret_cast<void*>(country + eu4::OFF_Country_Variables)) : nullptr;
-    if (tbl) FlushTableToNative(tbl, reinterpret_cast<void*>(country + eu4::OFF_Country_Variables));
-    uint64_t r = orig(country, a2, a3, a4);
-    if (tbl) InvalidateTable(tbl);
+uint64_t __fastcall DetourNativeMutGlobal(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, Fn4 orig) {
+    FlushAllDirtyTables();
+    InvalidateAllCountryTables();
+    ++t_bypass_flat_vars;
+    uint64_t r = orig(a1, a2, a3, a4);
+    --t_bypass_flat_vars;
+    InvalidateAllCountryTables();
     return r;
 }
 
 uint64_t __fastcall DetourMut1(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    return DetourNativeMutCountry(a1, a2, a3, a4, g_orig_mut1);
+    return DetourNativeMutGlobal(a1, a2, a3, a4, g_orig_mut1);
 }
 uint64_t __fastcall DetourMut2(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    return DetourNativeMutCountry(a1, a2, a3, a4, g_orig_mut2);
+    return DetourNativeMutGlobal(a1, a2, a3, a4, g_orig_mut2);
 }
 uint64_t __fastcall DetourMut3(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    return DetourNativeMutGlobal(a1, a2, a3, a4, g_orig_mut3);
+}
+uint64_t __fastcall DetourMut4(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     FlushAllDirtyTables();
-    uint64_t r = g_orig_mut3(a1, a2, a3, a4);
-    InvalidateAllCountryTables();
-    return r;
+    return g_orig_mut4(a1, a2, a3, a4);
+}
+uint64_t __fastcall DetourChangeTags(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    return DetourNativeMutGlobal(a1, a2, a3, a4, g_orig_change_tags);
 }
 
 bool SafeReadDate(uintptr_t gs, eu4::DecodedDate& out) {
@@ -3589,7 +3705,7 @@ void WriteAccelSummary() {
 
     auto hs = perf_hook::GetHookStats();
     fprintf(f, "================================================================================\n");
-    fprintf(f, "  EU4 1.37.5.0 v1.0 (%s) Benchmark Summary\n",
+    fprintf(f, "  EU4 1.37.5.0 v1.0.1 (%s) Benchmark Summary\n",
             g_cfg.verify_mode ? "DUAL-TRACK VERIFY" : "UNIVERSAL NATIVE ALGO + MIMALLOC + MOD-BATCH + O(K) BITSET + TIERED JIT");
     fprintf(f, "================================================================================\n");
     fprintf(f, "Total Days          : %llu\n", static_cast<unsigned long long>(g_bench.days));
@@ -3910,14 +4026,16 @@ void ExecuteCompoundFast(void* compound_eff, void* scope, uint64_t arg3) {
     }
 }
 
-void EnterBatchScope() {
+bool EnterBatchScope() {
     if (!g_cfg.verify_mode && !t_flushing_estates) {
         ++t_estate_batch_depth;
+        return true;
     }
+    return false;
 }
 
-void LeaveBatchScope() {
-    if (t_estate_batch_depth > 0) {
+void LeaveBatchScope(bool active) {
+    if (active && t_estate_batch_depth > 0) {
         if (--t_estate_batch_depth == 0 && HasAnyDirtyBatch()) {
             FlushDirtyEstatesInternal("loop_batch_exit", 0);
         }
@@ -3930,9 +4048,20 @@ void FlushPendingBatchesIfAny() {
     }
 }
 
-bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
+bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     g_eu4_base = eu4_base;
-    g_cfg = cfg;
+    g_cfg = cfg_in;
+    // All FlatTable-dependent features require fast_variables hooks to maintain cache coherency.
+    if (!g_cfg.fast_variables && !g_cfg.verify_mode) {
+        g_cfg.fast_save_load      = false;
+        g_cfg.bytecode_effects    = false;
+        g_cfg.x64_jit             = false;
+        g_cfg.bytecode_triggers   = false;
+        g_cfg.fast_localvar       = false;
+        g_cfg.fast_while_loop     = false;
+        g_cfg.fast_event_triggers = false;
+    }
+    const AccelConfig& cfg = g_cfg;
 
     perf_hook::InitNearPool(eu4_base);
 
@@ -4014,7 +4143,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
     }
 
     char hdr[440];
-    sprintf_s(hdr, "=== eu4_perf_accel v1.0 Universal Engine Accelerator (%s, vars=%d, rk=%d(v=%d), truce=%d, relnoop=%d, aipv=%d, mimalloc=%d, evt=%d, ir=%d, jit=%d) ===",
+    sprintf_s(hdr, "=== eu4_perf_accel v1.0.1 Universal Engine Accelerator (%s, vars=%d, rk=%d(v=%d), truce=%d, relnoop=%d, aipv=%d, mimalloc=%d, evt=%d, ir=%d, jit=%d) ===",
               cfg.verify_mode ? "VERIFY" : "ACCEL", cfg.fast_variables ? 1 : 0,
               cfg.fast_refresh_knowledge ? 1 : 0, cfg.verify_rk ? 1 : 0,
               cfg.fast_truce_check ? 1 : 0, cfg.fast_rel_noop ? 1 : 0, cfg.fast_ai_prov_val ? 1 : 0,
@@ -4028,8 +4157,9 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
         &eu4::kHookRecalcEstate, &eu4::kHookCtryMod34D160, &eu4::kHookCtryMod34DEA0, &eu4::kHookCtryMod2E1670,
         &eu4::kHookGetFromScope, &eu4::kHookGetVariable, &eu4::kHookSetVariable, &eu4::kHookHasVariable,
         &eu4::kHookProvReset, &eu4::kHookCountryReset, &eu4::kHookMapClear,
-        &eu4::kHookNativeMut1, &eu4::kHookNativeMut2, &eu4::kHookNativeMut3,
-        &eu4::kHookAndTrig, &eu4::kHookFlagsSet, &eu4::kHookFlagsClear,
+        &eu4::kHookNativeMut1, &eu4::kHookNativeMut2, &eu4::kHookNativeMut3, &eu4::kHookNativeMut4,
+        &eu4::kHookChangeTags,
+        &eu4::kHookAndTrig, &eu4::kHookFlagsSet, &eu4::kHookFlagsClear, &eu4::kHookFlagsClearAll,
         &eu4::kHookEventCanTrigger
     };
     for (const auto* s : req_inline) {
@@ -4045,7 +4175,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
     const eu4::VTableHookSpec* req_vtable[] = {
         &eu4::kVHookSetVarEff, &eu4::kVHookChangeVarEff, &eu4::kVHookSubVarEff,
         &eu4::kVHookMulVarEff, &eu4::kVHookDivVarEff,
-        &eu4::kVHookRoundVarEff, &eu4::kVHookSqrtVarEff, &eu4::kVHookRandVarEff, &eu4::kVHookModVarEff,
+        &eu4::kVHookRoundVarEff, &eu4::kVHookSqrtVarEff, &eu4::kVHookModVarEff,
         &eu4::kVHookCheckVarTrig, &eu4::kVHookIsEqVarTrig, &eu4::kVHookVarArithTrig,
         &eu4::kVHookWriteMembers, &eu4::kVHookReadMember,
         &eu4::kVHookProvWriteMem, &eu4::kVHookCountryWriteMem,
@@ -4084,6 +4214,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
         ok &= InstallNear5Typed(eu4::kHookCtryMod34DEA0, &DetourCtryMod34DEA0, &g_orig_ctry_34dea0);
         ok &= InstallNear5Typed(eu4::kHookCtryMod2E1670, &DetourCtryMod2E1670, &g_orig_ctry_2e1670);
     }
+    const bool need_flag_hooks = (cfg.fast_variables || cfg.simd_flags || cfg.bytecode_triggers || cfg.bytecode_effects);
     if (cfg.fast_variables) {
         ok &= InstallNear5Typed(eu4::kHookGetFromScope, &DetourGetFromScope, &g_orig_get_from_scope);
         ok &= InstallNear5Typed(eu4::kHookGetVariable, &DetourGetVariable, &g_orig_get_var);
@@ -4094,8 +4225,13 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
         ok &= InstallNear5Typed(eu4::kHookNativeMut1, &DetourMut1, &g_orig_mut1);
         ok &= InstallNear5Typed(eu4::kHookNativeMut2, &DetourMut2, &g_orig_mut2);
         ok &= InstallNear5Typed(eu4::kHookNativeMut3, &DetourMut3, &g_orig_mut3);
+        ok &= InstallNear5Typed(eu4::kHookNativeMut4, &DetourMut4, &g_orig_mut4);
+        ok &= InstallNear5Typed(eu4::kHookChangeTags, &DetourChangeTags, &g_orig_change_tags);
+    }
+    if (need_flag_hooks) {
         ok &= InstallNear5Typed(eu4::kHookFlagsSet, &DetourFlagsSet, &g_orig_flags_set);
         ok &= InstallNear5Typed(eu4::kHookFlagsClear, &DetourFlagsClear, &g_orig_flags_clear);
+        ok &= InstallNear5Typed(eu4::kHookFlagsClearAll, &DetourFlagsClearAll, &g_orig_flags_clear_all);
     }
     if (cfg.bytecode_triggers) {
         ok &= InstallNear5Typed(eu4::kHookAndTrig, &DetourLogicTrigger<0>, &g_orig_and_trig);
@@ -4104,8 +4240,10 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
         ok &= InstallNear5Typed(eu4::kHookEventCanTrigger, &DetourEventCanTrigger, &g_orig_event_can_trigger);
     }
 
-    if (cfg.fast_variables) {
+    if (need_flag_hooks) {
         ok &= InstallVTableTyped(eu4::kVHookFlagsReadMember, &DetourFlagsReadMember, &g_orig_flags_read_member);
+    }
+    if (cfg.fast_variables) {
         ok &= InstallVTableTyped(eu4::kVHookLocResolve, &DetourLocResolve, &g_orig_loc_resolve);
         ok &= InstallVTableTyped(eu4::kVHookSetVarEff, &DetourVarEffect<VarOp::Set>, &g_orig_set_var_eff);
         ok &= InstallVTableTyped(eu4::kVHookChangeVarEff, &DetourVarEffect<VarOp::Add>, &g_orig_change_var_eff);
@@ -4113,8 +4251,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
         ok &= InstallVTableTyped(eu4::kVHookMulVarEff, &DetourVarEffect<VarOp::Mul>, &g_orig_mul_var_eff);
         ok &= InstallVTableTyped(eu4::kVHookDivVarEff, &DetourVarEffect<VarOp::Div>, &g_orig_div_var_eff);
         ok &= InstallVTableTyped(eu4::kVHookRoundVarEff, &DetourRoundVarEff, &g_orig_round_var_eff);
-        ok &= InstallVTableTyped(eu4::kVHookSqrtVarEff, &DetourRareVarEffect<&g_orig_sqrt_var_eff>, &g_orig_sqrt_var_eff);
-        ok &= InstallVTableTyped(eu4::kVHookRandVarEff, &DetourRareVarEffect<&g_orig_rand_var_eff>, &g_orig_rand_var_eff);
+        ok &= InstallVTableTyped(eu4::kVHookSqrtVarEff, &DetourSqrtVarEff, &g_orig_sqrt_var_eff);
         ok &= InstallVTableTyped(eu4::kVHookModVarEff, &DetourModVarEff, &g_orig_mod_var_eff);
         ok &= InstallVTableTyped(eu4::kVHookCheckVarTrig, &DetourVarTrigger<false>, &g_orig_check_trig);
         ok &= InstallVTableTyped(eu4::kVHookIsEqVarTrig, &DetourVarTrigger<true>, &g_orig_iseq_trig);
@@ -4188,7 +4325,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg) {
 
     auto hs = perf_hook::GetHookStats();
     char sbuf[256];
-    sprintf_s(sbuf, "Layer 0+1 Ready (v1.0): %zu Pure VTable hooks (0B .text) + %zu 5B Near hooks (%zu total .text bytes)!",
+    sprintf_s(sbuf, "Layer 0+1 Ready (v1.0.1): %zu Pure VTable hooks (0B .text) + %zu 5B Near hooks (%zu total .text bytes)!",
               hs.vtable_hooks, hs.inline_near5_hooks, hs.total_text_bytes_patched);
     LogLine(g_cfg.log_path, sbuf);
     return ok;

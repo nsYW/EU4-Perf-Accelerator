@@ -35,7 +35,7 @@ if not exist "build\mimalloc_static.obj" (
     if errorlevel 1 (popd & exit /b 1)
 )
 
-echo [1/2] Compiling eu4_perf_accel.dll (v1.0) ...
+echo [1/2] Compiling eu4_perf_accel.dll (v1.0.1) ...
 cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 /LD ^
     /I"." ^
     /I"third_party\mimalloc\include" ^

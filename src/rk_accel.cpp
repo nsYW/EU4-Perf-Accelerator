@@ -15,8 +15,16 @@ namespace eu4_rk {
 namespace {
 
 constexpr uint32_t kMaxCids = 8192;
-constexpr uint32_t kMaxReligGroups = 64;
+constexpr uint32_t kMaxReligGroups = 256;
 constexpr uint32_t kMaxHarmReligs = 256;
+
+struct ReligMask {
+    uint64_t w[4];
+    inline void Clear() { w[0] = w[1] = w[2] = w[3] = 0; }
+    inline void Set(uint32_t idx) { w[idx >> 6] |= (1ULL << (idx & 63)); }
+    inline bool Test(uint32_t idx) const { return (w[idx >> 6] & (1ULL << (idx & 63))) != 0; }
+    inline bool Empty() const { return (w[0] | w[1] | w[2] | w[3]) == 0; }
+};
 
 RkConfig g_cfg{};
 uintptr_t g_eu4_base = 0;
@@ -109,6 +117,7 @@ alignas(64) uintptr_t g_harm_religs[kMaxHarmReligs]{};
 alignas(64) int32_t   g_harm_cnts[kMaxHarmReligs]{};
 
 bool      g_harm_world_valid = false;
+bool      g_harm_world_overflow = false;
 uint32_t  g_harm_world_n = 0;
 uintptr_t g_harm_world_religs[kMaxHarmReligs]{};
 int32_t   g_harm_world_cnts[kMaxHarmReligs]{};
@@ -118,12 +127,13 @@ uint32_t g_ov_seen_epoch[kMaxCids]{};
 int16_t  g_ov_top_cid[kMaxCids]{};
 
 std::atomic<bool> g_relig_dirty{true};
-uint64_t g_ctry_relig_mask[kMaxCids]{};
-int32_t  g_ctry_owned_cnt[kMaxCids]{};
+ReligMask g_ctry_relig_mask[kMaxCids]{};
+int32_t   g_ctry_owned_cnt[kMaxCids]{};
 uintptr_t g_relig_groups[kMaxReligGroups]{};
 uint32_t  g_num_relig_groups = 0;
 bool      g_relig_overflow = false;
 int32_t   g_last_max_cid = 0;
+uint32_t  g_rk_fbk_logged = 0;
 
 bool      g_static_built = false;
 uintptr_t g_static_prov_base = 0;
@@ -158,18 +168,28 @@ void AppendLog(const char* line) {
     CloseHandle(h);
 }
 
-uint64_t GetReligGroupBit(uintptr_t rg_ptr) {
-    if (!rg_ptr) return 0;
+int32_t GetReligGroupIdx(uintptr_t rg_ptr) {
+    if (!rg_ptr) return -1;
     for (uint32_t i = 0; i < g_num_relig_groups; ++i) {
-        if (g_relig_groups[i] == rg_ptr) return 1ULL << i;
+        if (g_relig_groups[i] == rg_ptr) return static_cast<int32_t>(i);
     }
     if (g_num_relig_groups < kMaxReligGroups) {
         uint32_t idx = g_num_relig_groups++;
         g_relig_groups[idx] = rg_ptr;
-        return 1ULL << idx;
+        return static_cast<int32_t>(idx);
     }
     g_relig_overflow = true;
-    return 0;
+    return -1;
+}
+
+void LogRkFallbackOnce(const char* reason, int32_t ctry_cnt, int32_t active_cnt,
+                       int32_t this_cid, uint32_t src_cnt) {
+    if (g_rk_fbk_logged >= 5) return;
+    ++g_rk_fbk_logged;
+    char buf[220];
+    sprintf_s(buf, "[RK fallback #%u] reason=%s ctry_cnt=%d active_cnt=%d this_cid=%d relig_grps=%u src_cnt=%u",
+              g_rk_fbk_logged, reason, ctry_cnt, active_cnt, this_cid, g_num_relig_groups, src_cnt);
+    AppendLog(buf);
 }
 
 bool EnsureStaticMap(uintptr_t gs) {
@@ -294,7 +314,6 @@ bool EnsureStaticMap(uintptr_t gs) {
     for (int32_t i = 0; i < pv_cnt; ++i) {
         uintptr_t p = pv_arr[i];
         if (!p) continue;
-        if (*reinterpret_cast<const uintptr_t*>(p + 0x338) == 0) continue;
         g_valid_land_idx.push_back(i);
         g_valid_land_prov.push_back(reinterpret_cast<void*>(p));
     }
@@ -310,7 +329,7 @@ bool EnsureStaticMap(uintptr_t gs) {
     g_static_built = true;
 
     char buf[240];
-    sprintf_s(buf, "[NativeAlgo v1.0] Static map built: %d provs (%zu valid land, max_pid=%d), %zu rev-edges, %u colonial provs",
+    sprintf_s(buf, "[NativeAlgo v1.0.1] Static map built: %d provs (%zu valid land, max_pid=%d), %zu rev-edges, %u colonial provs",
               pv_cnt, g_valid_land_idx.size(), g_max_pid - 1, g_rev_adj_dst.size(), g_total_col_provs);
     AppendLog(buf);
     return true;
@@ -328,10 +347,12 @@ bool EnsureReligIndex(uintptr_t gs, uintptr_t ctry_arr, int32_t ctry_cnt) {
         return false;
     }
 
-    memset(g_ctry_relig_mask, 0, static_cast<size_t>(ctry_cnt) * sizeof(uint64_t));
+    memset(g_ctry_relig_mask, 0, static_cast<size_t>(ctry_cnt) * sizeof(ReligMask));
     memset(g_ctry_owned_cnt, 0, static_cast<size_t>(ctry_cnt) * sizeof(int32_t));
+    g_num_relig_groups = 0;
     g_relig_overflow = false;
     g_harm_world_valid = false;
+    g_harm_world_overflow = false;
 
     auto* active = reinterpret_cast<const uintptr_t*>(active_ptr);
     for (int32_t i = 0; i < active_cnt; ++i) {
@@ -344,7 +365,7 @@ bool EnsureReligIndex(uintptr_t gs, uintptr_t ctry_arr, int32_t ctry_cnt) {
         int32_t n = *reinterpret_cast<const int32_t*>(c + 0x1344);
         if (!pids || n <= 0) continue;
 
-        uint64_t mask = 0;
+        ReligMask mask{};
         for (int32_t k = 0; k < n; ++k) {
             int32_t pid = pids[k];
             if (pid <= 0 || pid >= g_max_pid) continue;
@@ -352,7 +373,8 @@ bool EnsureReligIndex(uintptr_t gs, uintptr_t ctry_arr, int32_t ctry_cnt) {
             uintptr_t relig = *reinterpret_cast<const uintptr_t*>(prov + 0x440);
             if (!relig) continue;
             uintptr_t rg = *reinterpret_cast<const uintptr_t*>(relig + 0x88);
-            mask |= GetReligGroupBit(rg);
+            int32_t ridx = GetReligGroupIdx(rg);
+            if (ridx >= 0) mask.Set(static_cast<uint32_t>(ridx));
         }
         g_ctry_relig_mask[cid] = mask;
         g_ctry_owned_cnt[cid]  = n;
@@ -429,14 +451,16 @@ inline void TryMarkBit6ForProv(uintptr_t prov, int16_t this_cid, void* this_cap,
     g_rk_bits[ocid] |= 0x40;
 }
 
-inline void MarkDipArrayBit7(uintptr_t arr_ptr, int32_t cnt, int32_t ctry_cnt) {
-    if (!arr_ptr || cnt <= 0 || cnt > 4096) return;
+inline bool MarkDipArrayBit7(uintptr_t arr_ptr, int32_t cnt, int32_t ctry_cnt) {
+    if (!arr_ptr || cnt <= 0) return true;
+    if (cnt > 4096) return false;
     for (int32_t i = 0; i < cnt; ++i) {
         int32_t cid = *reinterpret_cast<const int32_t*>(arr_ptr + static_cast<size_t>(i) * 16ULL);
         if (cid >= 0 && cid < ctry_cnt) {
             g_rk_bits[cid] |= 0x80;
         }
     }
+    return true;
 }
 
 bool PrepareRkBits(uintptr_t self_c) {
@@ -447,31 +471,51 @@ bool PrepareRkBits(uintptr_t self_c) {
 
     uintptr_t ctry_arr_ptr = *reinterpret_cast<const uintptr_t*>(cmgr + eu4::OFF_CountryMgr_Array);
     int32_t   ctry_cnt     = *reinterpret_cast<const int32_t*>(cmgr + eu4::OFF_CountryMgr_Array + 0x0C);
-    if (!ctry_arr_ptr || ctry_cnt <= 0 || ctry_cnt > static_cast<int32_t>(kMaxCids)) return false;
+    if (!ctry_arr_ptr || ctry_cnt <= 0 || ctry_cnt > static_cast<int32_t>(kMaxCids)) {
+        LogRkFallbackOnce("ctry_cnt", ctry_cnt, 0, -1, 0);
+        return false;
+    }
 
-    if (!EnsureStaticMap(gs)) return false;
-    if (!EnsureReligIndex(gs, ctry_arr_ptr, ctry_cnt)) return false;
+    if (!EnsureStaticMap(gs)) {
+        LogRkFallbackOnce("static_map", ctry_cnt, 0, -1, 0);
+        return false;
+    }
+    if (!EnsureReligIndex(gs, ctry_arr_ptr, ctry_cnt)) {
+        if (g_relig_overflow) LogRkFallbackOnce("relig_ovf", ctry_cnt, 0, -1, 0);
+        return false;
+    }
 
     uintptr_t prov_base = *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces);
     uintptr_t active_ptr = *reinterpret_cast<const uintptr_t*>(gs + 0x1D08);
     int32_t   active_cnt = *reinterpret_cast<const int32_t*>(gs + 0x1D14);
-    if (!prov_base || !active_ptr || active_cnt <= 0) return false;
+    if (!prov_base || !active_ptr || active_cnt <= 0) {
+        return false;
+    }
 
     auto* countries = reinterpret_cast<const uintptr_t*>(ctry_arr_ptr);
     auto* active    = reinterpret_cast<const uintptr_t*>(active_ptr);
 
     uint64_t this_tag = *reinterpret_cast<const uint64_t*>(self_c + 0x20);
     int16_t  this_cid = static_cast<int16_t>(this_tag >> 32);
-    if (this_cid < 0 || this_cid >= ctry_cnt) return false;
+    if (this_cid < 0 || this_cid >= ctry_cnt) {
+        LogRkFallbackOnce("this_cid", ctry_cnt, active_cnt, this_cid, 0);
+        return false;
+    }
 
     uintptr_t this_relig = *reinterpret_cast<const uintptr_t*>(self_c + 0x1228);
     uintptr_t this_rg    = this_relig ? *reinterpret_cast<const uintptr_t*>(this_relig + 0x88) : 0;
-    uint64_t  this_rg_bit = GetReligGroupBit(this_rg);
-    if (g_relig_overflow) return false;
+    int32_t   this_rg_idx = GetReligGroupIdx(this_rg);
+    if (g_relig_overflow) {
+        LogRkFallbackOnce("this_relig_ovf", ctry_cnt, active_cnt, this_cid, 0);
+        return false;
+    }
+    const uint32_t this_rg_w   = (this_rg_idx >= 0) ? (static_cast<uint32_t>(this_rg_idx) >> 6) : 0u;
+    const uint64_t this_rg_bit = (this_rg_idx >= 0) ? (1ULL << (this_rg_idx & 63)) : 0ULL;
 
     memset(g_rk_bits, 0, static_cast<size_t>(ctry_cnt));
 
-    uintptr_t src_countries[256];
+    constexpr uint32_t kMaxSrcCountries = 1024;
+    uintptr_t src_countries[kMaxSrcCountries];
     uint32_t  src_cnt = 0;
     src_countries[src_cnt++] = self_c;
 
@@ -482,8 +526,8 @@ bool PrepareRkBits(uintptr_t self_c) {
         int16_t cid = static_cast<int16_t>(tag >> 32);
         if (cid >= 0 && cid < ctry_cnt) {
             int32_t owned_n = *reinterpret_cast<const int32_t*>(c + 0x1344);
-            if (owned_n != g_ctry_owned_cnt[cid] || (owned_n > 0 && g_ctry_relig_mask[cid] == 0)) {
-                uint64_t mask = 0;
+            if (owned_n != g_ctry_owned_cnt[cid] || (owned_n > 0 && g_ctry_relig_mask[cid].Empty())) {
+                ReligMask mask{};
                 auto* pids = *reinterpret_cast<const int32_t* const*>(c + 0x1338);
                 if (pids && owned_n > 0) {
                     for (int32_t k = 0; k < owned_n; ++k) {
@@ -493,23 +537,28 @@ bool PrepareRkBits(uintptr_t self_c) {
                         uintptr_t relig = *reinterpret_cast<const uintptr_t*>(prov + 0x440);
                         if (!relig) continue;
                         uintptr_t rg = *reinterpret_cast<const uintptr_t*>(relig + 0x88);
-                        mask |= GetReligGroupBit(rg);
+                        int32_t ridx = GetReligGroupIdx(rg);
+                        if (ridx >= 0) mask.Set(static_cast<uint32_t>(ridx));
                     }
                 }
                 g_ctry_relig_mask[cid] = mask;
                 g_ctry_owned_cnt[cid]  = owned_n;
-                if (g_relig_overflow) return false;
+                if (g_relig_overflow) {
+                    LogRkFallbackOnce("loop_relig_ovf", ctry_cnt, active_cnt, this_cid, src_cnt);
+                    return false;
+                }
             }
-            if ((g_ctry_relig_mask[cid] & this_rg_bit) != 0) {
+            if (this_rg_bit != 0 && (g_ctry_relig_mask[cid].w[this_rg_w] & this_rg_bit) != 0) {
                 g_rk_bits[cid] = 0x10;
             }
         }
         if (*reinterpret_cast<const uint8_t*>(c + 0x18F7) != 0) {
             uint64_t ov_tag = *reinterpret_cast<const uint64_t*>(c + 0x18F0);
             if (static_cast<int16_t>(ov_tag >> 32) == this_cid && SubjectTypeHasFlag121(c)) {
-                if (src_cnt < 256) {
+                if (src_cnt < kMaxSrcCountries) {
                     src_countries[src_cnt++] = c;
                 } else {
+                    LogRkFallbackOnce("src_cnt", ctry_cnt, active_cnt, this_cid, src_cnt);
                     return false;
                 }
             }
@@ -620,23 +669,26 @@ bool PrepareRkBits(uintptr_t self_c) {
             f_1948 = vfn40(reinterpret_cast<void*>(obj1948));
         }
         if (mpdata && !f_2c6370 && !f_1948) {
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x15C0), *reinterpret_cast<const int32_t*>(self_c + 0x15CC), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1608), *reinterpret_cast<const int32_t*>(self_c + 0x1614), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1590), *reinterpret_cast<const int32_t*>(self_c + 0x159C), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1578), *reinterpret_cast<const int32_t*>(self_c + 0x1584), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x17A0), *reinterpret_cast<const int32_t*>(self_c + 0x17AC), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1668), *reinterpret_cast<const int32_t*>(self_c + 0x1674), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1560), *reinterpret_cast<const int32_t*>(self_c + 0x156C), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1728), *reinterpret_cast<const int32_t*>(self_c + 0x1734), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1740), *reinterpret_cast<const int32_t*>(self_c + 0x174C), ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(mpdata + 0x1A0),  *reinterpret_cast<const int32_t*>(mpdata + 0x1AC),  ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(mpdata + 0x1B8),  *reinterpret_cast<const int32_t*>(mpdata + 0x1C4),  ctry_cnt);
-            MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(mpdata + 0x128),  *reinterpret_cast<const int32_t*>(mpdata + 0x134),  ctry_cnt);
-            g_rk_expected_mpdata = mpdata;
-            g_rk_start_date = *reinterpret_cast<const int32_t*>(gs + 0x1DD4);
-            g_rk_cur_date   = *reinterpret_cast<const int32_t*>(gs + 0x1DD0);
-            g_rk_outer_ok = 1;
-            ++g_rk_outer_prepared;
+            bool dip_ok = true;
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x15C0), *reinterpret_cast<const int32_t*>(self_c + 0x15CC), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1608), *reinterpret_cast<const int32_t*>(self_c + 0x1614), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1590), *reinterpret_cast<const int32_t*>(self_c + 0x159C), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1578), *reinterpret_cast<const int32_t*>(self_c + 0x1584), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x17A0), *reinterpret_cast<const int32_t*>(self_c + 0x17AC), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1668), *reinterpret_cast<const int32_t*>(self_c + 0x1674), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1560), *reinterpret_cast<const int32_t*>(self_c + 0x156C), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1728), *reinterpret_cast<const int32_t*>(self_c + 0x1734), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(self_c + 0x1740), *reinterpret_cast<const int32_t*>(self_c + 0x174C), ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(mpdata + 0x1A0),  *reinterpret_cast<const int32_t*>(mpdata + 0x1AC),  ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(mpdata + 0x1B8),  *reinterpret_cast<const int32_t*>(mpdata + 0x1C4),  ctry_cnt);
+            dip_ok &= MarkDipArrayBit7(*reinterpret_cast<const uintptr_t*>(mpdata + 0x128),  *reinterpret_cast<const int32_t*>(mpdata + 0x134),  ctry_cnt);
+            if (dip_ok) {
+                g_rk_expected_mpdata = mpdata;
+                g_rk_start_date = *reinterpret_cast<const int32_t*>(gs + 0x1DD4);
+                g_rk_cur_date   = *reinterpret_cast<const int32_t*>(gs + 0x1DD0);
+                g_rk_outer_ok = 1;
+                ++g_rk_outer_prepared;
+            }
         }
     }
 
@@ -713,6 +765,7 @@ bool PrepareHarmTable(uintptr_t gs, uintptr_t this_ctry, int16_t this_cid) {
 
     if (!g_harm_world_valid || g_relig_dirty.load(std::memory_order_acquire)) {
         g_harm_world_n = 0;
+        g_harm_world_overflow = false;
         for (int32_t i = 1; i < pv_cnt; ++i) {
             uintptr_t p = prov_base + static_cast<size_t>(i) * eu4::OFF_Province_Stride;
             uintptr_t relig = *reinterpret_cast<const uintptr_t*>(p + 0x440);
@@ -725,7 +778,11 @@ bool PrepareHarmTable(uintptr_t gs, uintptr_t this_ctry, int16_t this_cid) {
                 }
             }
             if (idx == g_harm_world_n) {
-                if (g_harm_world_n >= kMaxHarmReligs) return false;
+                if (g_harm_world_n >= kMaxHarmReligs) {
+                    g_harm_world_overflow = true;
+                    g_harm_world_valid = true;
+                    return false;
+                }
                 g_harm_world_religs[g_harm_world_n] = relig;
                 g_harm_world_cnts[g_harm_world_n] = 1;
                 ++g_harm_world_n;
@@ -733,6 +790,7 @@ bool PrepareHarmTable(uintptr_t gs, uintptr_t this_ctry, int16_t this_cid) {
         }
         g_harm_world_valid = true;
     }
+    if (g_harm_world_overflow) return false;
 
     uint32_t n = g_harm_world_n;
     for (uint32_t i = 0; i < n; ++i) {
@@ -816,6 +874,7 @@ void __fastcall DetourAiCalcProvVal(void* ai_void) {
         if (g_cfg.verify_rk && (g_pv_calls & 15ULL) == 0) {
             auto* all_vec = reinterpret_cast<void* const*>(g_static_pv_beg);
             for (int32_t i = 0; i < g_static_pv_cnt; ++i) {
+                if (!all_vec[i]) continue;
                 ++g_pv_verified;
                 int32_t v = g_fn_ai_calc_one(ai_void, all_vec[i]);
                 if (v > 0) {
@@ -881,6 +940,9 @@ void __fastcall DetourAiCalcProvVal(void* ai_void) {
 
     for (size_t k = 0; k < V; ++k) {
         uintptr_t p = reinterpret_cast<uintptr_t>(v_prov[k]);
+        if (*reinterpret_cast<const uintptr_t*>(p + 0x338) == 0) {
+            continue;
+        }
         if (static_cast<int16_t>((*reinterpret_cast<const uint64_t*>(p + 0x468)) >> 32) == this_cid) {
             continue;
         }
@@ -907,7 +969,7 @@ void __fastcall DetourAiCalcProvVal(void* ai_void) {
         for (uint32_t j = 0; j < M; ++j) kept[static_cast<size_t>(g_pv_filt_idx[j])] = 1;
         auto* all_vec = reinterpret_cast<void* const*>(g_static_pv_beg);
         for (int32_t i = 0; i < g_static_pv_cnt; ++i) {
-            if (kept[static_cast<size_t>(i)]) continue;
+            if (kept[static_cast<size_t>(i)] || !all_vec[i]) continue;
             ++g_pv_verified;
             int32_t v = g_fn_ai_calc_one(ai_void, all_vec[i]);
             if (v > 0) {
@@ -1365,14 +1427,18 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
     bool dirty_hooks_ok = true;
 
     if (need_dirty_hooks) {
+        // Hook only verified runtime owner/religion mutators (ProvSetOwner1/2/3 + ProvSetReligion).
         bool dpre = perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner.rva,
                                              eu4::kHookProvSetOwner.prologue, eu4::kHookProvSetOwner.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner2.rva,
+                                             eu4::kHookProvSetOwner2.prologue, eu4::kHookProvSetOwner2.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner3.rva,
                                              eu4::kHookProvSetOwner3.prologue, eu4::kHookProvSetOwner3.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetReligion.rva,
                                              eu4::kHookProvSetReligion.prologue, eu4::kHookProvSetReligion.len);
         if (dpre) {
             dirty_hooks_ok = InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner2) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner3) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion);
         } else {
@@ -1541,6 +1607,9 @@ void MarkWorldReligDirty() {
 void InvalidateStaticMap() {
     g_static_built = false;
     g_harm_world_valid = false;
+    g_harm_world_overflow = false;
+    g_num_relig_groups = 0;
+    g_relig_overflow = false;
     g_relig_dirty.store(true, std::memory_order_release);
 }
 

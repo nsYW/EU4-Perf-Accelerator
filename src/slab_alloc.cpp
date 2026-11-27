@@ -1,10 +1,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include "slab_alloc.h"
 #include "mimalloc.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace eu4_slab {
 
@@ -72,6 +74,10 @@ BOOLEAN NTAPI DetourRtlFreeHeap(PVOID hHeap, ULONG flags, PVOID BaseAddress) {
 
 PVOID NTAPI DetourRtlReAllocateHeap(PVOID hHeap, ULONG flags, PVOID BaseAddress, SIZE_T Size) {
     if (BaseAddress && mi_is_in_heap_region(BaseAddress)) {
+        if (Size > (static_cast<SIZE_T>(-1) - 16ULL)) {
+            if (flags & HEAP_GENERATE_EXCEPTIONS) RaiseException(STATUS_NO_MEMORY, 0, 0, nullptr);
+            return nullptr;
+        }
         bool in_place = (flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0;
         bool zero_mem = (flags & HEAP_ZERO_MEMORY) != 0;
         size_t req = AlignReq16(Size);
@@ -79,11 +85,16 @@ PVOID NTAPI DetourRtlReAllocateHeap(PVOID hHeap, ULONG flags, PVOID BaseAddress,
             size_t old_sz = mi_usable_size(BaseAddress);
             if (req <= old_sz) return BaseAddress;
             void* p = mi_expand(BaseAddress, req);
-            if (!p) return nullptr;
+            if (!p) {
+                if (flags & HEAP_GENERATE_EXCEPTIONS) RaiseException(STATUS_NO_MEMORY, 0, 0, nullptr);
+                return nullptr;
+            }
             if (zero_mem && req > old_sz) memset(reinterpret_cast<uint8_t*>(p) + old_sz, 0, req - old_sz);
             return p;
         }
-        return zero_mem ? mi_rezalloc(BaseAddress, req) : mi_realloc(BaseAddress, req);
+        void* p = zero_mem ? mi_rezalloc(BaseAddress, req) : mi_realloc(BaseAddress, req);
+        if (!p && (flags & HEAP_GENERATE_EXCEPTIONS)) RaiseException(STATUS_NO_MEMORY, 0, 0, nullptr);
+        return p;
     }
     return g_orig_rtl_realloc_heap(hHeap, flags, BaseAddress, Size);
 }
@@ -126,6 +137,10 @@ SIZE_T WINAPI DetourHeapSize(HANDLE hHeap, DWORD dwFlags, LPCVOID lpMem) {
 
 LPVOID WINAPI DetourHeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_T dwBytes) {
     if (lpMem && mi_is_in_heap_region(lpMem)) {
+        if (dwBytes > (static_cast<SIZE_T>(-1) - 16ULL)) {
+            if (dwFlags & HEAP_GENERATE_EXCEPTIONS) RaiseException(STATUS_NO_MEMORY, 0, 0, nullptr);
+            return nullptr;
+        }
         bool in_place = (dwFlags & HEAP_REALLOC_IN_PLACE_ONLY) != 0;
         bool zero_mem = (dwFlags & HEAP_ZERO_MEMORY) != 0;
         size_t req = AlignReq16(dwBytes);
@@ -133,19 +148,43 @@ LPVOID WINAPI DetourHeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem, SIZE_
             size_t old_sz = mi_usable_size(lpMem);
             if (req <= old_sz) return lpMem;
             void* p = mi_expand(lpMem, req);
-            if (!p) return nullptr;
+            if (!p) {
+                if (dwFlags & HEAP_GENERATE_EXCEPTIONS) RaiseException(STATUS_NO_MEMORY, 0, 0, nullptr);
+                return nullptr;
+            }
             if (zero_mem && req > old_sz) {
                 memset(reinterpret_cast<uint8_t*>(p) + old_sz, 0, req - old_sz);
             }
             return p;
         }
-        return zero_mem ? mi_rezalloc(lpMem, req) : mi_realloc(lpMem, req);
+        void* p = zero_mem ? mi_rezalloc(lpMem, req) : mi_realloc(lpMem, req);
+        if (!p && (dwFlags & HEAP_GENERATE_EXCEPTIONS)) RaiseException(STATUS_NO_MEMORY, 0, 0, nullptr);
+        return p;
     }
     return g_orig_heap_realloc(hHeap, dwFlags, lpMem, dwBytes);
 }
 
 // Accept only position-independent prologue instructions (no RIP-relative operands or branches).
 size_t DecodeSafeX64InsnLen(const uint8_t* p) {
+    // Support Intel CET endbr64 (F3 0F 1E FA) and 66 90 / 0F 1F multi-byte NOPs on Win11 24H2+.
+    if (p[0] == 0xF3 && p[1] == 0x0F && p[2] == 0x1E && p[3] == 0xFA) return 4;
+    if (p[0] == 0x66 && p[1] == 0x90) return 2;
+    if (p[0] == 0x0F && p[1] == 0x1F) {
+        uint8_t modrm = p[2];
+        uint8_t mod = modrm >> 6;
+        uint8_t rm  = modrm & 7;
+        size_t len = 3;
+        if (mod == 3) return len;
+        if (mod == 0 && rm == 5) return 0;
+        if (rm == 4) {
+            uint8_t sib = p[len++];
+            if (mod == 0 && (sib & 7) == 5) return len + 4;
+        }
+        if (mod == 0) return len;
+        if (mod == 1) return len + 1;
+        if (mod == 2) return len + 4;
+    }
+
     size_t i = 0;
 
     uint8_t rex = 0;
@@ -209,11 +248,79 @@ void WriteAbsJmp64(uint8_t* dst, uint64_t target) {
     *reinterpret_cast<uint64_t*>(dst + 6) = target;
 }
 
-bool InstallNtdllShieldHook(void* target_fn, void* detour_fn, void** out_orig) {
+struct NtdllHookBackup {
+    uint8_t* src = nullptr;
+    size_t   len = 0;
+    uint8_t  orig[32]{};
+};
+
+struct SlabSuspendGuard {
+    std::vector<HANDLE> handles;
+    void SuspendOthers(uintptr_t patch_start, size_t patch_len) {
+        DWORD self_tid = GetCurrentThreadId();
+        DWORD self_pid = GetCurrentProcessId();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == self_pid && te.th32ThreadID != self_tid) {
+                    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+                    if (h) {
+                        if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+                            for (int retry = 0; retry < 8; ++retry) {
+                                CONTEXT ctx{};
+                                ctx.ContextFlags = CONTEXT_CONTROL;
+                                if (!GetThreadContext(h, &ctx)) break;
+                                if (ctx.Rip >= patch_start && ctx.Rip < patch_start + patch_len) {
+                                    ResumeThread(h);
+                                    Sleep(0);
+                                    if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+                                        CloseHandle(h);
+                                        h = nullptr;
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            if (h) handles.push_back(h);
+                        } else {
+                            CloseHandle(h);
+                        }
+                    }
+                }
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+    }
+    ~SlabSuspendGuard() {
+        for (HANDLE h : handles) {
+            ResumeThread(h);
+            CloseHandle(h);
+        }
+    }
+};
+
+void RollbackNtdllHook(const NtdllHookBackup& b) {
+    if (!b.src || b.len == 0) return;
+    SlabSuspendGuard guard;
+    guard.SuspendOthers(reinterpret_cast<uintptr_t>(b.src), b.len);
+    DWORD old_prot = 0;
+    if (VirtualProtect(b.src, b.len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        memcpy(b.src, b.orig, b.len);
+        FlushInstructionCache(GetCurrentProcess(), b.src, b.len);
+        DWORD tmp = 0;
+        VirtualProtect(b.src, b.len, old_prot, &tmp);
+    }
+}
+
+bool InstallNtdllShieldHook(void* target_fn, void* detour_fn, void** out_orig, NtdllHookBackup& out_bak) {
     if (!target_fn || !detour_fn || !out_orig) return false;
     auto* src = reinterpret_cast<uint8_t*>(target_fn);
     size_t plen = ComputeSafePrologueLen(src, 14);
-    if (plen < 14) return false;
+    if (plen < 14 || plen > sizeof(out_bak.orig)) return false;
 
     if (!g_ntdll_tramp_page) {
         g_ntdll_tramp_page = reinterpret_cast<uint8_t*>(
@@ -233,8 +340,18 @@ bool InstallNtdllShieldHook(void* target_fn, void* detour_fn, void** out_orig) {
     *out_orig = tramp;
     MemoryBarrier();
 
+    out_bak.src = src;
+    out_bak.len = plen;
+    memcpy(out_bak.orig, src, plen);
+
+    SlabSuspendGuard guard;
+    guard.SuspendOthers(reinterpret_cast<uintptr_t>(src), plen);
+
     DWORD old_prot = 0;
-    if (!VirtualProtect(src, plen, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
+    if (!VirtualProtect(src, plen, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        out_bak.src = nullptr;
+        return false;
+    }
     WriteAbsJmp64(src, reinterpret_cast<uint64_t>(detour_fn));
     for (size_t i = 14; i < plen; ++i) src[i] = 0x90;
     FlushInstructionCache(GetCurrentProcess(), src, plen);
@@ -253,11 +370,19 @@ bool VerifyIatPointsToKernelOrNtdll(uintptr_t slot_addr, HMODULE hK32, HMODULE h
 }
 
 bool SwapIatSlot(uintptr_t slot_addr, void* new_fn, void** out_orig) {
+    auto* slot = reinterpret_cast<PVOID volatile*>(slot_addr);
+    void* cur = *slot;
+    if (!cur) return false;
+    // Publish original function pointer before swapping IAT so concurrent threads never see nullptr.
+    if (out_orig) *out_orig = cur;
+    MemoryBarrier();
     DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), PAGE_READWRITE, &old_prot))
+    if (!VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        if (out_orig) *out_orig = nullptr;
         return false;
-    void* prev = InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(slot_addr), new_fn);
-    if (out_orig) *out_orig = prev;
+    }
+    void* prev = InterlockedExchangePointer(slot, new_fn);
+    if (out_orig && prev != cur) *out_orig = prev;
     DWORD tmp = 0;
     VirtualProtect(reinterpret_cast<void*>(slot_addr), sizeof(void*), old_prot, &tmp);
     return prev != nullptr;
@@ -301,17 +426,6 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
     void* pRtlReAlloc = reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlReAllocateHeap"));
     void* pRtlSize    = reinterpret_cast<void*>(GetProcAddress(hNtdll, "RtlSizeHeap"));
 
-    // Install ntdll Rtl*Heap free/realloc/size shields before swapping eu4.exe Heap IAT.
-    bool rtl_ok = true;
-    rtl_ok &= InstallNtdllShieldHook(pRtlFree,    reinterpret_cast<void*>(&DetourRtlFreeHeap),       reinterpret_cast<void**>(&g_orig_rtl_free_heap));
-    rtl_ok &= InstallNtdllShieldHook(pRtlReAlloc, reinterpret_cast<void*>(&DetourRtlReAllocateHeap), reinterpret_cast<void**>(&g_orig_rtl_realloc_heap));
-    rtl_ok &= InstallNtdllShieldHook(pRtlSize,    reinterpret_cast<void*>(&DetourRtlSizeHeap),       reinterpret_cast<void**>(&g_orig_rtl_size_heap));
-    if (!rtl_ok) {
-        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap prologue check failed — safe fallback to native heap");
-        return false;
-    }
-    g_shielded_hooks = 3;
-
     HMODULE hK32 = GetModuleHandleA("kernel32.dll");
     bool iat_match =
         VerifyIatPointsToKernelOrNtdll(eu4_base + kIatHeapAllocRva,   hK32, hNtdll, "HeapAlloc",   "RtlAllocateHeap") &&
@@ -322,6 +436,19 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
         AppendLog(log_path, "[mimalloc] eu4.exe IAT slot signature mismatch — safe fallback to native heap");
         return false;
     }
+
+    // Install ntdll Rtl*Heap free/realloc/size shields before swapping eu4.exe Heap IAT.
+    NtdllHookBackup bak[3]{};
+    bool rtl_ok = true;
+    rtl_ok &= InstallNtdllShieldHook(pRtlFree,    reinterpret_cast<void*>(&DetourRtlFreeHeap),       reinterpret_cast<void**>(&g_orig_rtl_free_heap),    bak[0]);
+    rtl_ok &= InstallNtdllShieldHook(pRtlReAlloc, reinterpret_cast<void*>(&DetourRtlReAllocateHeap), reinterpret_cast<void**>(&g_orig_rtl_realloc_heap), bak[1]);
+    rtl_ok &= InstallNtdllShieldHook(pRtlSize,    reinterpret_cast<void*>(&DetourRtlSizeHeap),       reinterpret_cast<void**>(&g_orig_rtl_size_heap),    bak[2]);
+    if (!rtl_ok) {
+        for (int i = 2; i >= 0; --i) RollbackNtdllHook(bak[i]);
+        AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap prologue check failed — safe fallback to native heap");
+        return false;
+    }
+    g_shielded_hooks = 3;
 
     bool ok = true;
     ok &= SwapIatSlot(eu4_base + kIatHeapFreeRva,    reinterpret_cast<void*>(&DetourHeapFree),    reinterpret_cast<void**>(&g_orig_heap_free));

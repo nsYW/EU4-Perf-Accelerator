@@ -262,13 +262,13 @@ struct X64Asm {
 
         if (bit < 0x80000000ULL) {
 
-            B(0x49, 0x81, 0x8A); I32(pres_off); I32(static_cast<int32_t>(bit));
-            B(0x49, 0x81, 0x8A); I32(dirty_off); I32(static_cast<int32_t>(bit));
+            B(0xF0, 0x49, 0x81, 0x8A); I32(pres_off); I32(static_cast<int32_t>(bit));
+            B(0xF0, 0x49, 0x81, 0x8A); I32(dirty_off); I32(static_cast<int32_t>(bit));
         } else {
             B(0x48, 0xB9); U64(bit);
 
-            B(0x49, 0x09, 0x8A); I32(pres_off);
-            B(0x49, 0x09, 0x8A); I32(dirty_off);
+            B(0xF0, 0x49, 0x09, 0x8A); I32(pres_off);
+            B(0xF0, 0x49, 0x09, 0x8A); I32(dirty_off);
         }
 
         B(0x41, 0xC6, 0x44, 0x24); B(static_cast<uint8_t>(kOffHasDirty), 1);
@@ -277,7 +277,7 @@ struct X64Asm {
             Patch8(jz_fail);
 
             cached_dst_ci = ci;
-            cached_dst_nonnull = true;
+            cached_dst_nonnull = false;
         }
     }
 

@@ -59,8 +59,9 @@ uint64_t g_flag_index_builds = 0;
 uint64_t g_flag_index_self_heals = 0;
 uint64_t g_formula_hits = 0;
 uint64_t g_and_unwraps = 0;
-uint16_t g_flag_hot_cnt[65536]{};
+std::atomic<uint16_t> g_flag_hot_cnt[65536]{};
 uint64_t g_bs_verify_ctr = 0;
+SRWLOCK g_bitset_lock = SRWLOCK_INIT;
 
 constexpr uint32_t kMaxAllProvBits = 16384;
 constexpr uint32_t kBitsetWords    = kMaxAllProvBits / 64;
@@ -109,15 +110,18 @@ FlagBitset* GetOrBuildFlagBitset(uint16_t flag_id, uint8_t* const* all_provs, in
         return bs;
     }
 
+    AcquireSRWLockExclusive(&g_bitset_lock);
+    gen = g_flag_idx_gen.load(std::memory_order_acquire);
+    EnsurePidMapBuilt(all_provs, prov_cnt, gen);
+    bs = g_flag_bitsets[flag_id].load(std::memory_order_acquire);
+    if (bs && bs->valid_gen.load(std::memory_order_acquire) == gen) {
+        ReleaseSRWLockExclusive(&g_bitset_lock);
+        return bs;
+    }
+
     if (!bs) {
-        FlagBitset* fresh = new FlagBitset();
-        FlagBitset* expected = nullptr;
-        if (g_flag_bitsets[flag_id].compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
-            bs = fresh;
-        } else {
-            delete fresh;
-            bs = expected;
-        }
+        bs = new FlagBitset();
+        g_flag_bitsets[flag_id].store(bs, std::memory_order_release);
     }
 
     int32_t lim = (prov_cnt > static_cast<int32_t>(kMaxAllProvBits))
@@ -137,6 +141,7 @@ FlagBitset* GetOrBuildFlagBitset(uint16_t flag_id, uint8_t* const* all_provs, in
     bs->word_cnt.store(nwords, std::memory_order_relaxed);
     bs->valid_gen.store(gen, std::memory_order_release);
     ++g_flag_index_builds;
+    ReleaseSRWLockExclusive(&g_bitset_lock);
     return bs;
 }
 
@@ -175,9 +180,11 @@ struct PlanSlot {
 PlanSlot* g_plan_cache = nullptr;
 
 __forceinline bool IsHoistableCrossScope(uint32_t flags) {
+    // Only hoist loop-invariant scopes (ROOT=0x2, PREV=0x4, FROM=0x8, PREV_PREV=0x10).
+    // Never hoist event_target (0x1000), since the loop body may rebind it via save_event_target_as.
     uint32_t sb = flags & ~0x4000u;
     return (sb == 0x0002u) || (sb == 0x0004u) || (sb == 0x0008u) ||
-           (sb == 0x0010u) || (sb == 0x1000u);
+           (sb == 0x0010u);
 }
 
 FormulaExecFn LookupRegisteredFormula(void* eff_void) {
@@ -434,7 +441,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
 
     ++g_every_prov_fast_calls;
     uint64_t l_scan = 0, l_skip_v = 0, l_skip_f = 0, l_exec = 0;
-    eu4_accel::EnterBatchScope();
+    bool batch_active = eu4_accel::EnterBatchScope();
 
     if (plan->flag_cnt >= 1 && prov_cnt <= static_cast<int32_t>(kMaxAllProvBits)) {
         ++g_every_prov_indexed_calls;
@@ -506,7 +513,7 @@ void __fastcall DetourEveryProvEff(void* eff_void, void* parent_scope, uint64_t 
         }
     }
 
-    eu4_accel::LeaveBatchScope();
+    eu4_accel::LeaveBatchScope(batch_active);
     g_fn_scope_dtor(child_scope);
     g_provs_scanned += l_scan;
     g_provs_skipped_var += l_skip_v;
@@ -569,7 +576,7 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
 
     ++g_prov_group_fast_calls;
     uint64_t l_scan = 0, l_skip_v = 0, l_skip_f = 0, l_exec = 0;
-    eu4_accel::EnterBatchScope();
+    bool batch_active = eu4_accel::EnterBatchScope();
 
     for (int32_t i = 0; i < pid_cnt; ++i) {
         int32_t pid = pids[i];
@@ -579,7 +586,7 @@ void __fastcall DetourProvGroupEff(void* eff_void, void* parent_scope, uint64_t 
                            true, l_scan, l_skip_v, l_skip_f, l_exec);
     }
 
-    eu4_accel::LeaveBatchScope();
+    eu4_accel::LeaveBatchScope(batch_active);
     g_fn_scope_dtor(child_scope);
     g_provs_scanned += l_scan;
     g_provs_skipped_var += l_skip_v;
@@ -613,6 +620,8 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
     int16_t cid = static_cast<int16_t>(tag >> 32);
     uintptr_t cm = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_CountryMgr);
     if (!cm || cid < 0) { g_orig_every_owned(eff_void, parent_scope, arg3, a4); return; }
+    int32_t ctry_cnt = *reinterpret_cast<const int32_t*>(cm + eu4::OFF_CountryMgr_Array + 0x0C);
+    if (cid >= ctry_cnt) { g_orig_every_owned(eff_void, parent_scope, arg3, a4); return; }
     const auto* carr = *reinterpret_cast<const uintptr_t* const*>(cm + eu4::OFF_CountryMgr_Array);
     if (!carr || !carr[cid]) return;
     const auto* country = reinterpret_cast<const uint8_t*>(carr[cid]);
@@ -657,7 +666,7 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
 
     ++g_every_owned_fast_calls;
     uint64_t l_scan = 0, l_skip_v = 0, l_skip_f = 0, l_exec = 0;
-    eu4_accel::EnterBatchScope();
+    bool batch_active = eu4_accel::EnterBatchScope();
 
     if (lim_cnt == 0) {
 
@@ -682,7 +691,7 @@ void __fastcall DetourEveryOwnedProvEff(void* eff_void, void* parent_scope, uint
         }
     }
 
-    eu4_accel::LeaveBatchScope();
+    eu4_accel::LeaveBatchScope(batch_active);
     g_fn_scope_dtor(child_scope);
     g_provs_scanned += l_scan;
     g_provs_skipped_var += l_skip_v;
@@ -712,7 +721,8 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
     const int32_t* beg = *reinterpret_cast<const int32_t* const*>(pgroup + 0x10);
     const int32_t* end = *reinterpret_cast<const int32_t* const*>(pgroup + 0x18);
     ptrdiff_t cnt = end - beg;
-    if (!beg || cnt <= 0 || cnt > 16384) return;
+    if (!beg || cnt <= 0) return;
+    if (cnt > 16384) { g_orig_prov_group2(eff_void, parent_scope, arg3, a4); return; }
 
     EveryProvPlan* plan = GetOrBuildPlan(eff_void);
     int32_t lim_cnt = *reinterpret_cast<const int32_t*>(eff + 0x4C);
@@ -748,7 +758,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
 
     ++g_prov_group2_fast_calls;
     uint64_t l_scan = 0, l_skip_v = 0, l_skip_f = 0, l_exec = 0;
-    eu4_accel::EnterBatchScope();
+    bool batch_active = eu4_accel::EnterBatchScope();
 
     if (lim_cnt == 0) {
 
@@ -773,7 +783,7 @@ void __fastcall DetourProvGroup2Eff(void* eff_void, void* parent_scope, uint64_t
         }
     }
 
-    eu4_accel::LeaveBatchScope();
+    eu4_accel::LeaveBatchScope(batch_active);
     g_fn_scope_dtor(child_scope);
     g_provs_scanned += l_scan;
     g_provs_skipped_var += l_skip_v;
@@ -924,6 +934,7 @@ bool __fastcall DetourAnyProvTrig(void* trig_void, void* parent_scope, uint64_t 
             }
 
             if (plan->rest_cnt > 0) {
+                eu4_accel::FlushPendingBatchesIfAny();
                 *reinterpret_cast<int32_t*>(child_scope + 0x28) = pid;
                 *reinterpret_cast<uint16_t*>(child_scope + 0x2C) = 0x2D2D;
                 *reinterpret_cast<uint32_t*>(child_scope + 0x2E) = 0x2D;
@@ -1033,7 +1044,7 @@ bool TryQueryProvFlagBitset(int32_t pid, uint16_t flag_id, bool& out_has_flag) {
     FlagBitset* bs = g_flag_bitsets[flag_id].load(std::memory_order_acquire);
     if (!bs || bs->valid_gen.load(std::memory_order_acquire) != gen) {
 
-        if (++g_flag_hot_cnt[flag_id] == 256) {
+        if (g_flag_hot_cnt[flag_id].fetch_add(1, std::memory_order_relaxed) + 1 == 256) {
             uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
             if (gs) {
                 auto* all_provs = *reinterpret_cast<uint8_t* const* const*>(gs + eu4::OFF_GameState_AllProvs);

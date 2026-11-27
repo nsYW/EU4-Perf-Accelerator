@@ -261,12 +261,14 @@ bool InstallVTableHookMulti(const char* name,
     for (size_t i = 0; i < slot_count; ++i) {
         if (!CheckVTableSlot(slot_addrs[i], expected_fn)) return false;
     }
+    // Publish original target before patching any slot so concurrent calls never observe null.
+    *out_orig = reinterpret_cast<void*>(expected_fn);
+    MemoryBarrier();
     for (size_t i = 0; i < slot_count; ++i) {
         void* tmp_orig = nullptr;
         if (!InstallVTableHook(name, slot_addrs[i], expected_fn, detour_fn, &tmp_orig)) {
             return false;
         }
-        if (i == 0) *out_orig = tmp_orig;
     }
     return true;
 }
@@ -290,9 +292,10 @@ bool InstallHookNear5(const char* name,
     auto* relay = reinterpret_cast<unsigned char*>(AllocCode(16 + near_len + 16));
     if (!relay) return false;
 
-    bool use_near5 = FitsRel32(target_addr + 5, reinterpret_cast<uintptr_t>(relay));
-    size_t actual_patch_len = use_near5 ? near_len : verify_len;
-    if (!use_near5 && actual_patch_len < 14) return false;
+    // Require 5-byte near-jump relay; near_len bytes are verified free of RIP-relative insns,
+    // whereas full verify_len may cross RIP-relative insns or mid-instruction boundaries.
+    if (!FitsRel32(target_addr + 5, reinterpret_cast<uintptr_t>(relay))) return false;
+    const size_t actual_patch_len = near_len;
 
     auto* tramp = relay + 16;
     WriteAbsJmp64(relay, reinterpret_cast<uint64_t>(detour_fn));
@@ -301,6 +304,7 @@ bool InstallHookNear5(const char* name,
     FlushInstructionCache(GetCurrentProcess(), relay, 16 + actual_patch_len + 14);
 
     *out_orig = tramp;
+    MemoryBarrier();
 
     SuspendedThreads guard;
     guard.SuspendOthers(target_addr, actual_patch_len);
@@ -311,13 +315,8 @@ bool InstallHookNear5(const char* name,
         return false;
     }
 
-    if (use_near5) {
-        WriteRel32Jmp(target, reinterpret_cast<uintptr_t>(relay));
-        for (size_t i = 5; i < actual_patch_len; ++i) target[i] = 0x90;
-    } else {
-        WriteAbsJmp64(target, reinterpret_cast<uint64_t>(detour_fn));
-        for (size_t i = 14; i < actual_patch_len; ++i) target[i] = 0x90;
-    }
+    WriteRel32Jmp(target, reinterpret_cast<uintptr_t>(relay));
+    for (size_t i = 5; i < actual_patch_len; ++i) target[i] = 0x90;
 
     DWORD tmp = 0;
     VirtualProtect(target, actual_patch_len, old_prot, &tmp);
@@ -325,7 +324,7 @@ bool InstallHookNear5(const char* name,
 
     HookRecord& rec = g_hooks[g_hook_count++];
     rec.name = name;
-    rec.kind = use_near5 ? HookKind::InlineNear5 : HookKind::InlineAbs14;
+    rec.kind = HookKind::InlineNear5;
     rec.target_addr = target_addr;
     rec.trampoline = tramp;
     rec.patch_len = actual_patch_len;
