@@ -1838,8 +1838,11 @@ void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64
     }
 
     const bool xr = eu4_xray::IsDeepXRayEnabled();
+    const bool batch_enabled = (g_cfg.estate_batch || g_cfg.prov_mod_opt || g_cfg.country_mod_opt);
 
-    if (!xr && !HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
+    // Only bypass EstateBatchGuard when batch coalescing is disabled; otherwise top-level
+    // compound effects must raise t_estate_batch_depth so estate/modifier recalcs coalesce.
+    if (!xr && !batch_enabled && !HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
         g_orig_compound_eff(eff, scope, a3, a4);
         return;
     }
@@ -1891,7 +1894,8 @@ void __fastcall DetourIfEffect(void* eff, void* scope, uint64_t a3, uint64_t a4)
                 return;
             }
 
-            if (!HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
+            const bool batch_enabled = (g_cfg.estate_batch || g_cfg.prov_mod_opt || g_cfg.country_mod_opt);
+            if (!batch_enabled && !HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
                 g_orig_compound_eff(eff, scope, a3, a4);
                 return;
             }
@@ -2127,6 +2131,7 @@ bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3,
         if (ct) {
             res = EvalCompiledTrigger(ct, new_scope);
         } else {
+            if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("scope_switch_uncomp", 0);
             auto* tr = reinterpret_cast<const uint8_t*>(trig_void);
             auto* arr = *reinterpret_cast<void* const* const*>(tr + 0x08);
             int32_t cnt = *reinterpret_cast<const int32_t*>(tr + 0x14);
