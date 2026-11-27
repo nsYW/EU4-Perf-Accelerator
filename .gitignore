@@ -1,0 +1,24 @@
+# Build artifacts
+src/build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+
+# Runtime benchmark / profiler logs
+*.log
+*.csv
+eu4_perf_accel_summary.txt
+eu4_perf_profile*.txt
+eu4_perf_xray*.txt
+eu4_perf_mt_custom.txt
+
+# IDE / OS junk
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
