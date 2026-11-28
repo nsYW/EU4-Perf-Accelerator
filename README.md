@@ -149,6 +149,17 @@ MEIOU & Taxes 3.0 runs a demographic and macroeconomic simulation in Paradox scr
    ```
 3. Launch EU4 normally. Default `profile = auto` automatically selects `universal` or `mt30` based on the active Paradox Launcher playset. Startup diagnostics are written to `plugins\eu4_perf_accel.log`; set `log_bench = 1` in `eu4_perf_accel.ini` to enable per-day timing logs.
 
+### Linux / Steam Deck (via Steam Proton)
+A native Linux `.so` port is not currently planned (the Linux ELF binary uses a different ABI, libstdc++ container layouts, and different function/struct offsets across all ~80 hooks, x64 JIT, and inline assembly patches). Instead, Linux and Steam Deck users can run the Windows build of EU4 through **Steam Proton** with the existing release:
+
+1. In Steam, open EU4 **Properties → Compatibility**, force a **Proton** version so Steam downloads and runs the Windows x64 `eu4.exe`, and extract `version.dll` + `plugins/` into `<EU4_DIR>` as above.
+2. In EU4 **Properties → General → Launch Options**, add:
+   ```bash
+   WINEDLLOVERRIDES="version=n,b" %command%
+   ```
+3. Launch EU4 and check `plugins/eu4_perf_accel.log` to confirm hooks initialized.
+4. **If it crashes on startup under Wine/Proton**: open `plugins/eu4_perf_accel.ini` and set `fast_slab_alloc = 0` to disable the Windows `ntdll` `mimalloc` heap shield — all other script JIT, variable cache, bitset index, and native engine optimizations will still remain active. (Feel free to open an issue with `eu4_perf_accel.log` if you encounter any Proton-specific quirks.)
+
 ---
 
 ## Building from Source
