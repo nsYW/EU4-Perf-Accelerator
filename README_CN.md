@@ -75,9 +75,9 @@ v1.0 默认启用 `profile = auto`（实现见 [`src/mod_detect.cpp`](src/mod_de
 - **`P1–P4` — 通用启动期 VFS 目录缓存、词法解析器与宏展开引擎（`0x1A061D0`、`0x170E700`、`0x170F620`、`0xDB1410`、`0xDB1800`）** *（v1.0.3 新增）*
   - **Paradox Bug**：启动时 PhysFS 在持全局互斥锁（`0x1A05E60`）与 `virtualfile.cpp` 1 字节自旋锁（`0x1581820`）期间，对 Mod/用户目录/本体搜索路径连发近 **200 万次** `GetFileAttributesExW` 内核系统调用，导致所有加载线程在锁外严重拥堵（安本纳尔累计约 `94` 线程秒）；同时 `CTextLexer` 每读 1 字节发 3 次虚函数/CRT 调用并触发 CRT 区域锁，`ReadFixedPoint` 双次 `sscanf("%i")`，`metascript.cpp` 宏展开每处理 1 个参数竟做 **5 次整段字符串堆拷贝**（$O(M \cdot L)$ 平方复杂度）。
   - **修复方式**：
-    - **`P3` 启动期只读 VFS 目录缓存（`0x1A061D0`）**：对每个游戏本体/Mod/用户只读资源目录仅发 1 次 `FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH)`（`~598` 次扫描替代 `180 万+` 次系统调用），到达主菜单自动原子卸载，零陈旧文件风险；
+    - **`P3` 启动期只读 VFS 目录缓存（`0x1A061D0`）**：对每个游戏本体/Mod/用户只读资源目录仅发 1 次 `FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH)`（`~598` 次扫描替代 `180 万+` 次系统调用），兼容自定义 `userdir.txt` 与大小写敏感卷（NTFS/Proton），严格屏蔽首次生成缓存（如 `flagfiles`）与可写目录，到达主菜单自动原子卸载；
     - **`P4` 线性 $O(L)$ `metascript.cpp` 宏展开（`0xDB1410`、`0xDB1800`）**：用线程局部复用缓冲单趟线性拼装替代 5 次整串拷贝（安本纳尔单点直省 `~10.4s`）；
-    - **`P1 + P2` 高速 `CTextLexer` + 512K 槽 O(1) `TokenMap` + 内联 `ReadFixedPoint`**：直扫 `CMemoryStream` 连续内存，无锁 O(1) 哈希查词（兼容 M&T 3.0 `28.7 万+` 动态关键字）并内联定点数解析；
+    - **`P1 + P2` 高速 `CTextLexer` + 512K 槽 O(1) `TokenMap` + 内联 `ReadFixedPoint`**：直扫 `CMemoryStream` 连续内存，无锁 O(1) 哈希查词（兼容 M&T 3.0 `28.7 万+` 动态关键字，带双读撕裂防护与非破坏性重置回退）并内联定点数解析；
     - **实测启动提速**：安本纳尔 **`78.65s → 35.35s`（`2.22×`，`-55.1%`）**；M&T 3.0 **`63.01s → 54.38s`（`mimalloc` 基础上再提速 `1.16×`，`-13.7%`）**。
 - **`A1` — `CCountry::RefreshKnowledge`（`0x93FE30`，每月 2 日卡顿主因）**
   - **Paradox Bug**：对每对国家重复扫描对方全部省份（$O(N^2 \cdot P)$），并在外层对约 5,000 万次/年毫无往来的国家对逐一线性遍历 12 张外交列表与 TLS 日期除法。
@@ -103,7 +103,7 @@ v1.0 默认启用 `profile = auto`（实现见 [`src/mod_detect.cpp`](src/mod_de
   - **修复方式**：45 个 `CEffect`/`CTrigger` 入口全部通过 `.rdata` 原子虚表替换（`0` 字节 `.text` 修改），仅非虚函数在挂起线程并校验 `RIP` 后写入 5 字节 `E9` 近跳中继。
 - **字符串驻留、`FlatTable` 变量存储与 `FastSaveWrite`（[`src/var_accel.cpp`](src/var_accel.cpp)）** *（v1.0.3 升级）*
   - **Paradox Bug**：原生 `CVariables` 基于堆分配的 `std::map<std::string, CFixedPoint>` 红黑树，海量变量读写与存档写出全部退化为堆指针跳转与字符串格式化。
-  - **修复方式**：将 AST 变量名一次性驻留为 `uint16_t` 索引并映射到分块 $O(1)$ `FlatTable`，为 `variable_arithmetic_trigger` 提供零堆分配栈覆盖层；并新增 `FastSaveWrite` 跳过红黑树刷回直接有序流式写出（M&T 3.0 实测 `1,191 万` 条存档变量仅耗时 **`184.8 ms`**，免去 `5,808` 次整树刷回）。
+  - **修复方式**：将 AST 变量名一次性驻留为 `uint16_t` 索引并映射到分块 $O(1)$ `FlatTable`，为 `variable_arithmetic_trigger` 提供零堆分配栈覆盖层；并新增 `FastSaveWrite`（带 `bound_cv + bound_head` 双重身份校验）跳过红黑树刷回直接有序流式写出（M&T 3.0 实测 `1,200 万` 条存档变量仅耗时 **`~185–230 ms`**，免去 `5,796+` 次整树刷回）。
 - **微字节码 IR、原生 x64 JIT 与零栈帧事件触发器（[`src/micro_ir.h`](src/micro_ir.h)、[`src/jit_x64.cpp`](src/jit_x64.cpp)）** *（v1.0.3 升级）*
   - **Paradox Bug**：深层嵌套的 `if / AND / OR / NOT` 脚本 AST 与事件 `can_trigger` 检查每次都要经历密集的虚函数分发、重复 DLC 校验与作用域解析。
   - **修复方式**：将热点效果/触发器树展平为扁平 `MicroOp[]` 字节码（含德摩根短路、`AndBoolWrap` 展平、`has_dlc` 折叠、11 项事件 DLC 位掩码缓存及 5 个零栈帧原生触发器：`is_year`、`ai`、`is_at_war`、`is_subject`、SSE2 `has_global_flag`）并编译为原生 x64 机器码，严格复现 32 位饱和 `CFixedPoint` 与无分支除零语义。
@@ -179,7 +179,8 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
   - `N4`（`CountryCalcMod` + `Pass2` 冗余重建跳过）：全量 28,152 字节结构体 + 5,176 字节主数组 + 32 个字符串逐位校验 **`76,049`** 次 → **`0` 误差**；
   - `N1`（`AI CalcProvinceValue`）：累计校验 **`4,885,519`** 次过滤省份 → **`0` 误差**；
   - `CVariables`、触发器与 x64 JIT：实机触发器/事件影子校验 **`394,214,945`** 次 + `1,191 万` 变量 `FastSaveWrite` 实机存档核验 + 200+ 组溢出/饱和/除零单测 → **`0` 误差**。
-- **两年同档双存档全量审计（原版关 vs 加速开）**：在 **M&T 3.0**（5,657 省份 / 1,325 国家 / 1,110 万条变量，含全图通讯效率 `pv_ce` 与 `Land_Travel` 核验）与 **安本纳尔**（7,038 省份 / 1,870 国家）上完成两年完整存档比对，确定性核心变量偏差 `0.000%`，未发现任何隐藏逻辑 Bug。
+- **多年同档双存档全量审计（原版关 vs 加速开，v1.0.3）**：在 **M&T 3.0**（`1356 → 1359.2.10`，覆盖 3 轮 1月2日/2月1日年度结算，5,657 省份 / 1,324 国家 / 1,203 万条变量，核验 `Class_Total`、`SF_Total`、`Class_Wealth`、`Land_Travel`、`pv_ce` 与产业/基建全指标）与 **安本纳尔**（`1444.11.11 → 1446.11.11`，7,038 省份 / 1,869 国家，税产人/阶层/特权全核验）上完成完整双档比对，零隐藏逻辑 Bug。
+- **双红队静态安全与并发审计（v1.0.3）**：对解析器、VFS、存档直写、原生关系循环与诊断采样器完成全量红队静态审计，加固了 `CVariables` `bound_head` 一致性校验、`TokenMap` 撕裂读与缩容安全回退、`userdir.txt`/Proton 大小写冲突隔离、`N5` 重入 epoch 防护及 `DllMain`/SEH Loader-Lock 死锁防护。
 - **离线验证套件（`test_offline.exe`）**：覆盖全部 `48` 个内联入口字节、`8` 处中段补丁点、`51` 个虚表槽位、`27` 组定点数解析边界单测、`ntdll` 保护层指令解码、`version.dll` 全部 17 项导出及 `GetFileVersionInfoSizeW` 实时转发验证，以及 16 线程 80 万次 `mimalloc` 并发压力测试。
 - **安全退出处理**：`DllMain(DLL_PROCESS_DETACH)` 区分进程终止（`lpvReserved != nullptr`）与动态卸载，在进程退出阶段仅执行日志落盘，不挂起或恢复退出中的线程。
 
