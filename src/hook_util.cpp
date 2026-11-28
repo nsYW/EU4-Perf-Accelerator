@@ -10,7 +10,7 @@ namespace perf_hook {
 namespace {
 
 constexpr size_t kPoolSize = 64 * 1024;
-constexpr size_t kMaxHooks = 128;
+constexpr size_t kMaxHooks = 256;
 
 unsigned char* g_pool = nullptr;
 size_t g_pool_used = 0;

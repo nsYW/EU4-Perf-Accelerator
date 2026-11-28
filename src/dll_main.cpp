@@ -89,8 +89,9 @@ void InitPlugin(HMODULE hMod) {
 
         eu4_accel::AccelConfig acfg{};
         acfg.verify_mode = is_verify;
-        acfg.log_bench   = (GetPrivateProfileIntA("accel", "log_bench", 0, ini) != 0);
-        acfg.deep_xray   = (GetPrivateProfileIntA("accel", "deep_xray", 0, ini) != 0);
+        acfg.log_bench    = (GetPrivateProfileIntA("accel", "log_bench", 0, ini) != 0);
+        acfg.deep_xray    = (GetPrivateProfileIntA("accel", "deep_xray", 0, ini) != 0);
+        acfg.startup_xray = (GetPrivateProfileIntA("accel", "startup_xray", 0, ini) != 0);
 
         if (use_custom || is_verify) {
             acfg.fast_variables       = (GetPrivateProfileIntA("universal", "fast_variables", 1, ini) != 0);
@@ -110,10 +111,11 @@ void InitPlugin(HMODULE hMod) {
             acfg.fast_native_triggers = (GetPrivateProfileIntA("universal", "fast_native_triggers", 1, ini) != 0);
         } else {
             // Layer 1B (Heavy Script / FlatTable / Mod-Batch / Trigger-JIT / mimalloc) — MT30 / heavy scripted_effects mods only.
-            // Proven via live same-bookmark A/B:
+            // Proven via live same-bookmark A/B across 3 major mods:
             //   - FY2000 1568: Trigger-JIT without FlatTable adds 4.89MB I-cache bloat (+12.3% slower).
-            //   - WFJM 1405 & FY2000 1568: mimalloc yields 0.0% net gain (39.55s vs 39.56s) vs Windows LFH on standard mods.
-            // So UNIVERSAL_NATIVE stays strictly pure C++ algorithm fixes (0 VTable, 0 ntdll hooks, 0 JIT)!
+            //   - Anbennar 1444: Tier-0 Event/Flag/Mod VTable detours (262M calls on tiny 2-8 flag arrays) add +1.70 ms/day (+2.9% slower).
+            //   - WFJM 1405 / FY2000 1568 / Anbennar 1444: mimalloc yields 0.0% net gain vs Windows LFH on standard mods.
+            // So UNIVERSAL_NATIVE stays strictly pure native C++ algorithm fixes + zero-frame assembly leaf stubs (0 VTable, 0 ntdll, 0 JIT)!
             acfg.fast_variables       = enable_heavy_script;
             acfg.fast_save_load       = enable_heavy_script;
             acfg.bytecode_effects     = enable_heavy_script;
@@ -135,6 +137,7 @@ void InitPlugin(HMODULE hMod) {
         acfg.fast_truce_check       = (GetPrivateProfileIntA("universal", "fast_truce_check", 1, ini) != 0);
         acfg.fast_rel_noop          = (GetPrivateProfileIntA("universal", "fast_rel_noop", 1, ini) != 0);
         acfg.fast_ai_prov_val       = (GetPrivateProfileIntA("universal", "fast_ai_prov_val", 1, ini) != 0);
+        acfg.fast_parser            = (GetPrivateProfileIntA("universal", "fast_parser", 1, ini) != 0);
         acfg.verify_rk              = (GetPrivateProfileIntA("universal", "verify_rk", 0, ini) != 0);
 
         char min_ms_buf[32] = {};
@@ -146,6 +149,7 @@ void InitPlugin(HMODULE hMod) {
         sprintf_s(acfg.summary_path, "%seu4_perf_accel_summary.txt", dir);
         sprintf_s(acfg.csv_path, "%seu4_perf_accel_days.csv", dir);
         sprintf_s(acfg.xray_path, "%seu4_perf_xray_v62.txt", dir);
+        sprintf_s(acfg.startup_xray_path, "%seu4_perf_startup_xray.txt", dir);
 
         {
             char pbuf[400];

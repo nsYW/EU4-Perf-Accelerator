@@ -11,6 +11,7 @@
 #include "jit_x64.h"
 #include "slab_alloc.h"
 #include "mod_detect.h"
+#include "parser_accel.h"
 #include <thread>
 #include <atomic>
 
@@ -430,11 +431,13 @@ int main(int argc, char** argv) {
         &eu4::kHookAndTrig, &eu4::kHookFlagsSet, &eu4::kHookFlagsClear, &eu4::kHookFlagsClearAll,
         &eu4::kHookEventCanTrigger,
         &eu4::kHookRefreshKnowledge, &eu4::kHookUpdateTruce,
-        &eu4::kHookRelCheckA758C0, &eu4::kHookRelUndA6BCF0, &eu4::kHookCtryCheck35A470, &eu4::kHookAiCalcProvVal,
+        &eu4::kHookRelCheckA758C0, &eu4::kHookRelUndA6BCF0, &eu4::kHookCtryCheck35A470, &eu4::kHookEstateUpdatePriv, &eu4::kHookAiCalcProvVal,
         &eu4::kHookProvSetOwner, &eu4::kHookProvSetOwner2, &eu4::kHookProvSetOwner3,
         &eu4::kHookProvSetReligion, &eu4::kHookProvSetReligion2, &eu4::kHookProvSetReligion3,
         &eu4::kHookProvAddCore, &eu4::kHookProvRemCore,
-        &eu4::kHookProvXferClaim, &eu4::kHookProvAddClaim, &eu4::kHookProvRemClaim
+        &eu4::kHookProvXferClaim, &eu4::kHookProvAddClaim, &eu4::kHookProvRemClaim,
+        &eu4::kHookReadFixedPoint, &eu4::kHookPhysfsPlatformStat,
+        &eu4::kHookMetaCond, &eu4::kHookMetaParam
     };
     int inline_ok = 0;
     for (const auto* s : inline_specs) {
@@ -452,22 +455,24 @@ int main(int argc, char** argv) {
         static const unsigned char kMidStart[8]   = {0x45, 0x32, 0xFF, 0x32, 0xC9, 0x45, 0x32, 0xC0};
         static const unsigned char kMidEnd[8]     = {0x41, 0xF6, 0xDF, 0x1A, 0xD2, 0x80, 0xE2, 0x10};
         static const unsigned char kHarmLoop[11]  = {0x33, 0xC0, 0x8B, 0xC8, 0x4C, 0x8B, 0x87, 0x98, 0x1C, 0x00, 0x00};
+        static const unsigned char kRelLoop1[8]   = {0x48, 0x8B, 0x18, 0x0F, 0x1F, 0x44, 0x00, 0x00};
         static const unsigned char kRelLoop2[5]   = {0x44, 0x8B, 0xEE, 0x8B, 0xD6};
         static const unsigned char kCmClear1[7]   = {0x4C, 0x8D, 0xBE, 0xC0, 0x28, 0x00, 0x00};
         static const unsigned char kCmClear2[7]   = {0x4C, 0x8D, 0x79, 0x08, 0x48, 0x8B, 0xF1};
-        size_t off0 = 0, off1 = 0, off2 = 0, off3 = 0, off4 = 0, off5 = 0, off6 = 0;
+        size_t off0 = 0, off1 = 0, off2 = 0, off3 = 0, off4 = 0, off5 = 0, off6 = 0, off7 = 0;
         if (!RvaToFileOffset(pe, eu4::RVA_RK_OuterFastSite, off0) || memcmp(pe.data() + off0, kOuterStart, 5) != 0 ||
             !RvaToFileOffset(pe, eu4::RVA_RK_InnerLoopStart, off1) || memcmp(pe.data() + off1, kMidStart, 8) != 0 ||
             !RvaToFileOffset(pe, eu4::RVA_RK_InnerLoopEnd, off2) || memcmp(pe.data() + off2, kMidEnd, 8) != 0 ||
             !RvaToFileOffset(pe, eu4::RVA_AI_HarmLoopStart, off3) || memcmp(pe.data() + off3, kHarmLoop, 11) != 0 ||
             !RvaToFileOffset(pe, eu4::RVA_RelLoop2_Start, off4) || memcmp(pe.data() + off4, kRelLoop2, 5) != 0 ||
             !RvaToFileOffset(pe, eu4::RVA_CalcMod_Clear1_Start, off5) || memcmp(pe.data() + off5, kCmClear1, 7) != 0 ||
-            !RvaToFileOffset(pe, eu4::RVA_CalcMod_Clear2_Start, off6) || memcmp(pe.data() + off6, kCmClear2, 7) != 0) {
+            !RvaToFileOffset(pe, eu4::RVA_CalcMod_Clear2_Start, off6) || memcmp(pe.data() + off6, kCmClear2, 7) != 0 ||
+            !RvaToFileOffset(pe, eu4::RVA_RelLoop1_Start, off7) || memcmp(pe.data() + off7, kRelLoop1, 8) != 0) {
             printf("[FAIL] mid-function patch bytes mismatch!\n");
             return 1;
         }
     }
-    printf("[PASS] Verified all %d minimal near-jump inline prologues + 7 mid-sites in eu4.exe!\n", inline_ok);
+    printf("[PASS] Verified all %d minimal near-jump inline prologues + 8 mid-sites in eu4.exe!\n", inline_ok);
 
     const eu4::VTableHookSpec* v_specs[] = {
         &eu4::kVHookSetVarEff, &eu4::kVHookChangeVarEff, &eu4::kVHookSubVarEff,
@@ -482,7 +487,8 @@ int main(int argc, char** argv) {
         &eu4::kVHookHasProvModTrig, &eu4::kVHookHasCtryModTrig, &eu4::kVHookAnyProvTrig,
         &eu4::kVHookEveryProvEff, &eu4::kVHookEveryOwnedEff, &eu4::kVHookProvGroupEff, &eu4::kVHookProvGroup2Eff,
         &eu4::kVHookHasProvFlag, &eu4::kVHookHasCountryFlag, &eu4::kVHookFlagsReadMember,
-        &eu4::kVHookLocResolve, &eu4::kVHookAndBoolWrap, &eu4::kVHookScopeSwitchTrig
+        &eu4::kVHookLocResolve, &eu4::kVHookAndBoolWrap, &eu4::kVHookScopeSwitchTrig,
+        &eu4::kVHookTextLexerGnt
     };
     constexpr uint64_t kImageBase = 0x140000000ULL;
     int v_ok = 0;
@@ -512,7 +518,51 @@ int main(int argc, char** argv) {
         }
         ++v_ok;
     }
-    printf("[PASS] Verified all %d/45 Pure VTable slots (0 .text bytes modified!) in eu4.exe!\n", v_ok);
+    static constexpr struct { const char* name; uintptr_t vtbl_rva; uintptr_t eval_rva; } kNativeTrigSlots[5] = {
+        {"TrigIsYear",    eu4::RVA_Vtbl_TrigIsYear,    0xBBE5C0},
+        {"TrigAi",        eu4::RVA_Vtbl_TrigAi,        0xC96E00},
+        {"TrigIsAtWar",   eu4::RVA_Vtbl_TrigIsAtWar,   0xBCA2D0},
+        {"TrigIsSubject", eu4::RVA_Vtbl_TrigIsSubject, 0xC98CE0},
+        {"HasGlobalFlag", eu4::RVA_Vtbl_HasGlobalFlag, 0xC4D500},
+    };
+    for (const auto& t : kNativeTrigSlots) {
+        size_t off = 0;
+        if (!RvaToFileOffset(pe, t.vtbl_rva + 0x30, off) || off + 8 > pe.size()) return 1;
+        uint64_t actual = *reinterpret_cast<const uint64_t*>(pe.data() + off);
+        if (actual != kImageBase + t.eval_rva) {
+            printf("[FAIL] NativeTrig %s vtbl+0x30 mismatch: got 0x%llX expected 0x%llX\n",
+                   t.name, static_cast<unsigned long long>(actual),
+                   static_cast<unsigned long long>(kImageBase + t.eval_rva));
+            return 1;
+        }
+        ++v_ok;
+    }
+    printf("[PASS] Verified all %d/51 Pure VTable slots (0 .text bytes modified!) in eu4.exe!\n", v_ok);
+    }
+
+    {
+        struct FpCase { const char* s; bool exp_ok; int32_t exp_val; };
+        static const FpCase kCases[] = {
+            {"0", true, 0}, {"-0", true, 0}, {"0.0", true, 0}, {"-0.000", true, 0},
+            {"1", true, 1000}, {"-1", true, -1000}, {"42.5", true, 42500},
+            {"-0.05", true, -50}, {"-0.005", true, -5}, {"-0.5", true, -500},
+            {"12.345", true, 12345}, {"12.3456", true, 12345}, {"-12.3456", true, -12345},
+            {"1.08", true, 1080}, {"0.08", true, 80}, {"100.", true, 100000},
+            {"999999.999", true, 999999999}, {"-999999.999", true, -999999999},
+            {"010", false, 0}, {"0x10", false, 0}, {"+1.5", false, 0},
+            {"", false, 0}, {"abc", false, 0}, {"1.2.3", false, 0},
+            {"1234567", false, 0}, {" 1.5", false, 0}, {"1.5abc", false, 0},
+        };
+        for (const auto& c : kCases) {
+            int32_t v = 0;
+            bool ok = eu4_parser::FastParseFixedPointAscii(c.s, v);
+            if (ok != c.exp_ok || (ok && v != c.exp_val)) {
+                printf("[FAIL] FastParseFixedPointAscii('%s'): ok=%d (exp %d) val=%d (exp %d)\n",
+                       c.s, ok ? 1 : 0, c.exp_ok ? 1 : 0, v, c.exp_val);
+                return 1;
+            }
+        }
+        printf("[PASS] FastParseFixedPointAscii verified BIT-EXACT across 27 edge cases!\n");
     }
 
     DummyFn fake_vtable[2] = { &BaseVFunc, nullptr };

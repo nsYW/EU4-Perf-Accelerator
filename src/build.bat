@@ -26,7 +26,7 @@ pushd "%~dp0"
 if not exist "build" mkdir "build"
 
 if not exist "build\mimalloc_static.obj" (
-    echo [0/2] Compiling Microsoft mimalloc v2.1.9 static amalgamation ...
+    echo [0/3] Compiling Microsoft mimalloc v2.1.9 static amalgamation ...
     cl /nologo /TP /std:c++17 /O2 /Ob2 /Oi /Ot /MT /W0 /DNDEBUG /c ^
         /DMI_DEBUG=0 /DMI_WIN_USE_FLS=1 /DMI_SKIP_COLLECT_ON_EXIT=1 ^
         /I"third_party\mimalloc\include" ^
@@ -35,7 +35,7 @@ if not exist "build\mimalloc_static.obj" (
     if errorlevel 1 (popd & exit /b 1)
 )
 
-echo [1/2] Compiling eu4_perf_accel.dll (v1.0.2) ...
+echo [1/3] Compiling eu4_perf_accel.dll (v1.0.3) ...
 cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 /LD ^
     /I"." ^
     /I"third_party\mimalloc\include" ^
@@ -46,7 +46,9 @@ cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 /LD ^
     "slab_alloc.cpp" ^
     "profiler.cpp" ^
     "deep_xray.cpp" ^
+    "startup_xray.cpp" ^
     "rk_accel.cpp" ^
+    "parser_accel.cpp" ^
     "var_accel.cpp" ^
     "mt_custom.cpp" ^
     "build\mimalloc_static.obj" ^
@@ -60,6 +62,7 @@ cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 ^
     /I"." ^
     /I"third_party\mimalloc\include" ^
     "test_offline.cpp" ^
+    "parser_accel.cpp" ^
     "mod_detect.cpp" ^
     "hook_util.cpp" ^
     "jit_x64.cpp" ^

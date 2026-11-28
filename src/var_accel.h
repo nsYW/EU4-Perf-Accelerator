@@ -28,14 +28,17 @@ struct AccelConfig {
     bool fast_truce_check = true;
     bool fast_rel_noop = true;
     bool fast_ai_prov_val = true;
+    bool fast_parser = true;
     bool verify_rk = false;
     bool deep_xray = false;
+    bool startup_xray = false;
     double log_min_day_ms = 2.0;
     char log_path[512] = {};
     char verify_log_path[512] = {};
     char summary_path[512] = {};
     char csv_path[512] = {};
     char xray_path[512] = {};
+    char startup_xray_path[512] = {};
 };
 
 bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg);

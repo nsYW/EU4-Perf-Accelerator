@@ -9,6 +9,14 @@ constexpr uintptr_t RVA_g_GameState       = 0x233FE78;
 constexpr uintptr_t RVA_g_CountryMgr      = 0x233D8D0;
 constexpr uintptr_t RVA_g_LocalVarMap     = 0x1FD5F48;
 constexpr uintptr_t RVA_g_LocalVarDepth   = 0x1FD5FA8;
+constexpr uintptr_t RVA_g_TokenMap        = 0x2326720;
+constexpr uintptr_t RVA_g_TokenTableInit  = 0x2357B30;
+constexpr uintptr_t RVA_g_DynTokensBeg    = 0x242B8A0;
+constexpr uintptr_t RVA_g_DynTokensEnd    = 0x242B8A8;
+constexpr uintptr_t RVA_Vtbl_MemoryStream = 0x1DC0358;
+constexpr uintptr_t RVA_Fn_LexerQuotedStr = 0x170DF00;
+constexpr uintptr_t RVA_Fn_TokenMapLookup = 0x6E4880;
+constexpr uintptr_t RVA_Fn_CrtIsspace     = 0x1A5B23C;
 
 constexpr uintptr_t RVA_EffGetSrcProvId   = 0x5EDAD0;
 constexpr uintptr_t RVA_EffGetSrcCountry  = 0x5ED880;
@@ -33,6 +41,7 @@ constexpr uintptr_t RVA_GovAttr7B1A80     = 0x7B1A80;
 constexpr uintptr_t RVA_GovRef7A6020      = 0x7A6020;
 constexpr uintptr_t RVA_GovRef7A6650      = 0x7A6650;
 constexpr uintptr_t RVA_HasDlcEval        = 0xCC6140;
+constexpr uintptr_t RVA_GetDateYear       = 0xCFD70;
 
 constexpr uintptr_t RVA_Vtbl_SetVarEff       = 0x1C92BB0;
 constexpr uintptr_t RVA_Vtbl_ChangeVarEff    = 0x1C92C48;
@@ -71,6 +80,11 @@ constexpr uintptr_t RVA_Vtbl_TrigGovFlag     = 0x1CF3168;
 constexpr uintptr_t RVA_Vtbl_TrigOverlordB   = 0x1CF3AE8;
 constexpr uintptr_t RVA_Vtbl_TrigCtryInt     = 0x1D079F0;
 constexpr uintptr_t RVA_Vtbl_TrigProvPtr     = 0x1CF2668;
+constexpr uintptr_t RVA_Vtbl_TrigIsYear      = 0x1D04660;
+constexpr uintptr_t RVA_Vtbl_TrigAi          = 0x1CF49E8;
+constexpr uintptr_t RVA_Vtbl_TrigIsAtWar     = 0x1D04248;
+constexpr uintptr_t RVA_Vtbl_TrigIsSubject   = 0x1CF38E8;
+constexpr uintptr_t RVA_Vtbl_HasGlobalFlag   = 0x1CFC140;
 constexpr uintptr_t RVA_Fn_AndTrigEval       = 0xB98200;
 
 constexpr uintptr_t OFF_GameState_Provinces  = 0x1CA8;
@@ -150,6 +164,28 @@ constexpr VTableHookSpec kVHookExportVarEff    = {"ExportVarEff",    0x1CA11D0, 
 constexpr VTableHookSpec kVHookLocResolve      = {"LocResolveProp",  0x1C45BC8, 0x1FBAB0};
 constexpr VTableHookSpec kVHookAndBoolWrap     = {"AndBoolWrap",     0x1D076A0, 0xB99B30};
 constexpr VTableHookSpec kVHookScopeSwitchTrig = {"ScopeSwitchTrig", 0x1D07720, 0xB98DF0};
+constexpr VTableHookSpec kVHookTextLexerGnt    = {"CTextLexer_Gnt",  0x1DBF960, 0x170E700};
+
+constexpr HookSpec kHookReadFixedPoint = {
+    "ReadFixedPoint", 0x170F620, 15, 8,
+    {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x71, 0x04, 0x48, 0x8B, 0xFA}
+};
+constexpr uintptr_t RVA_Fn_PhysfsFileTimeToUnix = 0x1A05220;
+constexpr uintptr_t RVA_Fn_PhysfsSetErr         = 0x19F8510;
+constexpr uintptr_t RVA_Fn_PhysfsWinErrMap      = 0x1A06990;
+constexpr HookSpec kHookPhysfsPlatformStat = {
+    "Physfs_Stat", 0x1A061D0, 16, 7,
+    {0x40, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xB0, 0x02, 0x00, 0x00}
+};
+constexpr uintptr_t RVA_Fn_MsvcStrAssign        = 0x095110;
+constexpr HookSpec kHookMetaCond = {
+    "Meta_ApplyCond", 0xDB1410, 15, 5,
+    {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08}
+};
+constexpr HookSpec kHookMetaParam = {
+    "Meta_ApplyParam", 0xDB1800, 15, 5,
+    {0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10}
+};
 
 constexpr HookSpec kHookEventCanTrigger = {
     "EventCanTrigger", 0x6EE2C0, 15, 5,
@@ -176,6 +212,13 @@ constexpr uintptr_t RVA_RK_InnerLoopEnd       = 0x941FD7;
 constexpr uintptr_t RVA_RK_InnerLoopEndNext   = 0x941FDC;
 constexpr uintptr_t RVA_AI_HarmLoopStart      = 0x188C3B;
 constexpr uintptr_t RVA_AI_HarmLoopEnd        = 0x188CA8;
+constexpr uintptr_t RVA_RelLoop1_Start        = 0x2F3F58;
+constexpr uintptr_t RVA_RelLoop1_Exit         = 0x2F40A5;
+constexpr uintptr_t RVA_Fn_RelLoop1_A6BCF0    = 0xA6BCF0;
+constexpr uintptr_t RVA_Fn_RelLoop1_A6BEE0    = 0xA6BEE0;
+constexpr uintptr_t RVA_g_TagExcl0            = 0x233D8A4;
+constexpr uintptr_t RVA_g_TagExcl1            = 0x233D8D8;
+constexpr uintptr_t RVA_g_TagExcl2            = 0x233D8DC;
 constexpr uintptr_t RVA_RelLoop2_Start        = 0x2F40E0;
 constexpr uintptr_t RVA_RelLoop2_Resume       = 0x2F40E5;
 constexpr uintptr_t RVA_RelLoop2_Exit         = 0x2F4217;
@@ -209,6 +252,10 @@ constexpr HookSpec kHookRelUndA6BCF0 = {
 constexpr HookSpec kHookCtryCheck35A470 = {
     "Ctry_Check35A470", 0x35A470, 16, 5,
     {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57}
+};
+constexpr HookSpec kHookEstateUpdatePriv = {
+    "Estate_UpdPriv71E000", 0x71E000, 15, 5,
+    {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08}
 };
 constexpr HookSpec kHookAiCalcProvVal = {
     "AI_CalcProvVal", 0x187AD0, 15, 6,

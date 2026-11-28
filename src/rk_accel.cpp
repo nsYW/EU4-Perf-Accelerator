@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <intrin.h>
 #include "rk_accel.h"
+#include "startup_xray.h"
+#include "parser_accel.h"
 #include "eu4_rvas.h"
 #include "hook_util.h"
 #include <algorithm>
@@ -35,6 +37,8 @@ bool g_truce_installed = false;
 bool g_rel_noop_installed = false;
 bool g_n3_loop2_installed = false;
 bool g_n4_cm_clear_installed = false;
+bool g_n5_loop1_installed = false;
+bool g_estate_71e000_installed = false;
 bool g_ai_pv_installed = false;
 bool g_harm_stub_installed = false;
 
@@ -45,6 +49,7 @@ using FnGetTordesillas   = void*(__fastcall*)(void* relig_opt);
 using FnBoolPtr1         = bool(__fastcall*)(void* obj);
 using FnPtr1             = void*(__fastcall*)(void* obj);
 using FnVoidPtr1         = void(__fastcall*)(void* obj);
+using FnVoidPtr1U8       = void(__fastcall*)(void* obj, uint8_t flag);
 using FnVoidPtr2         = void(__fastcall*)(void* obj, void* arg2);
 using FnCheckDlc         = bool(__fastcall*)(const uint8_t* dlc_byte);
 using FnAiCalcProvVal    = void(__fastcall*)(void* ai);
@@ -86,6 +91,21 @@ FnVoidPtr1         g_fn_rel_a67550 = nullptr;
 FnPtr1             g_fn_rel_a70000 = nullptr;
 FnVoidPtr1         g_fn_cm_dtor = nullptr;
 FnVoidPtr2         g_fn_cm_ctor = nullptr;
+FnVoidPtr1         g_fn_rel_a6bcf0 = nullptr;
+FnVoidPtr1U8       g_fn_rel_a6bee0 = nullptr;
+
+uint64_t g_n5_calls = 0;
+uint64_t g_n5_skip_dead = 0;
+uint64_t g_n5_skip_undisc = 0;
+uint64_t g_n5_exec = 0;
+uint64_t g_n5_verified = 0;
+uint64_t g_n5_mismatches = 0;
+uint32_t g_n5_mismatch_logged = 0;
+int64_t  g_n5_total_qpc = 0;
+uint32_t g_n5_epoch_a[kMaxCids] = {};
+uint32_t g_n5_epoch_b[kMaxCids] = {};
+uint32_t g_n5_cur_epoch_a = 0;
+uint32_t g_n5_cur_epoch_b = 0;
 
 uint64_t g_rk_calls = 0;
 uint64_t g_rk_fast_prepared = 0;
@@ -116,6 +136,7 @@ uint64_t g_pv_verified = 0;
 uint64_t g_pv_mismatches = 0;
 uint32_t g_pv_mismatch_logged = 0;
 int64_t  g_pv_total_qpc = 0;
+int64_t  g_rk_init_qpc = 0;
 int32_t  g_pv_depth = 0;
 
 alignas(64) uint8_t g_rk_bits[kMaxCids]{};
@@ -350,10 +371,15 @@ bool EnsureStaticMap(uintptr_t gs) {
     g_harm_world_valid = false;
     g_static_built = true;
 
-    char buf[240];
-    sprintf_s(buf, "[NativeAlgo v1.0.2] Static map built: %d provs (%zu valid land, max_pid=%d), %zu rev-edges, %u colonial provs",
-              pv_cnt, g_valid_land_idx.size(), g_max_pid - 1, g_rev_adj_dst.size(), g_total_col_provs);
+    LARGE_INTEGER qnow{};
+    QueryPerformanceCounter(&qnow);
+    double elapsed_s = (g_rk_init_qpc > 0) ? (static_cast<double>(qnow.QuadPart - g_rk_init_qpc) * g_rk_qpc_to_ms * 0.001) : 0.0;
+    char buf[260];
+    sprintf_s(buf, "[NativeAlgo v1.0.3] Static map built (+%.2fs): %d provs (%zu valid land, max_pid=%d), %zu rev-edges, %u colonial provs",
+              elapsed_s, pv_cnt, g_valid_land_idx.size(), g_max_pid - 1, g_rev_adj_dst.size(), g_total_col_provs);
     AppendLog(buf);
+    eu4_parser::OnStartupPhaseDone();
+    eu4_startup_xray::OnStaticMapBuilt();
     return true;
 }
 
@@ -1427,6 +1453,29 @@ void* EmitFast35A470Stub(uintptr_t eu4_base) {
     return buf;
 }
 
+// Leaf early-exit for CEstate::UpdatePrivileges (0x71E000):
+// When m_ActivePrivileges std::map size ([rcx+0x98]) == 0, all loops and post-loop checks skip
+// straight to epilogue, so 0x71E000 is a 100% no-op (avoids 0x3A0 stack frame + operator new(0x30) + free).
+void* EmitFast71E000Stub(uintptr_t eu4_base) {
+    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(48));
+    if (!buf) return nullptr;
+    StubEmit e{buf, 0};
+
+    // cmp qword ptr [rcx + 0x98], 0
+    e.b(0x48); e.b(0x83); e.b(0xB9); e.u32(0x98); e.b(0x00);
+    // jne slow (+1 byte past ret)
+    e.b(0x75); e.b(0x01);
+    // ret
+    e.b(0xC3);
+
+    // slow: mov qword ptr [rsp + 0x18], rbx; jmp 0x71E005
+    e.b(0x48); e.b(0x89); e.b(0x5C); e.b(0x24); e.b(0x18);
+    e.jmp_rel32(eu4_base + eu4::kHookEstateUpdatePriv.rva + 5);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
+    return buf;
+}
+
 void* EmitHarmReligStub(uintptr_t eu4_base) {
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(128));
     if (!buf) return nullptr;
@@ -1901,14 +1950,247 @@ void* EmitCalcModClear2VerifyStub(uintptr_t eu4_base) {
     return buf;
 }
 
+// N5: Monthly_2F36C0_CtrySer Relation Loop 1 (0x2F3F58..0x2F40A5) fast-skip.
+// Pre-marks active entries in r8+0x98 (A6BEE0 dead-target guard) and r8+0x338
+// (A6BCF0 undiscovered-target guard), then runs an inlined loop skipping proven no-ops.
+bool RefreshN5Marks(uintptr_t r8, int32_t& out_cnt_a, uint64_t& out_cnt_b) {
+    if (!r8) return false;
+    int32_t cnt_a = *reinterpret_cast<const int32_t*>(r8 + 0xA4);
+    uint64_t cnt_b = *reinterpret_cast<const uint64_t*>(r8 + 0x340);
+    out_cnt_a = cnt_a;
+    out_cnt_b = cnt_b;
+    if (cnt_a < 0 || cnt_a > 4096 || cnt_b > 4096) return false;
+
+    if (++g_n5_cur_epoch_a == 0) {
+        memset(g_n5_epoch_a, 0, sizeof(g_n5_epoch_a));
+        g_n5_cur_epoch_a = 1;
+    }
+    if (cnt_a > 0) {
+        uintptr_t arr = *reinterpret_cast<const uintptr_t*>(r8 + 0x98);
+        if (!arr) return false;
+        for (int32_t i = 0; i < cnt_a; ++i) {
+            int32_t cid = *reinterpret_cast<const int32_t*>(arr + static_cast<size_t>(i) * 16ULL);
+            if (cid < 0 || static_cast<uint32_t>(cid) >= kMaxCids) return false;
+            g_n5_epoch_a[cid] = g_n5_cur_epoch_a;
+        }
+    }
+
+    if (++g_n5_cur_epoch_b == 0) {
+        memset(g_n5_epoch_b, 0, sizeof(g_n5_epoch_b));
+        g_n5_cur_epoch_b = 1;
+    }
+    if (cnt_b > 0) {
+        uintptr_t head = *reinterpret_cast<const uintptr_t*>(r8 + 0x338);
+        if (!head) return false;
+        uintptr_t cur = *reinterpret_cast<const uintptr_t*>(head);
+        uint64_t steps = 0;
+        while (cur && cur != head && steps < cnt_b) {
+            int32_t cid = *reinterpret_cast<const int32_t*>(cur + 0x10);
+            int32_t val = *reinterpret_cast<const int32_t*>(cur + 0x28);
+            if (val > 0) {
+                if (cid < 0 || static_cast<uint32_t>(cid) >= kMaxCids) return false;
+                g_n5_epoch_b[cid] = g_n5_cur_epoch_b;
+            }
+            cur = *reinterpret_cast<const uintptr_t*>(cur);
+            ++steps;
+        }
+        if (cur != head) return false;
+    }
+    return true;
+}
+
+void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, const uintptr_t* active_end) {
+    if (!self_c || !active_beg || active_end <= active_beg) return;
+    ++g_n5_calls;
+    LARGE_INTEGER q0{}, q1{};
+    QueryPerformanceCounter(&q0);
+
+    const uint64_t self_tag = *reinterpret_cast<const uint64_t*>(self_c + 0x20);
+    const int32_t  self_cid = static_cast<int32_t>(static_cast<int16_t>(self_tag >> 32));
+    const bool check_disc = (((self_tag >> 56) & 0xFF) != 0) && (((self_tag >> 48) & 0xFF) != 7);
+    const uint32_t disc_word = static_cast<uint32_t>(self_cid) >> 5;
+    const uint32_t disc_mask = 1u << (static_cast<uint32_t>(self_cid) & 31u);
+
+    const int32_t excl0 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl0);
+    const int32_t excl1 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl1);
+    const int32_t excl2 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl2);
+
+    const uintptr_t rel_base = *reinterpret_cast<const uintptr_t*>(self_c + 0x1510);
+    const uintptr_t r8_exp   = self_c + 0x14F8;
+    int32_t  cnt_a = 0;
+    uint64_t cnt_b = 0;
+    bool marks_ok = RefreshN5Marks(r8_exp, cnt_a, cnt_b);
+    uint32_t my_ep_a = g_n5_cur_epoch_a;
+    uint32_t my_ep_b = g_n5_cur_epoch_b;
+
+    for (const uintptr_t* it = active_beg; it < active_end; ++it) {
+        uintptr_t other = *it;
+        if (!other) continue;
+        uint64_t otag = *reinterpret_cast<const uint64_t*>(other + 0x20);
+        if (((otag >> 56) & 0xFF) == 0) continue;
+        uint8_t otype = static_cast<uint8_t>((otag >> 48) & 0xFF);
+        if (otype == 7) continue;
+        int32_t ocid = static_cast<int32_t>(static_cast<int16_t>(otag >> 32));
+        if (ocid == excl0 || ocid == excl1 || ocid == excl2) continue;
+        if (ocid == self_cid) continue;
+
+        uintptr_t rel = rel_base ? (rel_base + static_cast<int64_t>(ocid) * 72LL) : 0;
+        if (!rel) continue;
+
+        const bool r8_match = marks_ok && ocid >= 0 && static_cast<uint32_t>(ocid) < kMaxCids &&
+                              (*reinterpret_cast<const uintptr_t*>(rel) == r8_exp) &&
+                              (*reinterpret_cast<const int16_t*>(rel + 0x14) == ocid);
+        const bool has_a = !r8_match || (g_n5_epoch_a[ocid] == my_ep_a);
+        const bool has_b = !r8_match || (g_n5_epoch_b[ocid] == my_ep_b);
+        const bool other_dead = (*reinterpret_cast<const int32_t*>(other + 0x1344) == 0);
+
+        // Fast-skip #1: dead target absent from both r8+0x98 and r8+0x338 is a no-op on both branches.
+        if (other_dead && !has_a && !has_b) {
+            if (!g_cfg.verify_rk) {
+                ++g_n5_skip_dead;
+                continue;
+            }
+            bool undisc_v = false;
+            uintptr_t ocap_v = *reinterpret_cast<const uintptr_t*>(other + 0x14B0);
+            if (check_disc && ocap_v && ((*reinterpret_cast<const uint8_t*>(ocap_v + 0x959)) & 0x10) != 0) {
+                const uint32_t* bits = *reinterpret_cast<const uint32_t* const*>(ocap_v + 0x5E0);
+                if (!bits || (bits[disc_word] & disc_mask) == 0) undisc_v = true;
+            }
+            uint8_t snap[72];
+            memcpy(snap, reinterpret_cast<const void*>(rel), 72);
+            int32_t pre_a = *reinterpret_cast<const int32_t*>(r8_exp + 0xA4);
+            uint64_t pre_b = *reinterpret_cast<const uint64_t*>(r8_exp + 0x340);
+            if (undisc_v) g_fn_rel_a6bcf0(reinterpret_cast<void*>(rel));
+            else          g_fn_rel_a6bee0(reinterpret_cast<void*>(rel), 0);
+            ++g_n5_verified;
+            int32_t post_a = *reinterpret_cast<const int32_t*>(r8_exp + 0xA4);
+            uint64_t post_b = *reinterpret_cast<const uint64_t*>(r8_exp + 0x340);
+            if (memcmp(snap, reinterpret_cast<const void*>(rel), 72) != 0 || post_a != pre_a || post_b != pre_b) {
+                ++g_n5_mismatches;
+                if (g_n5_mismatch_logged < 16) {
+                    ++g_n5_mismatch_logged;
+                    char buf[200];
+                    sprintf_s(buf, "[N5_VERIFY MISMATCH #%u] dead_skip self=%d other=%d undisc=%d cntA=%d->%d cntB=%llu->%llu",
+                              g_n5_mismatch_logged, self_cid, ocid, undisc_v ? 1 : 0, pre_a, post_a,
+                              static_cast<unsigned long long>(pre_b), static_cast<unsigned long long>(post_b));
+                    AppendLog(buf);
+                }
+            }
+            continue;
+        }
+
+        bool undisc = false;
+        uintptr_t ocap = *reinterpret_cast<const uintptr_t*>(other + 0x14B0);
+        if (check_disc && ocap && ((*reinterpret_cast<const uint8_t*>(ocap + 0x959)) & 0x10) != 0) {
+            const uint32_t* bits = *reinterpret_cast<const uint32_t* const*>(ocap + 0x5E0);
+            if (!bits || (bits[disc_word] & disc_mask) == 0) undisc = true;
+        }
+
+        if (undisc) {
+            if (!has_b) {
+                if (!g_cfg.verify_rk) {
+                    ++g_n5_skip_undisc;
+                    continue;
+                }
+                uint8_t snap[72];
+                memcpy(snap, reinterpret_cast<const void*>(rel), 72);
+                int32_t pre_a = *reinterpret_cast<const int32_t*>(r8_exp + 0xA4);
+                uint64_t pre_b = *reinterpret_cast<const uint64_t*>(r8_exp + 0x340);
+                g_fn_rel_a6bcf0(reinterpret_cast<void*>(rel));
+                ++g_n5_verified;
+                int32_t post_a = *reinterpret_cast<const int32_t*>(r8_exp + 0xA4);
+                uint64_t post_b = *reinterpret_cast<const uint64_t*>(r8_exp + 0x340);
+                if (memcmp(snap, reinterpret_cast<const void*>(rel), 72) != 0 || post_a != pre_a || post_b != pre_b) {
+                    ++g_n5_mismatches;
+                    if (g_n5_mismatch_logged < 16) {
+                        ++g_n5_mismatch_logged;
+                        char buf[200];
+                        sprintf_s(buf, "[N5_VERIFY MISMATCH #%u] undisc_skip self=%d other=%d cntA=%d->%d cntB=%llu->%llu",
+                                  g_n5_mismatch_logged, self_cid, ocid, pre_a, post_a,
+                                  static_cast<unsigned long long>(pre_b), static_cast<unsigned long long>(post_b));
+                        AppendLog(buf);
+                    }
+                }
+                continue;
+            }
+            ++g_n5_exec;
+            g_fn_rel_a6bcf0(reinterpret_cast<void*>(rel));
+        } else {
+            if (other_dead && !has_a) {
+                if (!g_cfg.verify_rk) {
+                    ++g_n5_skip_dead;
+                    continue;
+                }
+                uint8_t snap[72];
+                memcpy(snap, reinterpret_cast<const void*>(rel), 72);
+                int32_t pre_a = *reinterpret_cast<const int32_t*>(r8_exp + 0xA4);
+                uint64_t pre_b = *reinterpret_cast<const uint64_t*>(r8_exp + 0x340);
+                g_fn_rel_a6bee0(reinterpret_cast<void*>(rel), 0);
+                ++g_n5_verified;
+                int32_t post_a = *reinterpret_cast<const int32_t*>(r8_exp + 0xA4);
+                uint64_t post_b = *reinterpret_cast<const uint64_t*>(r8_exp + 0x340);
+                if (memcmp(snap, reinterpret_cast<const void*>(rel), 72) != 0 || post_a != pre_a || post_b != pre_b) {
+                    ++g_n5_mismatches;
+                    if (g_n5_mismatch_logged < 16) {
+                        ++g_n5_mismatch_logged;
+                        char buf[200];
+                        sprintf_s(buf, "[N5_VERIFY MISMATCH #%u] dead_disc_skip self=%d other=%d cntA=%d->%d cntB=%llu->%llu",
+                                  g_n5_mismatch_logged, self_cid, ocid, pre_a, post_a,
+                                  static_cast<unsigned long long>(pre_b), static_cast<unsigned long long>(post_b));
+                        AppendLog(buf);
+                    }
+                }
+                continue;
+            }
+            ++g_n5_exec;
+            g_fn_rel_a6bee0(reinterpret_cast<void*>(rel), other_dead ? 0 : 1);
+        }
+
+        if (marks_ok) {
+            int32_t cur_a = *reinterpret_cast<const int32_t*>(r8_exp + 0xA4);
+            uint64_t cur_b = *reinterpret_cast<const uint64_t*>(r8_exp + 0x340);
+            if (g_n5_cur_epoch_a != my_ep_a || g_n5_cur_epoch_b != my_ep_b ||
+                cur_a != cnt_a || cur_b != cnt_b) {
+                marks_ok = RefreshN5Marks(r8_exp, cnt_a, cnt_b);
+                my_ep_a = g_n5_cur_epoch_a;
+                my_ep_b = g_n5_cur_epoch_b;
+            }
+        }
+    }
+
+    QueryPerformanceCounter(&q1);
+    g_n5_total_qpc += (q1.QuadPart - q0.QuadPart);
+}
+
+void* EmitRelLoop1Stub(uintptr_t eu4_base) {
+    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
+    if (!buf) return nullptr;
+    StubEmit e{buf, 0};
+
+    // At 0x2F3F58: rsp is 16B-aligned; r12=self_c, [rbp+0x18]=active_beg, [rax]=active_end.
+    e.b(0x4C); e.b(0x89); e.b(0xE1);             // mov rcx, r12
+    e.b(0x48); e.b(0x8B); e.b(0x55); e.b(0x18);  // mov rdx, [rbp + 0x18]
+    e.b(0x4C); e.b(0x8B); e.b(0x00);             // mov r8, [rax]
+    e.b(0x48); e.b(0x83); e.b(0xEC); e.b(0x20);  // sub rsp, 0x20
+    e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(&RelLoop1FastCb));
+    e.b(0xFF); e.b(0xD0);                        // call rax
+    e.b(0x48); e.b(0x83); e.b(0xC4); e.b(0x20);  // add rsp, 0x20
+    e.jmp_rel32(eu4_base + eu4::RVA_RelLoop1_Exit);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
+    return buf;
+}
+
 }
 
 bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
     g_eu4_base = eu4_base;
     g_cfg = cfg;
-    LARGE_INTEGER freq{};
+    LARGE_INTEGER freq{}, q0{};
     QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&q0);
     g_rk_qpc_to_ms = freq.QuadPart ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    g_rk_init_qpc = q0.QuadPart;
     perf_hook::InitNearPool(eu4_base);
 
     g_fn_top_overlord    = reinterpret_cast<FnGetTopOverlord>(eu4_base + eu4::RVA_Fn_GetTopOverlord);
@@ -1928,6 +2210,8 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
     g_fn_rel_a70000       = reinterpret_cast<FnPtr1>(eu4_base + eu4::RVA_Fn_RelLoop2_A70000);
     g_fn_cm_dtor          = reinterpret_cast<FnVoidPtr1>(eu4_base + eu4::RVA_Fn_CalcMod_Dtor93AE10);
     g_fn_cm_ctor          = reinterpret_cast<FnVoidPtr2>(eu4_base + eu4::RVA_Fn_CalcMod_Ctor939EF0);
+    g_fn_rel_a6bcf0       = reinterpret_cast<FnVoidPtr1>(eu4_base + eu4::RVA_Fn_RelLoop1_A6BCF0);
+    g_fn_rel_a6bee0       = reinterpret_cast<FnVoidPtr1U8>(eu4_base + eu4::RVA_Fn_RelLoop1_A6BEE0);
 
     bool ok = true;
     bool need_dirty_hooks = (cfg.fast_refresh_knowledge || cfg.fast_ai_prov_val);
@@ -2048,13 +2332,17 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                            eu4::kHookRelUndA6BCF0.prologue, eu4::kHookRelUndA6BCF0.len);
         bool p3 = perf_hook::CheckPrologue(eu4_base + eu4::kHookCtryCheck35A470.rva,
                                            eu4::kHookCtryCheck35A470.prologue, eu4::kHookCtryCheck35A470.len);
+        static const unsigned char kRelLoop1Bytes[8] = {0x48, 0x8B, 0x18, 0x0F, 0x1F, 0x44, 0x00, 0x00};
         static const unsigned char kRelLoop2Bytes[5] = {0x44, 0x8B, 0xEE, 0x8B, 0xD6};
         static const unsigned char kCmClear1Bytes[7] = {0x4C, 0x8D, 0xBE, 0xC0, 0x28, 0x00, 0x00};
         static const unsigned char kCmClear2Bytes[7] = {0x4C, 0x8D, 0x79, 0x08, 0x48, 0x8B, 0xF1};
         bool p4 = perf_hook::CheckPrologue(eu4_base + eu4::RVA_RelLoop2_Start, kRelLoop2Bytes, 5);
         bool p5 = perf_hook::CheckPrologue(eu4_base + eu4::RVA_CalcMod_Clear1_Start, kCmClear1Bytes, 7) &&
                   perf_hook::CheckPrologue(eu4_base + eu4::RVA_CalcMod_Clear2_Start, kCmClear2Bytes, 7);
-        bool ok1 = false, ok2 = false, ok3 = false, ok4 = false, ok5a = false, ok5b = false;
+        bool p6 = perf_hook::CheckPrologue(eu4_base + eu4::RVA_RelLoop1_Start, kRelLoop1Bytes, 8);
+        bool p7 = perf_hook::CheckPrologue(eu4_base + eu4::kHookEstateUpdatePriv.rva,
+                                           eu4::kHookEstateUpdatePriv.prologue, eu4::kHookEstateUpdatePriv.len);
+        bool ok1 = false, ok2 = false, ok3 = false, ok4 = false, ok5a = false, ok5b = false, ok6 = false, ok7 = false;
         if (p1) {
             void* s = EmitFastA758C0Stub(eu4_base);
             if (s) ok1 = perf_hook::InstallRawNear5Jump(eu4::kHookRelCheckA758C0.name,
@@ -2091,16 +2379,31 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                                       kCmClear2Bytes, 7, s2);
             }
         }
+        if (p6) {
+            void* s = EmitRelLoop1Stub(eu4_base);
+            if (s) ok6 = perf_hook::InstallRawNear5Jump("RelLoop1_N5",
+                                                        eu4_base + eu4::RVA_RelLoop1_Start,
+                                                        kRelLoop1Bytes, 8, s);
+        }
+        if (p7) {
+            void* s = EmitFast71E000Stub(eu4_base);
+            if (s) ok7 = perf_hook::InstallRawNear5Jump(eu4::kHookEstateUpdatePriv.name,
+                                                        eu4_base + eu4::kHookEstateUpdatePriv.rva,
+                                                        eu4::kHookEstateUpdatePriv.prologue, 5, s);
+        }
         g_rel_noop_installed = (ok1 && ok2 && ok3);
         g_n3_loop2_installed = ok4;
         g_n4_cm_clear_installed = (ok5a && ok5b);
-        ok &= (g_rel_noop_installed && g_n3_loop2_installed && g_n4_cm_clear_installed);
-        char buf[260];
-        sprintf_s(buf, "  [N2+N3+N4] Leaf No-Op (A758C0=%d A6BCF0=%d 35A470=%d) + RelLoop2 N3 (%s=%d) + CalcMod N4 (%s=%d): %s",
-                  ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0,
+        g_n5_loop1_installed = ok6;
+        g_estate_71e000_installed = ok7;
+        ok &= (g_rel_noop_installed && g_n3_loop2_installed && g_n4_cm_clear_installed && g_n5_loop1_installed && g_estate_71e000_installed);
+        char buf[340];
+        sprintf_s(buf, "  [N2+N3+N4+N5+Est] Leaf No-Op (A758C0=%d A6BCF0=%d 35A470=%d 71E000=%d) + RelLoop2 N3 (%s=%d) + CalcMod N4 (%s=%d) + RelLoop1 N5 (%s=%d): %s",
+                  ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok7 ? 1 : 0,
                   cfg.verify_rk ? "VERIFY" : "FAST", ok4 ? 1 : 0,
                   cfg.verify_rk ? "VERIFY" : "FAST", g_n4_cm_clear_installed ? 1 : 0,
-                  (g_rel_noop_installed && g_n3_loop2_installed && g_n4_cm_clear_installed) ? "OK" : "FAILED");
+                  cfg.verify_rk ? "VERIFY" : "FAST", ok6 ? 1 : 0,
+                  (g_rel_noop_installed && g_n3_loop2_installed && g_n4_cm_clear_installed && g_n5_loop1_installed && g_estate_71e000_installed) ? "OK" : "FAILED");
         AppendLog(buf);
     }
 
@@ -2149,6 +2452,8 @@ void ShutdownRkAccel() {
     g_rel_noop_installed = false;
     g_n3_loop2_installed = false;
     g_n4_cm_clear_installed = false;
+    g_n5_loop1_installed = false;
+    g_estate_71e000_installed = false;
     g_ai_pv_installed = false;
     g_harm_stub_installed = false;
 }
@@ -2176,6 +2481,8 @@ RkStats GetRkStats() {
     s.rel_noop_active = g_rel_noop_installed;
     s.n3_loop2_active = g_n3_loop2_installed;
     s.n4_cm_clear_active = g_n4_cm_clear_installed;
+    s.n5_loop1_active = g_n5_loop1_installed;
+    s.estate_71e000_active = g_estate_71e000_installed;
     s.ai_pv_active = g_ai_pv_installed;
     s.verify_mode = g_cfg.verify_rk;
     s.rk_calls = g_rk_calls;
@@ -2189,6 +2496,13 @@ RkStats GetRkStats() {
     s.n3_mismatches = g_n3_mismatches;
     s.n4_verified = g_n4_verified.load(std::memory_order_relaxed);
     s.n4_mismatches = g_n4_mismatches.load(std::memory_order_relaxed);
+    s.n5_calls = g_n5_calls;
+    s.n5_skip_dead = g_n5_skip_dead;
+    s.n5_skip_undisc = g_n5_skip_undisc;
+    s.n5_exec = g_n5_exec;
+    s.n5_verified = g_n5_verified;
+    s.n5_mismatches = g_n5_mismatches;
+    s.n5_total_ms = static_cast<double>(g_n5_total_qpc) * g_rk_qpc_to_ms;
     s.static_provs = static_cast<uint32_t>(g_static_pv_cnt);
     s.static_valid_land = static_cast<uint32_t>(g_valid_land_prov.size());
     s.static_rev_edges = static_cast<uint32_t>(g_rev_adj_dst.size());

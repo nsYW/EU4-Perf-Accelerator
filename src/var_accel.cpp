@@ -4,12 +4,15 @@
 #include <emmintrin.h>
 #include "var_accel.h"
 #include "deep_xray.h"
+#include "startup_xray.h"
 #include "rk_accel.h"
+#include "parser_accel.h"
 #include "slab_alloc.h"
 #include "jit_x64.h"
 #include "mt_custom.h"
 #include "eu4_rvas.h"
 #include "hook_util.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -99,6 +102,7 @@ enum EventCacheState : uint8_t {
 struct EventCacheSlot {
     std::atomic<uintptr_t> key{0};
     CompiledTrigger* trig = nullptr;
+    uint16_t         dlc_mask = 0;
     uint8_t          state = EV_FALLBACK;
 };
 
@@ -158,6 +162,11 @@ uintptr_t g_vtbl_trig_gov_flag  = 0;
 uintptr_t g_vtbl_trig_overlord  = 0;
 uintptr_t g_vtbl_trig_ctry_int  = 0;
 uintptr_t g_vtbl_trig_prov_ptr  = 0;
+uintptr_t g_vtbl_trig_is_year   = 0;
+uintptr_t g_vtbl_trig_ai        = 0;
+uintptr_t g_vtbl_trig_is_at_war = 0;
+uintptr_t g_vtbl_trig_is_subj   = 0;
+uintptr_t g_vtbl_has_glob_flag  = 0;
 uintptr_t g_fn_and_eval    = 0;
 
 GenericSlabPool g_chunk_pool{};
@@ -185,6 +194,13 @@ uint64_t g_fast_localvar_exec = 0;
 std::atomic<uint64_t> g_flush_count{0};
 std::atomic<uint64_t> g_import_count{0};
 uint64_t g_fast_readmember_cnt = 0;
+uint64_t g_fast_savewrite_calls = 0;
+uint64_t g_fast_savewrite_vars = 0;
+uint64_t g_fast_savewrite_flushes_avoided = 0;
+int64_t  g_fast_savewrite_qpc = 0;
+SRWLOCK  g_sorted_var_lock = SRWLOCK_INIT;
+std::vector<uint16_t> g_sorted_var_ids;
+uint32_t g_sorted_var_gen = 0;
 std::atomic<uint64_t> g_bytecode_blocks_compiled{0};
 uint64_t g_bytecode_ops_executed = 0;
 uint64_t g_jit_exec_calls = 0;
@@ -224,6 +240,7 @@ std::atomic<uint64_t> g_trig_mismatches{0};
 std::atomic<uint32_t> g_trig_mismatch_logged{0};
 
 thread_local int32_t t_in_trig_verify = 0;
+thread_local bool    t_force_native_trig = false;
 
 // Zero-contention multi-thread counter increment (batches 256 per thread to avoid false sharing on TBB workers).
 #define HOT_INC(atom_var) do { \
@@ -313,6 +330,7 @@ using FnGetPtr1 = void*(__fastcall*)(void* obj);
 using FnBool1 = bool(__fastcall*)(void* obj);
 using FnBool2Ptr = bool(__fastcall*)(void* a, void* b);
 using FnBool2I32 = bool(__fastcall*)(void* a, int32_t b);
+using FnGetDateYear = int32_t(__fastcall*)(const void* date_ptr);
 
 Fn4 g_orig_daily_update = nullptr;
 Fn4 g_orig_daily_sub = nullptr;
@@ -398,6 +416,12 @@ FnTrigEval g_fn_orig_gov_flag = nullptr;
 FnTrigEval g_fn_orig_overlord_b = nullptr;
 FnTrigEval g_fn_orig_ctry_int = nullptr;
 FnTrigEval g_fn_orig_prov_ptr = nullptr;
+FnGetDateYear g_fn_get_date_year = nullptr;
+FnTrigEval g_fn_orig_is_year = nullptr;
+FnTrigEval g_fn_orig_ai = nullptr;
+FnTrigEval g_fn_orig_is_at_war = nullptr;
+FnTrigEval g_fn_orig_is_subj = nullptr;
+FnTrigEval g_fn_orig_has_glob_flag = nullptr;
 
 void LogLine(const char* path, const char* line) {
     if (!path || !path[0]) return;
@@ -926,10 +950,16 @@ __forceinline void FlatSet(FlatTable* tbl, void* cv, uint16_t var_id, int32_t va
     FlatSetNoImport(tbl, var_id, val);
 }
 
+__forceinline bool IsFlatTableBoundToCv(const FlatTable* tbl, const void* cv) {
+    uintptr_t cv_addr = reinterpret_cast<uintptr_t>(cv);
+    return tbl->state.load(std::memory_order_acquire) == 2 &&
+           tbl->bound_cv.load(std::memory_order_relaxed) == cv_addr &&
+           tbl->bound_head.load(std::memory_order_relaxed) == *reinterpret_cast<const uint64_t*>(cv_addr + 0x18);
+}
+
 void SyncSingleVarIfDirty(FlatTable* tbl, void* cv, uint16_t var_id) {
     if (!tbl || !cv || var_id == 0) return;
-    if (tbl->state.load(std::memory_order_acquire) != 2) return;
-    if (tbl->bound_cv.load(std::memory_order_relaxed) != reinterpret_cast<uintptr_t>(cv)) return;
+    if (!IsFlatTableBoundToCv(tbl, cv)) return;
     uint32_t ci = var_id >> kChunkShift;
     uint32_t slot = var_id & kChunkMask;
     VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
@@ -938,8 +968,7 @@ void SyncSingleVarIfDirty(FlatTable* tbl, void* cv, uint16_t var_id) {
     if ((c->dirty[slot >> 6].load(std::memory_order_acquire) & bit) == 0) return;
 
     AcquireSRWLockExclusive(&tbl->flush_lock);
-    if (tbl->state.load(std::memory_order_acquire) == 2 &&
-        tbl->bound_cv.load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>(cv)) {
+    if (IsFlatTableBoundToCv(tbl, cv)) {
         if (c->dirty[slot >> 6].fetch_and(~bit, std::memory_order_acq_rel) & bit) {
             int32_t v = c->val[slot];
             g_orig_set_var(cv, &g_id_to_str[var_id].msvc, &v);
@@ -951,13 +980,11 @@ void SyncSingleVarIfDirty(FlatTable* tbl, void* cv, uint16_t var_id) {
 
 void FlushTableToNative(FlatTable* tbl, void* cv) {
     if (!tbl || !cv) return;
-    if (tbl->state.load(std::memory_order_acquire) != 2) return;
-    if (tbl->bound_cv.load(std::memory_order_relaxed) != reinterpret_cast<uintptr_t>(cv)) return;
+    if (!IsFlatTableBoundToCv(tbl, cv)) return;
     if (!tbl->has_dirty.load(std::memory_order_acquire)) return;
 
     AcquireSRWLockExclusive(&tbl->flush_lock);
-    if (tbl->state.load(std::memory_order_acquire) == 2 &&
-        tbl->bound_cv.load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>(cv) &&
+    if (IsFlatTableBoundToCv(tbl, cv) &&
         tbl->has_dirty.load(std::memory_order_acquire)) {
         g_flush_count.fetch_add(1, std::memory_order_relaxed);
         tbl->has_dirty.store(0, std::memory_order_seq_cst);
@@ -1267,15 +1294,85 @@ bool __fastcall FastTrig_GovReform_1D07830(void* trig, void* scope, uint64_t a3,
     return false;
 }
 
+bool __fastcall FastTrig_IsYear_1D04660(void* trig, void* scope, uint64_t a3, uint64_t a4) {
+    uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (!gs) return g_fn_orig_is_year(trig, scope, a3, a4);
+    int32_t raw_date = *reinterpret_cast<const int32_t*>(gs + eu4::OFF_GameState_Date);
+    thread_local int32_t t_date_raw  = static_cast<int32_t>(0x80000000u);
+    thread_local int32_t t_date_year = 0;
+    if (raw_date != t_date_raw) {
+        t_date_year = g_fn_get_date_year(reinterpret_cast<const void*>(gs + eu4::OFF_GameState_Date));
+        t_date_raw  = raw_date;
+    }
+    HOT_INC(g_fast_native_trig_hits);
+    return t_date_year >= *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(trig) + 0x68);
+}
+
+bool __fastcall FastTrig_Ai_1CF49E8(void* trig, void* scope, uint64_t a3, uint64_t a4) {
+    auto* sc = reinterpret_cast<const uint8_t*>(scope);
+    uint32_t off = (sc[0x4B] != 0) ? 0x44u : 0x2Cu;
+    uint64_t tag = *reinterpret_cast<const uint64_t*>(sc + off);
+    if ((tag >> 56) == 0) return g_fn_orig_ai(trig, scope, a3, a4);
+    uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (!gs) return g_fn_orig_ai(trig, scope, a3, a4);
+    uintptr_t beg = *reinterpret_cast<const uintptr_t*>(gs + 0x1D48);
+    uintptr_t end = *reinterpret_cast<const uintptr_t*>(gs + 0x1D50);
+    if (!beg || end < beg) return g_fn_orig_ai(trig, scope, a3, a4);
+    int32_t cnt = static_cast<int32_t>((end - beg) >> 2);
+    uint8_t is_ai = 0;
+    if (cnt > 0) {
+        int16_t cid = static_cast<int16_t>(tag >> 32);
+        if (cid < 0 || cid >= cnt) return g_fn_orig_ai(trig, scope, a3, a4);
+        is_ai = (*reinterpret_cast<const int32_t*>(beg + static_cast<int64_t>(cid) * 4) == 0) ? 1u : 0u;
+    }
+    HOT_INC(g_fast_native_trig_hits);
+    return is_ai == *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(trig) + 0x68);
+}
+
+bool __fastcall FastTrig_IsAtWar_1D04248(void* trig, void* scope, uint64_t a3, uint64_t a4) {
+    const uint8_t* c = GetCountryFromScopeFast(scope);
+    if (!c) return g_fn_orig_is_at_war(trig, scope, a3, a4);
+    HOT_INC(g_fast_native_trig_hits);
+    return c[0x289B] == *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(trig) + 0x68);
+}
+
+bool __fastcall FastTrig_IsSubject_1CF38E8(void* trig, void* scope, uint64_t a3, uint64_t a4) {
+    const uint8_t* c = GetCountryFromScopeFast(scope);
+    if (!c) return g_fn_orig_is_subj(trig, scope, a3, a4);
+    uint8_t has_ov = static_cast<uint8_t>((*reinterpret_cast<const uint64_t*>(c + 0x18F0)) >> 56);
+    HOT_INC(g_fast_native_trig_hits);
+    return has_ov == *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(trig) + 0x68);
+}
+
+bool __fastcall FastTrig_HasGlobalFlag_1CFC140(void* trig, void* scope, uint64_t a3, uint64_t a4) {
+    auto* ft = reinterpret_cast<const uint8_t*>(trig);
+    if (*reinterpret_cast<const uint64_t*>(ft + 0x80) != 0) {
+        return g_fn_orig_has_glob_flag(trig, scope, a3, a4);
+    }
+    uint16_t fid = *reinterpret_cast<const uint16_t*>(ft + 0x68);
+    if (fid == 0xFFFFu) return g_fn_orig_has_glob_flag(trig, scope, a3, a4);
+    uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (!gs) return false;
+    const auto* b = *reinterpret_cast<const uint16_t* const*>(gs + 0xB48);
+    const auto* e = *reinterpret_cast<const uint16_t* const*>(gs + 0xB50);
+    HOT_INC(g_simd_flag_checks);
+    return SimdScanU16Array(b, e, fid);
+}
+
 void* ResolveDirectTrigFn(uintptr_t vt) {
     if (g_cfg.fast_native_triggers && !g_cfg.verify_mode) {
-        if (vt == g_vtbl_trig_gov_ref)  return reinterpret_cast<void*>(&FastTrig_GovReform_1D07830);
-        if (vt == g_vtbl_trig_gov_attr) return reinterpret_cast<void*>(&FastTrig_GovAttr_1D05760);
-        if (vt == g_vtbl_trig_gov_flag) return reinterpret_cast<void*>(&FastTrig_GovFlag_1CF3168);
-        if (vt == g_vtbl_trig_overlord) return reinterpret_cast<void*>(&FastTrig_OverlordB_1CF3AE8);
-        if (vt == g_vtbl_trig_ctry_int) return reinterpret_cast<void*>(&FastTrig_CtryInt_1D079F0);
-        if (vt == g_vtbl_trig_prov_ptr) return reinterpret_cast<void*>(&FastTrig_ProvPtr_1CF2668);
-        if (vt == g_vtbl_scope_switch)  return reinterpret_cast<void*>(&DetourScopeSwitchTrig);
+        if (vt == g_vtbl_trig_is_year)   return reinterpret_cast<void*>(&FastTrig_IsYear_1D04660);
+        if (vt == g_vtbl_trig_ai)        return reinterpret_cast<void*>(&FastTrig_Ai_1CF49E8);
+        if (vt == g_vtbl_trig_is_at_war) return reinterpret_cast<void*>(&FastTrig_IsAtWar_1D04248);
+        if (vt == g_vtbl_trig_is_subj)   return reinterpret_cast<void*>(&FastTrig_IsSubject_1CF38E8);
+        if (vt == g_vtbl_has_glob_flag)  return reinterpret_cast<void*>(&FastTrig_HasGlobalFlag_1CFC140);
+        if (vt == g_vtbl_trig_gov_ref)   return reinterpret_cast<void*>(&FastTrig_GovReform_1D07830);
+        if (vt == g_vtbl_trig_gov_attr)  return reinterpret_cast<void*>(&FastTrig_GovAttr_1D05760);
+        if (vt == g_vtbl_trig_gov_flag)  return reinterpret_cast<void*>(&FastTrig_GovFlag_1CF3168);
+        if (vt == g_vtbl_trig_overlord)  return reinterpret_cast<void*>(&FastTrig_OverlordB_1CF3AE8);
+        if (vt == g_vtbl_trig_ctry_int)  return reinterpret_cast<void*>(&FastTrig_CtryInt_1D079F0);
+        if (vt == g_vtbl_trig_prov_ptr)  return reinterpret_cast<void*>(&FastTrig_ProvPtr_1CF2668);
+        if (g_cfg.bytecode_triggers && vt == g_vtbl_scope_switch) return reinterpret_cast<void*>(&DetourScopeSwitchTrig);
     }
     if (g_cfg.fast_mod_triggers && !g_cfg.verify_mode) {
         if (vt == g_vtbl_has_prov_mod)  return reinterpret_cast<void*>(&DetourHasProvModTrig);
@@ -2211,7 +2308,7 @@ bool __fastcall DetourLogicTrigger(void* trig_void, void* scope, uint64_t a3, ui
     FnTrigEval orig_fn = (LogicMode == 0) ? g_orig_and_trig
                        : ((LogicMode == 1) ? g_orig_or_trig
                        : ((LogicMode == 2) ? g_orig_not_trig : g_orig_and_bool_wrap));
-    if (!g_cfg.bytecode_triggers || g_cfg.verify_mode || !trig_void || !scope ||
+    if (t_force_native_trig || !g_cfg.bytecode_triggers || g_cfg.verify_mode || !trig_void || !scope ||
         t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("logic_trig_bypass", 0);
         return orig_fn(trig_void, scope, a3, a4);
@@ -2231,7 +2328,10 @@ bool __fastcall DetourLogicTrigger(void* trig_void, void* scope, uint64_t a3, ui
     if (g_cfg.verify_rk && t_in_trig_verify == 0) {
         ++t_in_trig_verify;
         bool fast_r = EvalCompiledTrigger(ct, scope);
+        bool prev_force = t_force_native_trig;
+        t_force_native_trig = true;
         bool orig_r = orig_fn(trig_void, scope, a3, a4);
+        t_force_native_trig = prev_force;
         --t_in_trig_verify;
         RecordTrigVerify("LogicTrig", trig_void, fast_r, orig_r);
         return orig_r;
@@ -2241,7 +2341,7 @@ bool __fastcall DetourLogicTrigger(void* trig_void, void* scope, uint64_t a3, ui
 }
 
 bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.bytecode_triggers || !g_cfg.fast_native_triggers || g_cfg.verify_mode ||
+    if (t_force_native_trig || !g_cfg.bytecode_triggers || !g_cfg.fast_native_triggers || g_cfg.verify_mode ||
         !trig_void || !scope || t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         return g_orig_scope_switch_trig(trig_void, scope, a3, a4);
     }
@@ -2272,7 +2372,10 @@ bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3,
     }
     g_fn_cscope_dtor(new_scope);
     if (do_verify) {
+        bool prev_force = t_force_native_trig;
+        t_force_native_trig = true;
         bool orig_r = g_orig_scope_switch_trig(trig_void, scope, a3, a4);
+        t_force_native_trig = prev_force;
         --t_in_trig_verify;
         RecordTrigVerify("ScopeSwitch", trig_void, res, orig_r);
         return orig_r;
@@ -2280,17 +2383,29 @@ bool __fastcall DetourScopeSwitchTrig(void* trig_void, void* scope, uint64_t a3,
     return res;
 }
 
-bool CheckEventDlcFlagsExact(const uint8_t* ev) {
-    static constexpr struct { uint32_t off; uintptr_t global_rva; } kDlcPairs[11] = {
-        {0xA64, 0x233FF54}, {0xA62, 0x233FF58}, {0xA63, 0x233FF5C}, {0xA65, 0x233FF60},
-        {0xA66, 0x233FF50}, {0xA68, 0x233FED4}, {0xA67, 0x233FF94}, {0xA69, 0x233FF64},
-        {0xA6A, 0x233FF40}, {0xA6C, 0x233FF30}, {0xA6B, 0x233FF68},
-    };
-    for (const auto& p : kDlcPairs) {
-        if (ev[p.off] != 0) {
-            if (!g_fn_check_dlc(reinterpret_cast<const uint8_t*>(g_eu4_base + p.global_rva))) {
-                return false;
-            }
+static constexpr struct { uint32_t off; uintptr_t global_rva; } kEventDlcPairs[11] = {
+    {0xA64, 0x233FF54}, {0xA62, 0x233FF58}, {0xA63, 0x233FF5C}, {0xA65, 0x233FF60},
+    {0xA66, 0x233FF50}, {0xA68, 0x233FED4}, {0xA67, 0x233FF94}, {0xA69, 0x233FF64},
+    {0xA6A, 0x233FF40}, {0xA6C, 0x233FF30}, {0xA6B, 0x233FF68},
+};
+
+uint16_t ComputeEventDlcMask(const uint8_t* ev) {
+    uint16_t mask = 0;
+    for (uint32_t i = 0; i < 11; ++i) {
+        if (ev[kEventDlcPairs[i].off] != 0) {
+            mask |= static_cast<uint16_t>(1u << i);
+        }
+    }
+    return mask;
+}
+
+__forceinline bool CheckEventDlcMaskExact(uint16_t mask) {
+    uint32_t m = mask;
+    unsigned long bit = 0;
+    while (_BitScanForward(&bit, m)) {
+        m &= (m - 1);
+        if (!g_fn_check_dlc(reinterpret_cast<const uint8_t*>(g_eu4_base + kEventDlcPairs[bit].global_rva))) {
+            return false;
         }
     }
     return true;
@@ -2299,11 +2414,6 @@ bool CheckEventDlcFlagsExact(const uint8_t* ev) {
 bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a4, bool& out_used_fast) {
     out_used_fast = true;
     auto* ev = reinterpret_cast<const uint8_t*>(ev_void);
-    if (!CheckEventDlcFlagsExact(ev)) {
-        HOT_INC(g_fast_event_can_trig);
-        HOT_INC(g_fast_event_dlc_skips);
-        return false;
-    }
     uintptr_t k = reinterpret_cast<uintptr_t>(ev_void);
     uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 15)) & kEventCacheMask;
     for (uint32_t probe = 0; probe < 16; ++probe) {
@@ -2311,6 +2421,10 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
         uintptr_t cur = slot.key.load(std::memory_order_acquire);
         if (cur == k) {
             HOT_INC(g_fast_event_can_trig);
+            if (slot.dlc_mask != 0 && !CheckEventDlcMaskExact(slot.dlc_mask)) {
+                HOT_INC(g_fast_event_dlc_skips);
+                return false;
+            }
             uint8_t st = slot.state;
             if (st == EV_COMPILED) return EvalCompiledTrigger(slot.trig, scope);
             if (st == EV_FALSE) { HOT_INC(g_fast_event_dlc_skips); return false; }
@@ -2319,6 +2433,7 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
             return g_orig_event_can_trigger(ev_void, scope, a3, a4);
         }
         if (cur == 0) {
+            uint16_t dmask = ComputeEventDlcMask(ev);
             uint8_t st = EV_FALLBACK;
             CompiledTrigger* ct = nullptr;
             int32_t cnt = *reinterpret_cast<const int32_t*>(ev + 0x40 + 0x14);
@@ -2335,12 +2450,17 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
             uintptr_t expected = 0;
             if (slot.key.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
                 slot.trig = ct;
+                slot.dlc_mask = dmask;
                 slot.state = st;
                 slot.key.store(k, std::memory_order_release);
             } else if (expected == 1) {
                 while (slot.key.load(std::memory_order_acquire) == 1) { _mm_pause(); }
             }
             HOT_INC(g_fast_event_can_trig);
+            if (dmask != 0 && !CheckEventDlcMaskExact(dmask)) {
+                HOT_INC(g_fast_event_dlc_skips);
+                return false;
+            }
             if (st == EV_COMPILED) return EvalCompiledTrigger(ct, scope);
             if (st == EV_FALSE) { HOT_INC(g_fast_event_dlc_skips); return false; }
             if (st == EV_TRUE)  return true;
@@ -2350,6 +2470,10 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
             while (slot.key.load(std::memory_order_acquire) == 1) { _mm_pause(); }
             if (slot.key.load(std::memory_order_acquire) == k) {
                 HOT_INC(g_fast_event_can_trig);
+                if (slot.dlc_mask != 0 && !CheckEventDlcMaskExact(slot.dlc_mask)) {
+                    HOT_INC(g_fast_event_dlc_skips);
+                    return false;
+                }
                 uint8_t st = slot.state;
                 if (st == EV_COMPILED) return EvalCompiledTrigger(slot.trig, scope);
                 if (st == EV_FALSE) { HOT_INC(g_fast_event_dlc_skips); return false; }
@@ -2364,7 +2488,7 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
 }
 
 bool __fastcall DetourEventCanTrigger(void* ev_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.fast_event_triggers || g_cfg.verify_mode || !ev_void || !scope ||
+    if (t_force_native_trig || !g_cfg.fast_event_triggers || g_cfg.verify_mode || !ev_void || !scope ||
         t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         return g_orig_event_can_trigger(ev_void, scope, a3, a4);
     }
@@ -2372,7 +2496,10 @@ bool __fastcall DetourEventCanTrigger(void* ev_void, void* scope, uint64_t a3, u
         ++t_in_trig_verify;
         bool used_fast = false;
         bool fast_r = EvalEventCanTriggerFast(ev_void, scope, a3, a4, used_fast);
+        bool prev_force = t_force_native_trig;
+        t_force_native_trig = true;
         bool orig_r = g_orig_event_can_trigger(ev_void, scope, a3, a4);
+        t_force_native_trig = prev_force;
         --t_in_trig_verify;
         if (used_fast) RecordTrigVerify("EventCanTrig", ev_void, fast_r, orig_r);
         return orig_r;
@@ -2382,7 +2509,7 @@ bool __fastcall DetourEventCanTrigger(void* ev_void, void* scope, uint64_t a3, u
 }
 
 bool __fastcall DetourHasProvFlag(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.simd_flags || g_cfg.verify_mode || !trig_void || !scope) {
+    if (t_force_native_trig || !g_cfg.simd_flags || g_cfg.verify_mode || !trig_void || !scope) {
         return g_orig_has_prov_flag(trig_void, scope, a3, a4);
     }
     int32_t pid = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(scope) + 0x28);
@@ -2413,7 +2540,7 @@ bool __fastcall DetourHasProvFlag(void* trig_void, void* scope, uint64_t a3, uin
 }
 
 bool __fastcall DetourHasCountryFlag(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.simd_flags || g_cfg.verify_mode || !trig_void || !scope) {
+    if (t_force_native_trig || !g_cfg.simd_flags || g_cfg.verify_mode || !trig_void || !scope) {
         return g_orig_has_ctry_flag(trig_void, scope, a3, a4);
     }
     auto* sc = reinterpret_cast<const uint8_t*>(scope);
@@ -2520,7 +2647,7 @@ CompiledVarArith* GetOrCompileVarArith(void* va_void) {
 }
 
 bool __fastcall DetourVarArithTrig(void* va_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.fast_localvar || g_cfg.verify_mode || !va_void || !scope ||
+    if (t_force_native_trig || !g_cfg.fast_localvar || g_cfg.verify_mode || !va_void || !scope ||
         t_bypass_flat_vars > 0 || FastGetLocalVarDepth() > 0) {
         return g_orig_var_arith_trig(va_void, scope, a3, a4);
     }
@@ -2866,7 +2993,7 @@ bool __fastcall DetourHasVariable(void* cv, const eu4::MsvcString* name) {
 template <bool IsEq>
 bool __fastcall DetourVarTrigger(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
     auto orig_fn = IsEq ? g_orig_iseq_trig : g_orig_check_trig;
-    if (!trig_void || !scope || t_bypass_flat_vars > 0) {
+    if (t_force_native_trig || !trig_void || !scope || t_bypass_flat_vars > 0) {
         return orig_fn(trig_void, scope, a3, a4);
     }
 
@@ -3097,8 +3224,188 @@ void __fastcall DetourSqrtVarEff(void* eff_void, void* scope, uint64_t a3, uint6
     g_orig_sqrt_var_eff(eff_void, scope, a3, a4);
 }
 
+bool FlatHasAnyPresent(FlatTable* tbl) {
+    if (!tbl || tbl->state.load(std::memory_order_acquire) != 2) return false;
+    uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
+    const uint32_t limit_mc = (mc <= kMaxChunks) ? mc : kMaxChunks;
+    for (uint32_t ci = 0; ci < limit_mc; ++ci) {
+        VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
+        if (!c) continue;
+        for (uint32_t w = 0; w < 8; ++w) {
+            if (c->present[w].load(std::memory_order_relaxed) != 0) return true;
+        }
+    }
+    return false;
+}
+
+inline char* AppendFixedPointFast(char* p, int32_t val) {
+    int32_t whole = val / 1000;
+    int32_t frac  = val - whole * 1000;
+    uint32_t uwhole;
+    uint32_t ufrac;
+    if (val < 0) {
+        *p++ = '-';
+        uwhole = static_cast<uint32_t>(-static_cast<int64_t>(whole));
+        ufrac  = static_cast<uint32_t>(-frac);
+    } else {
+        uwhole = static_cast<uint32_t>(whole);
+        ufrac  = static_cast<uint32_t>(frac);
+    }
+    char tmp[12];
+    int n = 0;
+    do {
+        tmp[n++] = static_cast<char>('0' + (uwhole % 10));
+        uwhole /= 10;
+    } while (uwhole != 0);
+    while (n > 0) *p++ = tmp[--n];
+    *p++ = '.';
+    p[0] = static_cast<char>('0' + (ufrac / 100));
+    ufrac %= 100;
+    p[1] = static_cast<char>('0' + (ufrac / 10));
+    p[2] = static_cast<char>('0' + (ufrac % 10));
+    return p + 3;
+}
+
+void EnsureSortedVarIds() {
+    uint32_t cur_next = g_next_var_id.load(std::memory_order_acquire);
+    if (cur_next <= 1) return;
+    AcquireSRWLockExclusive(&g_sorted_var_lock);
+    AcquireSRWLockShared(&g_intern_lock);
+    cur_next = g_next_var_id.load(std::memory_order_acquire);
+    if (g_sorted_var_gen != cur_next) {
+        g_sorted_var_ids.resize(cur_next - 1);
+        for (uint32_t i = 1; i < cur_next; ++i) {
+            g_sorted_var_ids[i - 1] = static_cast<uint16_t>(i);
+        }
+        std::sort(g_sorted_var_ids.begin(), g_sorted_var_ids.end(), [](uint16_t a, uint16_t b) {
+            return g_id_to_str[a].storage < g_id_to_str[b].storage;
+        });
+        g_sorted_var_gen = cur_next;
+    }
+    ReleaseSRWLockShared(&g_intern_lock);
+    ReleaseSRWLockExclusive(&g_sorted_var_lock);
+}
+
+using FnStreamWriteCstr = void(__fastcall*)(void* stream, const char* cstr);
+
+bool TryFastWriteMembersFromFlat(FlatTable* tbl, void* cv, uint64_t writer_u) {
+    if (!g_cfg.fast_save_load || g_cfg.verify_mode || !tbl || !cv || !writer_u) return false;
+    auto* writer = reinterpret_cast<const uint8_t*>(writer_u);
+    if (writer[0x18] != 0) return false; // Binary / ironman save: fall back to native writer.
+    void* stream = *reinterpret_cast<void* const*>(writer + 0x10);
+    if (!stream) return false;
+    int32_t indent = *reinterpret_cast<const int32_t*>(writer + 0x08);
+    if (indent < 0) indent = 0;
+    if (indent > 511) indent = 511;
+
+    if (!IsFlatTableBoundToCv(tbl, cv)) return false;
+
+    EnsureSortedVarIds();
+    AcquireSRWLockShared(&tbl->flush_lock);
+    if (!IsFlatTableBoundToCv(tbl, cv)) {
+        ReleaseSRWLockShared(&tbl->flush_lock);
+        return false;
+    }
+
+    LARGE_INTEGER q0{}, q1{};
+    QueryPerformanceCounter(&q0);
+
+    const uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
+    VarChunk* chunks[kMaxChunks];
+    const uint32_t limit_mc = (mc <= kMaxChunks) ? mc : kMaxChunks;
+    for (uint32_t ci = 0; ci < limit_mc; ++ci) {
+        chunks[ci] = tbl->chunks[ci].load(std::memory_order_acquire);
+    }
+
+    auto* vtbl = *reinterpret_cast<void* const* const*>(stream);
+    auto fn_write_cstr = reinterpret_cast<FnStreamWriteCstr>(vtbl[0x38 / 8]);
+
+    constexpr size_t kBufSize = 65536;
+    thread_local char tl_buf[kBufSize];
+    char* cur = tl_buf;
+    char* const end = tl_buf + kBufSize - 1;
+    uint64_t vars_written = 0;
+
+    AcquireSRWLockShared(&g_sorted_var_lock);
+    AcquireSRWLockShared(&g_intern_lock);
+    // Verify no new variable ID was interned between EnsureSortedVarIds() and lock acquisition.
+    uint32_t cur_next = g_next_var_id.load(std::memory_order_acquire);
+    if (cur_next > 1 && g_sorted_var_gen != cur_next) {
+        ReleaseSRWLockShared(&g_intern_lock);
+        ReleaseSRWLockShared(&g_sorted_var_lock);
+        ReleaseSRWLockShared(&tbl->flush_lock);
+        return false;
+    }
+    const size_t n_sorted = g_sorted_var_ids.size();
+    const uint16_t* sorted_ids = g_sorted_var_ids.data();
+    for (size_t i = 0; i < n_sorted; ++i) {
+        uint16_t id = sorted_ids[i];
+        uint32_t ci = id >> kChunkShift;
+        if (ci >= limit_mc) continue;
+        VarChunk* c = chunks[ci];
+        if (!c) continue;
+        uint32_t slot = id & kChunkMask;
+        if ((c->present[slot >> 6].load(std::memory_order_relaxed) & (1ULL << (slot & 63))) == 0) {
+            continue;
+        }
+        const std::string& name = g_id_to_str[id].storage;
+        const size_t need = static_cast<size_t>(indent) + name.size() + 24;
+        if (need >= kBufSize) {
+            if (cur > tl_buf) {
+                *cur = '\0';
+                fn_write_cstr(stream, tl_buf);
+                cur = tl_buf;
+            }
+            char num_buf[24];
+            char* num_end = AppendFixedPointFast(num_buf, c->val[slot]);
+            std::string big_line;
+            big_line.reserve(need);
+            if (indent > 0) big_line.append(static_cast<size_t>(indent), '\t');
+            big_line.append(name);
+            big_line.push_back('=');
+            big_line.append(num_buf, static_cast<size_t>(num_end - num_buf));
+            big_line.push_back('\n');
+            fn_write_cstr(stream, big_line.c_str());
+            ++vars_written;
+            continue;
+        }
+        if (static_cast<size_t>(end - cur) < need) {
+            *cur = '\0';
+            fn_write_cstr(stream, tl_buf);
+            cur = tl_buf;
+        }
+        if (indent > 0) {
+            memset(cur, '\t', static_cast<size_t>(indent));
+            cur += indent;
+        }
+        memcpy(cur, name.data(), name.size());
+        cur += name.size();
+        *cur++ = '=';
+        cur = AppendFixedPointFast(cur, c->val[slot]);
+        *cur++ = '\n';
+        ++vars_written;
+    }
+    ReleaseSRWLockShared(&g_intern_lock);
+    ReleaseSRWLockShared(&g_sorted_var_lock);
+    ReleaseSRWLockShared(&tbl->flush_lock);
+
+    if (cur > tl_buf) {
+        *cur = '\0';
+        fn_write_cstr(stream, tl_buf);
+    }
+
+    QueryPerformanceCounter(&q1);
+    g_fast_savewrite_qpc += (q1.QuadPart - q0.QuadPart);
+    ++g_fast_savewrite_calls;
+    g_fast_savewrite_vars += vars_written;
+    return true;
+}
+
 uint64_t __fastcall DetourWriteMembers(uint64_t cv, uint64_t a2, uint64_t a3, uint64_t a4) {
     FlatTable* tbl = LookupTableForCVariables(reinterpret_cast<void*>(cv));
+    if (tbl && TryFastWriteMembersFromFlat(tbl, reinterpret_cast<void*>(cv), a2)) {
+        return 0;
+    }
     if (tbl) FlushTableToNative(tbl, reinterpret_cast<void*>(cv));
     return g_orig_write_members(cv, a2, a3, a4);
 }
@@ -3107,7 +3414,22 @@ uint64_t __fastcall DetourProvWriteMembers(uint64_t prov, uint64_t a2, uint64_t 
     if (prov) {
         void* cv = reinterpret_cast<void*>(prov + eu4::OFF_Province_Variables);
         FlatTable* tbl = LookupTableForCVariables(cv);
-        if (tbl) FlushTableToNative(tbl, cv);
+        if (tbl) {
+            bool can_skip_flush = g_cfg.fast_save_load && !g_cfg.verify_mode && a2 != 0 &&
+                                  (*reinterpret_cast<const uint8_t*>(a2 + 0x18) == 0) &&
+                                  IsFlatTableBoundToCv(tbl, cv);
+            if (can_skip_flush) {
+                bool has_any = FlatHasAnyPresent(tbl);
+                bool native_nonempty = (*reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(cv) + 0x20) != 0);
+                if (has_any == native_nonempty) {
+                    ++g_fast_savewrite_flushes_avoided;
+                } else {
+                    FlushTableToNative(tbl, cv);
+                }
+            } else {
+                FlushTableToNative(tbl, cv);
+            }
+        }
     }
     return g_orig_prov_write_members(prov, a2, a3, a4);
 }
@@ -3116,7 +3438,22 @@ uint64_t __fastcall DetourCountryWriteMembers(uint64_t country, uint64_t a2, uin
     if (country) {
         void* cv = reinterpret_cast<void*>(country + eu4::OFF_Country_Variables);
         FlatTable* tbl = LookupTableForCVariables(cv);
-        if (tbl) FlushTableToNative(tbl, cv);
+        if (tbl) {
+            bool can_skip_flush = g_cfg.fast_save_load && !g_cfg.verify_mode && a2 != 0 &&
+                                  (*reinterpret_cast<const uint8_t*>(a2 + 0x18) == 0) &&
+                                  IsFlatTableBoundToCv(tbl, cv);
+            if (can_skip_flush) {
+                bool has_any = FlatHasAnyPresent(tbl);
+                bool native_nonempty = (*reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(cv) + 0x20) != 0);
+                if (has_any == native_nonempty) {
+                    ++g_fast_savewrite_flushes_avoided;
+                } else {
+                    FlushTableToNative(tbl, cv);
+                }
+            } else {
+                FlushTableToNative(tbl, cv);
+            }
+        }
     }
     return g_orig_country_write_members(country, a2, a3, a4);
 }
@@ -3578,7 +3915,7 @@ void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint
 }
 
 bool __fastcall DetourHasProvModTrig(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.fast_mod_triggers || g_cfg.verify_mode || !trig_void || !scope) {
+    if (t_force_native_trig || !g_cfg.fast_mod_triggers || g_cfg.verify_mode || !trig_void || !scope) {
         return g_orig_has_prov_mod(trig_void, scope, a3, a4);
     }
     int32_t pid = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(scope) + 0x28);
@@ -3609,7 +3946,7 @@ bool __fastcall DetourHasProvModTrig(void* trig_void, void* scope, uint64_t a3, 
 }
 
 bool __fastcall DetourHasCtryModTrig(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
-    if (!g_cfg.fast_mod_triggers || g_cfg.verify_mode || !trig_void || !scope) {
+    if (t_force_native_trig || !g_cfg.fast_mod_triggers || g_cfg.verify_mode || !trig_void || !scope) {
         return g_orig_has_ctry_mod(trig_void, scope, a3, a4);
     }
     auto* sc = reinterpret_cast<const uint8_t*>(scope);
@@ -3820,18 +4157,19 @@ void SafeCopyCallerLabel(uintptr_t src_ptr, char* out, size_t out_sz) {
 }
 
 void WriteAccelSummary() {
-    if (!g_cfg.summary_path[0] || g_bench.days == 0) return;
+    auto ps_chk = eu4_parser::GetParserStats();
+    if (!g_cfg.summary_path[0] || (g_bench.days == 0 && ps_chk.lexer_calls == 0)) return;
     FILE* f = nullptr;
     if (fopen_s(&f, g_cfg.summary_path, "wb") != 0 || !f) return;
 
     auto hs = perf_hook::GetHookStats();
     fprintf(f, "================================================================================\n");
-    fprintf(f, "  EU4 1.37.5.0 v1.0.2 (%s) Benchmark Summary\n",
+    fprintf(f, "  EU4 1.37.5.0 v1.0.3 (%s) Benchmark Summary\n",
             g_cfg.verify_mode ? "DUAL-TRACK VERIFY" : "UNIVERSAL NATIVE ALGO + MIMALLOC + MOD-BATCH + O(K) BITSET + TIERED JIT");
     fprintf(f, "================================================================================\n");
     fprintf(f, "Total Days          : %llu\n", static_cast<unsigned long long>(g_bench.days));
     fprintf(f, "Total DailyUpdate   : %.2f ms (avg %.2f ms/day)\n",
-            g_bench.total_ms, g_bench.total_ms / static_cast<double>(g_bench.days));
+            g_bench.total_ms, g_bench.days ? (g_bench.total_ms / static_cast<double>(g_bench.days)) : 0.0);
     if (g_bench.jan1_n)
         fprintf(f, "  Jan 1 (%llu days)  : total %.2f ms (avg %.2f ms/day)\n",
                 static_cast<unsigned long long>(g_bench.jan1_n), g_bench.jan1_ms, g_bench.jan1_ms / g_bench.jan1_n);
@@ -3900,7 +4238,12 @@ void WriteAccelSummary() {
     fprintf(f, "\nLayer 1 (Universal Clausewitz v1.0) Stats:\n");
     fprintf(f, "  Interned Var Names   : %u\n", g_next_var_id.load() - 1);
     fprintf(f, "  Native Imports       : %llu\n", static_cast<unsigned long long>(g_import_count.load()));
-    fprintf(f, "  Fast SaveLoad Vars   : %llu\n", static_cast<unsigned long long>(g_fast_readmember_cnt));
+    fprintf(f, "  Fast SaveLoad Vars   : read=%llu | write=%llu (calls=%llu, flush_avoid=%llu, %.1fms)\n",
+            static_cast<unsigned long long>(g_fast_readmember_cnt),
+            static_cast<unsigned long long>(g_fast_savewrite_vars),
+            static_cast<unsigned long long>(g_fast_savewrite_calls),
+            static_cast<unsigned long long>(g_fast_savewrite_flushes_avoided),
+            static_cast<double>(g_fast_savewrite_qpc) * g_qpc_to_ms);
     fprintf(f, "  Dirty Flushes        : %llu (UI LocVar 1-var syncs=%llu | fast div0=%llu, round=%llu, mod=%llu)\n",
             static_cast<unsigned long long>(g_flush_count.load()),
             static_cast<unsigned long long>(g_loc_var_syncs),
@@ -3964,14 +4307,16 @@ void WriteAccelSummary() {
             static_cast<unsigned long long>(g_bitset_flag_hits.load(std::memory_order_relaxed)));
     {
         auto rks = eu4_rk::GetRkStats();
-        if (rks.rk_active || rks.truce_active || rks.rel_noop_active || rks.n3_loop2_active || rks.n4_cm_clear_active || rks.ai_pv_active) {
-            fprintf(f, "  Native Algo          : RK=%d(%s,outer=%d) Truce=%d RelNoop=%d N3Loop2=%d N4CmClr=%d AiPV=%d | rk_calls=%llu (fast=%llu, out=%llu, fbk=%llu) rk_tot=%.1fms (prep=%.1fms) relig_rb=%llu | map=%u (%u land), %u rev_edges\n",
+        if (rks.rk_active || rks.truce_active || rks.rel_noop_active || rks.n3_loop2_active || rks.n4_cm_clear_active || rks.n5_loop1_active || rks.estate_71e000_active || rks.ai_pv_active) {
+            fprintf(f, "  Native Algo          : RK=%d(%s,outer=%d) Truce=%d RelNoop=%d N3Loop2=%d N4CmClr=%d N5Loop1=%d Est71E=%d AiPV=%d | rk_calls=%llu (fast=%llu, out=%llu, fbk=%llu) rk_tot=%.1fms (prep=%.1fms) relig_rb=%llu | map=%u (%u land), %u rev_edges\n",
                     rks.rk_active ? 1 : 0, rks.verify_mode ? "VERIFY" : "ACCEL",
                     rks.rk_outer_active ? 1 : 0,
                     rks.truce_active ? 1 : 0,
                     rks.rel_noop_active ? 1 : 0,
                     rks.n3_loop2_active ? 1 : 0,
                     rks.n4_cm_clear_active ? 1 : 0,
+                    rks.n5_loop1_active ? 1 : 0,
+                    rks.estate_71e000_active ? 1 : 0,
                     rks.ai_pv_active ? 1 : 0,
                     static_cast<unsigned long long>(rks.rk_calls),
                     static_cast<unsigned long long>(rks.rk_fast_prepared),
@@ -3980,6 +4325,14 @@ void WriteAccelSummary() {
                     rks.rk_total_ms, rks.rk_prep_ms,
                     static_cast<unsigned long long>(rks.relig_rebuilds),
                     rks.static_provs, rks.static_valid_land, rks.static_rev_edges);
+            if (rks.n5_loop1_active) {
+                fprintf(f, "  RelLoop1 N5          : calls=%llu | skip_dead=%llu skip_undisc=%llu exec=%llu | tot=%.1fms\n",
+                        static_cast<unsigned long long>(rks.n5_calls),
+                        static_cast<unsigned long long>(rks.n5_skip_dead),
+                        static_cast<unsigned long long>(rks.n5_skip_undisc),
+                        static_cast<unsigned long long>(rks.n5_exec),
+                        rks.n5_total_ms);
+            }
             if (rks.ai_pv_active) {
                 fprintf(f, "  AI CalcProvVal       : calls=%llu (ctry_skip=%llu, harm=%llu) tot=%.1fms | provs=%llu -> land=%llu -> disc=%llu -> nonzero=%llu\n",
                         static_cast<unsigned long long>(rks.pv_calls),
@@ -3991,19 +4344,45 @@ void WriteAccelSummary() {
                         static_cast<unsigned long long>(rks.pv_after_disc),
                         static_cast<unsigned long long>(rks.pv_nonzero));
             }
-            if (rks.verify_mode || g_cfg.verify_rk) {
-                fprintf(f, "  ShadowVerify         : rk_pairs=%llu (MISMATCHES=%llu) | n3_rels=%llu (MISMATCHES=%llu) | n4_cm=%llu (MISMATCHES=%llu) | ai_pv=%llu (MISMATCHES=%llu) | trigs=%llu (MISMATCHES=%llu)\n",
-                        static_cast<unsigned long long>(rks.verified_pairs),
-                        static_cast<unsigned long long>(rks.verify_mismatches),
-                        static_cast<unsigned long long>(rks.n3_verified),
-                        static_cast<unsigned long long>(rks.n3_mismatches),
-                        static_cast<unsigned long long>(rks.n4_verified),
-                        static_cast<unsigned long long>(rks.n4_mismatches),
-                        static_cast<unsigned long long>(rks.pv_verified),
-                        static_cast<unsigned long long>(rks.pv_mismatches),
-                        static_cast<unsigned long long>(g_trig_verified.load(std::memory_order_relaxed)),
-                        static_cast<unsigned long long>(g_trig_mismatches.load(std::memory_order_relaxed)));
-            }
+        }
+        auto ps = eu4_parser::GetParserStats();
+        if (rks.verify_mode || g_cfg.verify_rk) {
+            fprintf(f, "  ShadowVerify         : rk_pairs=%llu (MISMATCHES=%llu) | n3_rels=%llu (MISMATCHES=%llu) | n4_cm=%llu (MISMATCHES=%llu) | n5_rels=%llu (MISMATCHES=%llu) | ai_pv=%llu (MISMATCHES=%llu) | trigs=%llu (MISMATCHES=%llu) | lex_tok=%llu (MISMATCHES=%llu) | fix_pt=%llu (MISMATCHES=%llu) | vfs_stat=%llu (MISMATCHES=%llu) | meta=%llu (MISMATCHES=%llu)\n",
+                    static_cast<unsigned long long>(rks.verified_pairs),
+                    static_cast<unsigned long long>(rks.verify_mismatches),
+                    static_cast<unsigned long long>(rks.n3_verified),
+                    static_cast<unsigned long long>(rks.n3_mismatches),
+                    static_cast<unsigned long long>(rks.n4_verified),
+                    static_cast<unsigned long long>(rks.n4_mismatches),
+                    static_cast<unsigned long long>(rks.n5_verified),
+                    static_cast<unsigned long long>(rks.n5_mismatches),
+                    static_cast<unsigned long long>(rks.pv_verified),
+                    static_cast<unsigned long long>(rks.pv_mismatches),
+                    static_cast<unsigned long long>(g_trig_verified.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_trig_mismatches.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(ps.tok_verified),
+                    static_cast<unsigned long long>(ps.tok_mismatches),
+                    static_cast<unsigned long long>(ps.fixed_verified),
+                    static_cast<unsigned long long>(ps.fixed_mismatches),
+                    static_cast<unsigned long long>(ps.vfs_verified),
+                    static_cast<unsigned long long>(ps.vfs_mismatches),
+                    static_cast<unsigned long long>(ps.meta_verified),
+                    static_cast<unsigned long long>(ps.meta_mismatches));
+        }
+        if (ps.lexer_active || ps.fixed_active || ps.vfs_active || ps.meta_active) {
+            fprintf(f, "  Fast Parser / VFS    : Lexer=%d(%s) FixedPt=%d VfsStat=%d(dirs=%u) Meta=%d | tok_map=%u | lex=%llu(fast=%llu) | fixed=%llu(fast=%llu) | vfs=%llu(fast=%llu,neg=%llu) | meta=%llu(fast=%llu)\n",
+                    ps.lexer_active ? 1 : 0, ps.verify_mode ? "VERIFY" : "ACCEL",
+                    ps.fixed_active ? 1 : 0, ps.vfs_active ? 1 : 0, ps.vfs_dirs_cached,
+                    ps.meta_active ? 1 : 0, ps.tok_map_entries,
+                    static_cast<unsigned long long>(ps.lexer_calls),
+                    static_cast<unsigned long long>(ps.lexer_fast_hits),
+                    static_cast<unsigned long long>(ps.fixed_calls),
+                    static_cast<unsigned long long>(ps.fixed_fast_hits),
+                    static_cast<unsigned long long>(ps.vfs_calls),
+                    static_cast<unsigned long long>(ps.vfs_fast_hits),
+                    static_cast<unsigned long long>(ps.vfs_neg_hits),
+                    static_cast<unsigned long long>(ps.meta_calls),
+                    static_cast<unsigned long long>(ps.meta_fast_hits));
         }
     }
     if (g_cfg.verify_mode) {
@@ -4025,6 +4404,11 @@ bool SafeReadDateNext(uintptr_t gs, eu4::DecodedDate& out) {
 }
 
 uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3, uint64_t a4) {
+    static bool s_startup_done_notified = false;
+    if (!s_startup_done_notified) {
+        s_startup_done_notified = true;
+        eu4_parser::OnStartupPhaseDone();
+    }
     if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("daily_pre", 0);
     eu4::DecodedDate dt_pred{0, 0, 0};
     eu4_xray::SimPhase ph = eu4_xray::PHASE_NORMAL;
@@ -4225,6 +4609,11 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     g_vtbl_trig_overlord  = eu4_base + eu4::RVA_Vtbl_TrigOverlordB;
     g_vtbl_trig_ctry_int  = eu4_base + eu4::RVA_Vtbl_TrigCtryInt;
     g_vtbl_trig_prov_ptr  = eu4_base + eu4::RVA_Vtbl_TrigProvPtr;
+    g_vtbl_trig_is_year   = eu4_base + eu4::RVA_Vtbl_TrigIsYear;
+    g_vtbl_trig_ai        = eu4_base + eu4::RVA_Vtbl_TrigAi;
+    g_vtbl_trig_is_at_war = eu4_base + eu4::RVA_Vtbl_TrigIsAtWar;
+    g_vtbl_trig_is_subj   = eu4_base + eu4::RVA_Vtbl_TrigIsSubject;
+    g_vtbl_has_glob_flag  = eu4_base + eu4::RVA_Vtbl_HasGlobalFlag;
     g_fn_and_eval    = eu4_base + eu4::RVA_Fn_AndTrigEval;
 
     g_fn_eff_src_prov     = reinterpret_cast<FnGetSrcProv>(eu4_base + eu4::RVA_EffGetSrcProvId);
@@ -4253,6 +4642,12 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     g_fn_orig_overlord_b  = reinterpret_cast<FnTrigEval>(eu4_base + 0xC983B0);
     g_fn_orig_ctry_int    = reinterpret_cast<FnTrigEval>(eu4_base + 0xD17F70);
     g_fn_orig_prov_ptr    = reinterpret_cast<FnTrigEval>(eu4_base + 0xCD8E40);
+    g_fn_get_date_year    = reinterpret_cast<FnGetDateYear>(eu4_base + eu4::RVA_GetDateYear);
+    g_fn_orig_is_year     = reinterpret_cast<FnTrigEval>(eu4_base + 0xBBE5C0);
+    g_fn_orig_ai          = reinterpret_cast<FnTrigEval>(eu4_base + 0xC96E00);
+    g_fn_orig_is_at_war   = reinterpret_cast<FnTrigEval>(eu4_base + 0xBCA2D0);
+    g_fn_orig_is_subj     = reinterpret_cast<FnTrigEval>(eu4_base + 0xC98CE0);
+    g_fn_orig_has_glob_flag = reinterpret_cast<FnTrigEval>(eu4_base + 0xC4D500);
 
     if (cfg.fast_variables || cfg.bytecode_effects || cfg.fast_localvar || cfg.verify_mode) {
         g_prov_tables     = new FlatTable[kMaxProvinces]();
@@ -4270,10 +4665,11 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     }
 
     char hdr[440];
-    sprintf_s(hdr, "=== eu4_perf_accel v1.0.2 Universal Engine Accelerator (%s, vars=%d, rk=%d(v=%d), truce=%d, relnoop=%d, aipv=%d, mimalloc=%d, evt=%d, ir=%d, jit=%d) ===",
+    sprintf_s(hdr, "=== eu4_perf_accel v1.0.3 Universal Engine Accelerator (%s, vars=%d, rk=%d(v=%d), truce=%d, relnoop=%d, aipv=%d, parser=%d, mimalloc=%d, evt=%d, ir=%d, jit=%d) ===",
               cfg.verify_mode ? "VERIFY" : "ACCEL", cfg.fast_variables ? 1 : 0,
               cfg.fast_refresh_knowledge ? 1 : 0, cfg.verify_rk ? 1 : 0,
               cfg.fast_truce_check ? 1 : 0, cfg.fast_rel_noop ? 1 : 0, cfg.fast_ai_prov_val ? 1 : 0,
+              cfg.fast_parser ? 1 : 0,
               cfg.fast_slab_alloc ? 1 : 0,
               cfg.fast_event_triggers ? 1 : 0,
               cfg.bytecode_effects ? 1 : 0, cfg.x64_jit ? 1 : 0);
@@ -4434,6 +4830,17 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
         ok &= InstallVTableTyped(eu4::kVHookHasCtryModTrig, &DetourHasCtryModTrig, &g_orig_has_ctry_mod);
     }
 
+    if (cfg.fast_parser && !cfg.verify_mode) {
+        eu4_parser::ParserConfig pcfg{};
+        pcfg.fast_lexer      = true;
+        pcfg.fast_fixedpoint = true;
+        pcfg.fast_vfs_stat   = true;
+        pcfg.fast_metascript = true;
+        pcfg.verify_parser   = cfg.verify_rk;
+        strncpy_s(pcfg.log_path, cfg.log_path, _TRUNCATE);
+        ok &= eu4_parser::InitParserAccel(eu4_base, pcfg);
+    }
+
     if ((cfg.fast_refresh_knowledge || cfg.fast_truce_check || cfg.fast_rel_noop || cfg.fast_ai_prov_val) && !cfg.verify_mode) {
         eu4_rk::RkConfig rk_cfg{};
         rk_cfg.fast_refresh_knowledge = cfg.fast_refresh_knowledge;
@@ -4451,10 +4858,13 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     if (cfg.deep_xray && !cfg.verify_mode) {
         eu4_xray::InitDeepXRay(eu4_base, cfg.xray_path, cfg.log_path, g_qpc_to_ms);
     }
+    if (cfg.startup_xray && !cfg.verify_mode) {
+        eu4_startup_xray::InitStartupXRay(eu4_base, cfg.startup_xray_path, cfg.log_path);
+    }
 
     auto hs = perf_hook::GetHookStats();
     char sbuf[256];
-    sprintf_s(sbuf, "Layer 0+1 Ready (v1.0.2): %zu Pure VTable hooks (0B .text) + %zu 5B Near hooks (%zu total .text bytes)!",
+    sprintf_s(sbuf, "Layer 0+1 Ready (v1.0.3): %zu Pure VTable hooks (0B .text) + %zu 5B Near hooks (%zu total .text bytes)!",
               hs.vtable_hooks, hs.inline_near5_hooks, hs.total_text_bytes_patched);
     LogLine(g_cfg.log_path, sbuf);
     return ok;
@@ -4462,8 +4872,10 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
 
 void ShutdownVarAccel(bool process_terminating) {
     WriteAccelSummary();
+    eu4_parser::ShutdownParserAccel();
     eu4_rk::ShutdownRkAccel();
     eu4_xray::ShutdownDeepXRay();
+    eu4_startup_xray::ShutdownStartupXRay(process_terminating);
     eu4_slab::ShutdownSlabAllocator();
     if (!process_terminating) {
         perf_hook::UninstallAllHooks();
