@@ -109,6 +109,11 @@ void InitPlugin(HMODULE hMod) {
             acfg.fast_event_triggers  = (GetPrivateProfileIntA("universal", "fast_event_triggers", 1, ini) != 0);
             acfg.fast_native_triggers = (GetPrivateProfileIntA("universal", "fast_native_triggers", 1, ini) != 0);
         } else {
+            // Layer 1B (Heavy Script / FlatTable / Mod-Batch / Trigger-JIT / mimalloc) — MT30 / heavy scripted_effects mods only.
+            // Proven via live same-bookmark A/B:
+            //   - FY2000 1568: Trigger-JIT without FlatTable adds 4.89MB I-cache bloat (+12.3% slower).
+            //   - WFJM 1405 & FY2000 1568: mimalloc yields 0.0% net gain (39.55s vs 39.56s) vs Windows LFH on standard mods.
+            // So UNIVERSAL_NATIVE stays strictly pure C++ algorithm fixes (0 VTable, 0 ntdll hooks, 0 JIT)!
             acfg.fast_variables       = enable_heavy_script;
             acfg.fast_save_load       = enable_heavy_script;
             acfg.bytecode_effects     = enable_heavy_script;
@@ -164,7 +169,8 @@ void InitPlugin(HMODULE hMod) {
         if (eu4_accel::InitVarAccel(eu4_base, acfg) && !is_verify) {
             mt_custom::MtCustomConfig mcfg{};
             if (use_custom) {
-                mcfg.enabled        = (GetPrivateProfileIntA("mt_custom", "enabled", 1, ini) != 0);
+                // mt_custom depends on FlatTable AST cache + CFlags mutator hooks (both gated on fast_variables).
+                mcfg.enabled        = acfg.fast_variables && (GetPrivateProfileIntA("mt_custom", "enabled", 1, ini) != 0);
                 mcfg.loop_prefilter = (GetPrivateProfileIntA("mt_custom", "loop_prefilter", 1, ini) != 0);
                 mcfg.formula_hooks  = (GetPrivateProfileIntA("mt_custom", "formula_hooks", 1, ini) != 0);
                 mcfg.verify_formula = (GetPrivateProfileIntA("mt_custom", "verify_formula", 0, ini) != 0);

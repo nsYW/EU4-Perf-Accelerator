@@ -200,6 +200,33 @@ enum EngineProbeId : uint32_t {
     EP_Daily_D91A10_War,
     EP_Daily_77FE10_ProvTBB1,
     EP_Daily_7802C0_ProvTBB2,
+    EP_SUB_START,
+    EP_Sub_0B0FA0_AIDaily = EP_SUB_START,
+    EP_Strat_184360_Obj,
+    EP_Obj_1855C0_Access,
+    EP_Obj_186AC0_ColSub,
+    EP_Obj_18AA50_Subj,
+    EP_Obj_189E70_Threat,
+    EP_Obj_18B370_Enemy,
+    EP_Obj_18C8F0_Friend,
+    EP_Obj_18DD00_Prot,
+    EP_Obj_1829B0_Dec,
+    EP_Obj_183420_Sub,
+    EP_King_0E4890_V58,
+    EP_King_13D4C0_FM,
+    EP_King_14ACC0_Tick,
+    EP_King_0D16F0_Adm,
+    EP_King_1B4180_Col,
+    EP_King_11DC00_Gen,
+    EP_King_152F20_Expl,
+    EP_King_14B6B0_Unit,
+    EP_King_162260_Sub,
+    EP_King_146EE0_Sub,
+    EP_King_150740_Sub,
+    EP_King_104680_Sub,
+    EP_King_15C2F0_Sub,
+    EP_P2_92ECE0_18,
+    EP_P2_932EA0_38,
     EP_COUNT
 };
 
@@ -237,6 +264,32 @@ const eu4::HookSpec kEngineSpecs[EP_COUNT] = {
     {"Daily_D91A10_War",       0xD91A10, 14, 5, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x56,0x57,0x41,0x56}},
     {"Daily_77FE10_ProvTBB1",  0x77FE10, 14, 5, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x20,0x55,0x57,0x41,0x54}},
     {"Daily_7802C0_ProvTBB2",  0x7802C0, 14, 5, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x20,0x55,0x57,0x41,0x54}},
+    {"Sub_0B0FA0_AIDaily",     0x00B0FA0, 18, 5, {0x40,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8D,0x6C,0x24,0xF8}},
+    {"Strat_184360_Obj",       0x0184360, 14, 5, {0x48,0x89,0x5C,0x24,0x20,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"Obj_1855C0_Access",      0x01855C0, 15, 5, {0x48,0x89,0x4C,0x24,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"Obj_186AC0_ColSub",      0x0186AC0, 15, 7, {0x48,0x8B,0xC4,0x48,0x89,0x48,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55}},
+    {"Obj_18AA50_Subj",        0x018AA50, 15, 5, {0x48,0x89,0x4C,0x24,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"Obj_189E70_Threat",      0x0189E70, 15, 7, {0x4C,0x8B,0xDC,0x49,0x89,0x4B,0x08,0x53,0x55,0x56,0x57,0x41,0x54,0x41,0x55}},
+    {"Obj_18B370_Enemy",       0x018B370, 15, 5, {0x48,0x89,0x4C,0x24,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"Obj_18C8F0_Friend",      0x018C8F0, 15, 5, {0x48,0x89,0x4C,0x24,0x08,0x53,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"Obj_18DD00_Prot",        0x018DD00, 16, 5, {0x40,0x53,0x56,0x41,0x54,0x41,0x55,0x41,0x56,0x48,0x81,0xEC,0x80,0x00,0x00,0x00}},
+    {"Obj_1829B0_Dec",         0x01829B0, 20, 5, {0x40,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x81,0xEC,0x38,0x02,0x00,0x00}},
+    {"Obj_183420_Sub",         0x0183420, 15, 7, {0x48,0x8B,0xC4,0x48,0x89,0x48,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55}},
+    {"King_0E4890_V58",        0x00E4890, 16, 5, {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0x01,0x48,0x8B,0xFA}},
+    {"King_13D4C0_FM",         0x013D4C0, 15, 7, {0x48,0x8B,0xC4,0x48,0x89,0x50,0x10,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55}},
+    {"King_14ACC0_Tick",       0x014ACC0, 15, 5, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48,0x89,0x7C,0x24,0x20}},
+    {"King_0D16F0_Adm",        0x00D16F0, 14, 5, {0x48,0x89,0x5C,0x24,0x08,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"King_1B4180_Col",        0x01B4180, 16, 5, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x7C,0x24,0x18,0x41,0x56,0x48,0x83,0xEC,0x20}},
+    {"King_11DC00_Gen",        0x011DC00, 15, 5, {0x48,0x89,0x5C,0x24,0x10,0x55,0x56,0x57,0x41,0x56,0x41,0x57,0x48,0x8B,0xEC}},
+    {"King_152F20_Expl",       0x0152F20, 14, 5, {0x48,0x89,0x54,0x24,0x10,0x48,0x89,0x4C,0x24,0x08,0x55,0x53,0x56,0x57}},
+    {"King_14B6B0_Unit",       0x014B6B0, 15, 5, {0x48,0x89,0x4C,0x24,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"King_162260_Sub",        0x0162260, 14, 5, {0x48,0x89,0x5C,0x24,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"King_146EE0_Sub",        0x0146EE0, 15, 7, {0x48,0x8B,0xC4,0x4C,0x89,0x40,0x18,0x48,0x89,0x50,0x10,0x48,0x89,0x48,0x08}},
+    {"King_150740_Sub",        0x0150740, 15, 5, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x48,0x89,0x74,0x24,0x20}},
+    {"King_104680_Sub",        0x0104680, 14, 5, {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0x41,0x28}},
+    {"King_15C2F0_Sub",        0x015C2F0, 18, 13, {0x48,0x83,0xEC,0x28,0x65,0x48,0x8B,0x04,0x25,0x58,0x00,0x00,0x00,0xBA,0x08,0x00,0x00,0x00}},
+    {"P2_92ECE0_#18",          0x092ECE0, 15, 5, {0x48,0x89,0x4C,0x24,0x08,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56}},
+    {"P2_932EA0_#38",          0x0932EA0, 16, 5, {0x40,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8B,0xEC}},
 };
 
 using Fn8 = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -251,15 +304,33 @@ struct ProbeStats {
 };
 ProbeStats g_ep_stats[EP_COUNT]{};
 
+std::atomic<uint64_t> g_cser_alive_calls{0};
+std::atomic<uint64_t> g_cser_alive_tsc{0};
+std::atomic<uint64_t> g_cser_dead_calls{0};
+std::atomic<uint64_t> g_cser_dead_tsc{0};
+
 template <uint32_t Id>
 uint64_t __fastcall DetourEngineProbe(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                       uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
+    int32_t cser_owned = -1;
+    if constexpr (Id == EP_Monthly_2F36C0_CtrySer) {
+        if (a1) cser_owned = *reinterpret_cast<const int32_t*>(a1 + 0x1344);
+    }
     uint64_t t0 = __rdtsc();
     uint64_t r = g_orig_ep[Id](a1, a2, a3, a4, a5, a6, a7, a8);
     uint64_t dt = __rdtsc() - t0;
     uint8_t ph = g_cur_phase.load(std::memory_order_relaxed);
     g_ep_stats[Id].calls[ph].fetch_add(1, std::memory_order_relaxed);
     g_ep_stats[Id].tsc[ph].fetch_add(dt, std::memory_order_relaxed);
+    if constexpr (Id == EP_Monthly_2F36C0_CtrySer) {
+        if (cser_owned > 0) {
+            g_cser_alive_calls.fetch_add(1, std::memory_order_relaxed);
+            g_cser_alive_tsc.fetch_add(dt, std::memory_order_relaxed);
+        } else {
+            g_cser_dead_calls.fetch_add(1, std::memory_order_relaxed);
+            g_cser_dead_tsc.fetch_add(dt, std::memory_order_relaxed);
+        }
+    }
     if constexpr (Id >= EP_CalcMod_93AE10_Clear && Id <= EP_Estate_2F2B00_Post) {
         uint8_t k = static_cast<uint8_t>(t_cm_kind);
         g_ep_stats[Id].cm_calls[k].fetch_add(1, std::memory_order_relaxed);
@@ -302,6 +373,32 @@ void* const kEpDetours[EP_COUNT] = {
     reinterpret_cast<void*>(&DetourEngineProbe<30>),
     reinterpret_cast<void*>(&DetourEngineProbe<31>),
     reinterpret_cast<void*>(&DetourEngineProbe<32>),
+    reinterpret_cast<void*>(&DetourEngineProbe<33>),
+    reinterpret_cast<void*>(&DetourEngineProbe<34>),
+    reinterpret_cast<void*>(&DetourEngineProbe<35>),
+    reinterpret_cast<void*>(&DetourEngineProbe<36>),
+    reinterpret_cast<void*>(&DetourEngineProbe<37>),
+    reinterpret_cast<void*>(&DetourEngineProbe<38>),
+    reinterpret_cast<void*>(&DetourEngineProbe<39>),
+    reinterpret_cast<void*>(&DetourEngineProbe<40>),
+    reinterpret_cast<void*>(&DetourEngineProbe<41>),
+    reinterpret_cast<void*>(&DetourEngineProbe<42>),
+    reinterpret_cast<void*>(&DetourEngineProbe<43>),
+    reinterpret_cast<void*>(&DetourEngineProbe<44>),
+    reinterpret_cast<void*>(&DetourEngineProbe<45>),
+    reinterpret_cast<void*>(&DetourEngineProbe<46>),
+    reinterpret_cast<void*>(&DetourEngineProbe<47>),
+    reinterpret_cast<void*>(&DetourEngineProbe<48>),
+    reinterpret_cast<void*>(&DetourEngineProbe<49>),
+    reinterpret_cast<void*>(&DetourEngineProbe<50>),
+    reinterpret_cast<void*>(&DetourEngineProbe<51>),
+    reinterpret_cast<void*>(&DetourEngineProbe<52>),
+    reinterpret_cast<void*>(&DetourEngineProbe<53>),
+    reinterpret_cast<void*>(&DetourEngineProbe<54>),
+    reinterpret_cast<void*>(&DetourEngineProbe<55>),
+    reinterpret_cast<void*>(&DetourEngineProbe<56>),
+    reinterpret_cast<void*>(&DetourEngineProbe<57>),
+    reinterpret_cast<void*>(&DetourEngineProbe<58>),
 };
 
 constexpr uintptr_t kIatHeapAllocRva = 0x1B66570;
@@ -429,7 +526,7 @@ bool InitDeepXRay(uintptr_t eu4_base, const char* report_path, const char* log_p
     g_startup_qpc0 = q0.QuadPart;
     g_startup_tsc0 = __rdtsc();
 
-    for (uint32_t i = 0; i < EP_COUNT; ++i) {
+    for (uint32_t i = 0; i < EP_SUB_START; ++i) {
         const auto& sp = kEngineSpecs[i];
         if (!perf_hook::CheckPrologue(eu4_base + sp.rva, sp.prologue, sp.len)) {
             char buf[160];
@@ -443,6 +540,12 @@ bool InitDeepXRay(uintptr_t eu4_base, const char* report_path, const char* log_p
     uint32_t installed = 0;
     for (uint32_t i = 0; i < EP_COUNT; ++i) {
         const auto& sp = kEngineSpecs[i];
+        if (i >= EP_SUB_START && !perf_hook::CheckPrologue(eu4_base + sp.rva, sp.prologue, sp.len)) {
+            char buf[160];
+            sprintf_s(buf, "[DeepXRay] Optional sub-probe %s already hooked or mismatched — skipped", sp.name);
+            AppendLog(buf);
+            continue;
+        }
         if (perf_hook::InstallHookNear5(sp.name, eu4_base + sp.rva, sp.prologue, sp.len, sp.near_len,
                                         kEpDetours[i], reinterpret_cast<void**>(&g_orig_ep[i]))) {
             ++installed;
@@ -749,7 +852,7 @@ void WriteDeepXRayReport() {
     fprintf(f, "\n=== 2. NATIVE C++ ENGINE SUB-FUNCTIONS BY PHASE (ms) ===\n");
     fprintf(f, "  %-24s %9s | %8s %8s %8s %8s %8s %8s | %10s\n",
             "Function", "TotalMs", "Startup", "Jan2", "Feb1", "Month1", "Month2", "Normal", "TotalCalls");
-    for (uint32_t i = 0; i < EP_COUNT; ++i) {
+    for (uint32_t i = 0; i < EP_SUB_START; ++i) {
         uint64_t tot_tsc = 0, tot_calls = 0;
         uint64_t ph_t[PHASE_COUNT];
         for (int p = 0; p < PHASE_COUNT; ++p) {
@@ -762,6 +865,38 @@ void WriteDeepXRayReport() {
                 TscToMs(ph_t[0]), TscToMs(ph_t[1]), TscToMs(ph_t[2]),
                 TscToMs(ph_t[3]), TscToMs(ph_t[4]), TscToMs(ph_t[5]),
                 static_cast<unsigned long long>(tot_calls));
+    }
+
+    fprintf(f, "\n=== 2B. MONTHLY_2F36C0 ALIVE vs DEAD COUNTRIES ===\n");
+    fprintf(f, "  Alive (owned>0):  %10llu calls | %9.2f ms\n",
+            static_cast<unsigned long long>(g_cser_alive_calls.load(std::memory_order_relaxed)),
+            TscToMs(g_cser_alive_tsc.load(std::memory_order_relaxed)));
+    fprintf(f, "  Dead  (owned==0): %10llu calls | %9.2f ms\n",
+            static_cast<unsigned long long>(g_cser_dead_calls.load(std::memory_order_relaxed)),
+            TscToMs(g_cser_dead_tsc.load(std::memory_order_relaxed)));
+
+    fprintf(f, "\n=== 2C. DEEP SUB-PROBES (Inside 2EE280 / 2F36C0 / 75B4B0 / 9F52E0, sorted by TotalMs) ===\n");
+    fprintf(f, "  %-24s %9s | %8s %8s %8s %8s %8s %8s | %10s\n",
+            "SubFunction", "TotalMs", "Startup", "Jan2", "Feb1", "Month1", "Month2", "Normal", "TotalCalls");
+    struct SubRow { uint32_t id; uint64_t tot_tsc; uint64_t tot_calls; uint64_t ph_t[PHASE_COUNT]; };
+    std::vector<SubRow> sub_rows;
+    sub_rows.reserve(EP_COUNT - EP_SUB_START);
+    for (uint32_t i = EP_SUB_START; i < EP_COUNT; ++i) {
+        SubRow sr{i, 0, 0, {}};
+        for (int p = 0; p < PHASE_COUNT; ++p) {
+            sr.ph_t[p] = g_ep_stats[i].tsc[p].load(std::memory_order_relaxed);
+            sr.tot_tsc += sr.ph_t[p];
+            sr.tot_calls += g_ep_stats[i].calls[p].load(std::memory_order_relaxed);
+        }
+        sub_rows.push_back(sr);
+    }
+    std::sort(sub_rows.begin(), sub_rows.end(), [](const SubRow& a, const SubRow& b) { return a.tot_tsc > b.tot_tsc; });
+    for (const auto& sr : sub_rows) {
+        fprintf(f, "  %-24s %9.2f | %8.2f %8.2f %8.2f %8.2f %8.2f %8.2f | %10llu\n",
+                kEngineSpecs[sr.id].name, TscToMs(sr.tot_tsc),
+                TscToMs(sr.ph_t[0]), TscToMs(sr.ph_t[1]), TscToMs(sr.ph_t[2]),
+                TscToMs(sr.ph_t[3]), TscToMs(sr.ph_t[4]), TscToMs(sr.ph_t[5]),
+                static_cast<unsigned long long>(sr.tot_calls));
     }
 
     fprintf(f, "\n=== 3. COUNTRYCALCMOD 555us vs 36us FORENSIC BREAKDOWN ===\n");

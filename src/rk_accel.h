@@ -17,6 +17,8 @@ struct RkStats {
     bool     rk_outer_active;
     bool     truce_active;
     bool     rel_noop_active;
+    bool     n3_loop2_active;
+    bool     n4_cm_clear_active;
     bool     ai_pv_active;
     bool     verify_mode;
     uint64_t rk_calls;
@@ -26,6 +28,10 @@ struct RkStats {
     uint64_t relig_rebuilds;
     uint64_t verified_pairs;
     uint64_t verify_mismatches;
+    uint64_t n3_verified;
+    uint64_t n3_mismatches;
+    uint64_t n4_verified;
+    uint64_t n4_mismatches;
     uint32_t static_provs;
     uint32_t static_valid_land;
     uint32_t static_rev_edges;

@@ -176,6 +176,19 @@ constexpr uintptr_t RVA_RK_InnerLoopEnd       = 0x941FD7;
 constexpr uintptr_t RVA_RK_InnerLoopEndNext   = 0x941FDC;
 constexpr uintptr_t RVA_AI_HarmLoopStart      = 0x188C3B;
 constexpr uintptr_t RVA_AI_HarmLoopEnd        = 0x188CA8;
+constexpr uintptr_t RVA_RelLoop2_Start        = 0x2F40E0;
+constexpr uintptr_t RVA_RelLoop2_Resume       = 0x2F40E5;
+constexpr uintptr_t RVA_RelLoop2_Exit         = 0x2F4217;
+constexpr uintptr_t RVA_Fn_RelLoop2_A67550    = 0xA67550;
+constexpr uintptr_t RVA_Fn_RelLoop2_A70000    = 0xA70000;
+constexpr uintptr_t RVA_CalcMod_Clear1_Start  = 0x327F7F;
+constexpr uintptr_t RVA_CalcMod_Clear1_Resume = 0x327F86;
+constexpr uintptr_t RVA_CalcMod_Clear1_Skip   = 0x327F9B;
+constexpr uintptr_t RVA_CalcMod_Clear2_Start  = 0x93D146;
+constexpr uintptr_t RVA_CalcMod_Clear2_Resume = 0x93D14D;
+constexpr uintptr_t RVA_CalcMod_Clear2_Skip   = 0x93D160;
+constexpr uintptr_t RVA_Fn_CalcMod_Dtor93AE10 = 0x93AE10;
+constexpr uintptr_t RVA_Fn_CalcMod_Ctor939EF0 = 0x939EF0;
 
 constexpr HookSpec kHookRefreshKnowledge = {
     "RefreshKnowledge", 0x93FE30, 14, 5,
@@ -224,6 +237,26 @@ constexpr HookSpec kHookProvSetReligion2 = {
 constexpr HookSpec kHookProvSetReligion3 = {
     "ProvSetRelig3", 0xA0C6D0, 15, 5,
     {0x44, 0x88, 0x4C, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08}
+};
+constexpr HookSpec kHookProvAddCore = {
+    "ProvAddCore", 0xA05770, 15, 5,
+    {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54}
+};
+constexpr HookSpec kHookProvRemCore = {
+    "ProvRemCore", 0xA062D0, 15, 5,
+    {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x10}
+};
+constexpr HookSpec kHookProvXferClaim = {
+    "ProvXferClaim", 0xA067D0, 13, 5,
+    {0x4C, 0x89, 0x44, 0x24, 0x18, 0x53, 0x55, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20}
+};
+constexpr HookSpec kHookProvAddClaim = {
+    "ProvAddClaim", 0xA069C0, 15, 5,
+    {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54}
+};
+constexpr HookSpec kHookProvRemClaim = {
+    "ProvRemClaim", 0xA06E50, 15, 5,
+    {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x10}
 };
 
 constexpr uintptr_t kCompoundEffFnRva = 0x5ED800;

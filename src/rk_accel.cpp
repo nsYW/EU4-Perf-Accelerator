@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace eu4_rk {
@@ -32,6 +33,8 @@ bool g_rk_installed = false;
 bool g_rk_outer_installed = false;
 bool g_truce_installed = false;
 bool g_rel_noop_installed = false;
+bool g_n3_loop2_installed = false;
+bool g_n4_cm_clear_installed = false;
 bool g_ai_pv_installed = false;
 bool g_harm_stub_installed = false;
 
@@ -41,6 +44,8 @@ using FnSameContOrDist   = bool(__fastcall*)(void* prov, void* cap_prov, uint8_t
 using FnGetTordesillas   = void*(__fastcall*)(void* relig_opt);
 using FnBoolPtr1         = bool(__fastcall*)(void* obj);
 using FnPtr1             = void*(__fastcall*)(void* obj);
+using FnVoidPtr1         = void(__fastcall*)(void* obj);
+using FnVoidPtr2         = void(__fastcall*)(void* obj, void* arg2);
 using FnCheckDlc         = bool(__fastcall*)(const uint8_t* dlc_byte);
 using FnAiCalcProvVal    = void(__fastcall*)(void* ai);
 using FnAiCalcOne        = int32_t(__fastcall*)(void* ai, void* prov);
@@ -76,6 +81,11 @@ FnPtr1             g_fn_harm_7b30d0 = nullptr;
 FnBoolPtr1         g_fn_ctry_40a790 = nullptr;
 FnBoolPtr1         g_fn_ai_099e40 = nullptr;
 FnCheckDlc         g_fn_check_dlc = nullptr;
+FnVoidPtr1         g_fn_rel_update_truce = nullptr;
+FnVoidPtr1         g_fn_rel_a67550 = nullptr;
+FnPtr1             g_fn_rel_a70000 = nullptr;
+FnVoidPtr1         g_fn_cm_dtor = nullptr;
+FnVoidPtr2         g_fn_cm_ctor = nullptr;
 
 uint64_t g_rk_calls = 0;
 uint64_t g_rk_fast_prepared = 0;
@@ -85,6 +95,12 @@ uint64_t g_relig_rebuilds = 0;
 uint64_t g_verified_pairs = 0;
 uint64_t g_verify_mismatches = 0;
 uint32_t g_mismatch_logged = 0;
+uint64_t g_n3_verified = 0;
+uint64_t g_n3_mismatches = 0;
+uint32_t g_n3_mismatch_logged = 0;
+std::atomic<uint64_t> g_n4_verified{0};
+std::atomic<uint64_t> g_n4_mismatches{0};
+std::atomic<uint32_t> g_n4_mismatch_logged{0};
 int64_t  g_rk_total_qpc = 0;
 int64_t  g_rk_prep_qpc = 0;
 double   g_rk_qpc_to_ms = 0.0;
@@ -127,6 +143,12 @@ uint32_t g_ov_seen_epoch[kMaxCids]{};
 int16_t  g_ov_top_cid[kMaxCids]{};
 
 std::atomic<bool> g_relig_dirty{true};
+std::atomic<bool> g_cc_dirty{true};
+uint64_t g_cc_last_relig_gen = ~0ULL;
+int32_t  g_cc_last_ctry_cnt = 0;
+std::vector<uint32_t> g_core_off, g_claim_off, g_core_cnt, g_claim_cnt;
+std::vector<int16_t>  g_core_dst, g_claim_dst;
+std::vector<std::pair<int16_t, int16_t>> g_core_pairs, g_claim_pairs;
 ReligMask g_ctry_relig_mask[kMaxCids]{};
 int32_t   g_ctry_owned_cnt[kMaxCids]{};
 uintptr_t g_relig_groups[kMaxReligGroups]{};
@@ -329,7 +351,7 @@ bool EnsureStaticMap(uintptr_t gs) {
     g_static_built = true;
 
     char buf[240];
-    sprintf_s(buf, "[NativeAlgo v1.0.1] Static map built: %d provs (%zu valid land, max_pid=%d), %zu rev-edges, %u colonial provs",
+    sprintf_s(buf, "[NativeAlgo v1.0.2] Static map built: %d provs (%zu valid land, max_pid=%d), %zu rev-edges, %u colonial provs",
               pv_cnt, g_valid_land_idx.size(), g_max_pid - 1, g_rev_adj_dst.size(), g_total_col_provs);
     AppendLog(buf);
     return true;
@@ -385,6 +407,84 @@ bool EnsureReligIndex(uintptr_t gs, uintptr_t ctry_arr, int32_t ctry_cnt) {
     g_relig_dirty.store(false, std::memory_order_release);
     ++g_relig_rebuilds;
     return !g_relig_overflow;
+}
+
+// Ground-truth reverse CSR index built directly from CProvince+0x490 (cores) and CProvince+0x4C0 (claims).
+// Immune to Paradox's own CCountry+0x1378/+0x1390 reverse-list desyncs (e.g. annexation/tag-change/permanent claims).
+void EnsureCoreClaimIndex(uintptr_t gs, uintptr_t ctry_arr, int32_t ctry_cnt) {
+    if (!g_cc_dirty.load(std::memory_order_acquire) &&
+        g_cc_last_relig_gen == g_relig_rebuilds &&
+        ctry_cnt <= g_cc_last_ctry_cnt) {
+        return;
+    }
+    uintptr_t prov_base = *reinterpret_cast<const uintptr_t*>(gs + eu4::OFF_GameState_Provinces);
+    if (!prov_base || !ctry_arr || ctry_cnt <= 0 || ctry_cnt > static_cast<int32_t>(kMaxCids)) return;
+
+    auto* countries = reinterpret_cast<const uintptr_t*>(ctry_arr);
+    g_core_pairs.clear();
+    g_claim_pairs.clear();
+    g_core_cnt.assign(static_cast<size_t>(ctry_cnt), 0);
+    g_claim_cnt.assign(static_cast<size_t>(ctry_cnt), 0);
+
+    for (int32_t ocid = 0; ocid < ctry_cnt; ++ocid) {
+        uintptr_t c = countries[ocid];
+        if (!c) continue;
+        auto* pids = *reinterpret_cast<const int32_t* const*>(c + 0x1338);
+        int32_t n = *reinterpret_cast<const int32_t*>(c + 0x1344);
+        if (!pids || n <= 0) continue;
+
+        for (int32_t k = 0; k < n; ++k) {
+            int32_t pid = pids[k];
+            if (pid <= 0 || pid >= g_max_pid) continue;
+            uintptr_t prov = prov_base + static_cast<size_t>(pid) * eu4::OFF_Province_Stride;
+
+            auto* cbeg = *reinterpret_cast<const uint64_t* const*>(prov + 0x490);
+            auto* cend = *reinterpret_cast<const uint64_t* const*>(prov + 0x498);
+            for (auto* p = cbeg; p < cend; ++p) {
+                int16_t ccid = static_cast<int16_t>(*p >> 32);
+                if (ccid >= 0 && ccid < ctry_cnt && ccid != ocid) {
+                    g_core_pairs.push_back({ccid, static_cast<int16_t>(ocid)});
+                    ++g_core_cnt[static_cast<size_t>(ccid)];
+                }
+            }
+
+            for (uintptr_t cl = *reinterpret_cast<const uintptr_t*>(prov + 0x4C0);
+                 cl != 0;
+                 cl = *reinterpret_cast<const uintptr_t*>(cl + 0x10)) {
+                int16_t cl_cid = static_cast<int16_t>((*reinterpret_cast<const uint64_t*>(cl)) >> 32);
+                if (cl_cid >= 0 && cl_cid < ctry_cnt && cl_cid != ocid) {
+                    g_claim_pairs.push_back({cl_cid, static_cast<int16_t>(ocid)});
+                    ++g_claim_cnt[static_cast<size_t>(cl_cid)];
+                }
+            }
+        }
+    }
+
+    g_core_off.assign(static_cast<size_t>(ctry_cnt) + 1, 0);
+    g_claim_off.assign(static_cast<size_t>(ctry_cnt) + 1, 0);
+    for (int32_t id = 0; id < ctry_cnt; ++id) {
+        g_core_off[static_cast<size_t>(id) + 1]  = g_core_off[static_cast<size_t>(id)]  + g_core_cnt[static_cast<size_t>(id)];
+        g_claim_off[static_cast<size_t>(id) + 1] = g_claim_off[static_cast<size_t>(id)] + g_claim_cnt[static_cast<size_t>(id)];
+    }
+
+    g_core_dst.resize(g_core_off[static_cast<size_t>(ctry_cnt)]);
+    g_claim_dst.resize(g_claim_off[static_cast<size_t>(ctry_cnt)]);
+
+    // Fill CSR using g_core_cnt / g_claim_cnt as write cursors.
+    for (int32_t id = 0; id < ctry_cnt; ++id) {
+        g_core_cnt[static_cast<size_t>(id)]  = g_core_off[static_cast<size_t>(id)];
+        g_claim_cnt[static_cast<size_t>(id)] = g_claim_off[static_cast<size_t>(id)];
+    }
+    for (const auto& pr : g_core_pairs) {
+        g_core_dst[g_core_cnt[static_cast<size_t>(pr.first)]++] = pr.second;
+    }
+    for (const auto& pr : g_claim_pairs) {
+        g_claim_dst[g_claim_cnt[static_cast<size_t>(pr.first)]++] = pr.second;
+    }
+
+    g_cc_last_relig_gen = g_relig_rebuilds;
+    g_cc_last_ctry_cnt = ctry_cnt;
+    g_cc_dirty.store(false, std::memory_order_release);
 }
 
 inline bool SubjectTypeHasFlag121(uintptr_t subj) {
@@ -543,6 +643,7 @@ bool PrepareRkBits(uintptr_t self_c) {
                 }
                 g_ctry_relig_mask[cid] = mask;
                 g_ctry_owned_cnt[cid]  = owned_n;
+                g_cc_dirty.store(true, std::memory_order_relaxed);
                 if (g_relig_overflow) {
                     LogRkFallbackOnce("loop_relig_ovf", ctry_cnt, active_cnt, this_cid, src_cnt);
                     return false;
@@ -565,47 +666,17 @@ bool PrepareRkBits(uintptr_t self_c) {
         }
     }
 
-    for (uintptr_t node = *reinterpret_cast<const uintptr_t*>(self_c + 0x1378);
-         node != 0;
-         node = *reinterpret_cast<const uintptr_t*>(node + 0x10)) {
-        int32_t pid = *reinterpret_cast<const int32_t*>(node);
-        if (pid <= 0 || pid >= g_max_pid) continue;
-        uintptr_t prov = prov_base + static_cast<size_t>(pid) * eu4::OFF_Province_Stride;
-        uint64_t owner_tag = *reinterpret_cast<const uint64_t*>(prov + 0x468);
-        int16_t ocid = static_cast<int16_t>(owner_tag >> 32);
-        if (ocid <= 0 || ocid >= ctry_cnt || ocid == this_cid) continue;
-        if ((g_rk_bits[ocid] & 0x08) != 0) continue;
-        uintptr_t other = countries[ocid];
-        if (!other || *reinterpret_cast<const int32_t*>(other + 0x1344) <= 0) continue;
-        auto* cbeg = *reinterpret_cast<const uint64_t* const*>(prov + 0x490);
-        auto* cend = *reinterpret_cast<const uint64_t* const*>(prov + 0x498);
-        for (auto* p = cbeg; p < cend; ++p) {
-            if (static_cast<int16_t>(*p >> 32) == this_cid) {
-                g_rk_bits[ocid] |= 0x08;
-                break;
-            }
+    EnsureCoreClaimIndex(gs, ctry_arr_ptr, ctry_cnt);
+    if (static_cast<size_t>(this_cid) + 1 < g_core_off.size()) {
+        for (uint32_t i = g_core_off[static_cast<size_t>(this_cid)];
+             i < g_core_off[static_cast<size_t>(this_cid) + 1]; ++i) {
+            g_rk_bits[g_core_dst[i]] |= 0x08;
         }
     }
-
-    for (uintptr_t node = *reinterpret_cast<const uintptr_t*>(self_c + 0x1390);
-         node != 0;
-         node = *reinterpret_cast<const uintptr_t*>(node + 0x10)) {
-        int32_t pid = *reinterpret_cast<const int32_t*>(node);
-        if (pid <= 0 || pid >= g_max_pid) continue;
-        uintptr_t prov = prov_base + static_cast<size_t>(pid) * eu4::OFF_Province_Stride;
-        uint64_t owner_tag = *reinterpret_cast<const uint64_t*>(prov + 0x468);
-        int16_t ocid = static_cast<int16_t>(owner_tag >> 32);
-        if (ocid <= 0 || ocid >= ctry_cnt || ocid == this_cid) continue;
-        if ((g_rk_bits[ocid] & 0x04) != 0) continue;
-        uintptr_t other = countries[ocid];
-        if (!other || *reinterpret_cast<const int32_t*>(other + 0x1344) <= 0) continue;
-        for (uintptr_t cl = *reinterpret_cast<const uintptr_t*>(prov + 0x4C0);
-             cl != 0;
-             cl = *reinterpret_cast<const uintptr_t*>(cl + 0x10)) {
-            if (static_cast<int16_t>((*reinterpret_cast<const uint64_t*>(cl)) >> 32) == this_cid) {
-                g_rk_bits[ocid] |= 0x04;
-                break;
-            }
+    if (static_cast<size_t>(this_cid) + 1 < g_claim_off.size()) {
+        for (uint32_t i = g_claim_off[static_cast<size_t>(this_cid)];
+             i < g_claim_off[static_cast<size_t>(this_cid) + 1]; ++i) {
+            g_rk_bits[g_claim_dst[i]] |= 0x04;
         }
     }
 
@@ -1058,14 +1129,15 @@ struct StubEmit {
 };
 
 // ABI-invariant tail-jump dirty stub: preserves all registers, XMMs, RFLAGS, and stack args.
-void* EmitDirtyFlagTailStub(uintptr_t target_addr, const unsigned char* orig_bytes, size_t near_len) {
-    static_assert(sizeof(g_relig_dirty) == 1, "g_relig_dirty must be 1 byte");
+void* EmitDirtyFlagTailStub(uintptr_t target_addr, const unsigned char* orig_bytes, size_t near_len,
+                            std::atomic<bool>* dirty_flag) {
+    static_assert(sizeof(std::atomic<bool>) == 1, "dirty_flag must be 1 byte");
     auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(48));
     if (!buf) return nullptr;
     StubEmit e{buf, 0};
 
     e.b(0x50);
-    e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(&g_relig_dirty));
+    e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(dirty_flag));
     e.b(0xC6); e.b(0x00); e.b(0x01);
     e.b(0x58);
     for (size_t i = 0; i < near_len; ++i) e.b(orig_bytes[i]);
@@ -1075,8 +1147,9 @@ void* EmitDirtyFlagTailStub(uintptr_t target_addr, const unsigned char* orig_byt
     return buf;
 }
 
-bool InstallDirtyMutatorHook(uintptr_t eu4_base, const eu4::HookSpec& spec) {
-    void* stub = EmitDirtyFlagTailStub(eu4_base + spec.rva, spec.prologue, spec.near_len);
+bool InstallDirtyMutatorHook(uintptr_t eu4_base, const eu4::HookSpec& spec,
+                             std::atomic<bool>* dirty_flag = &g_relig_dirty) {
+    void* stub = EmitDirtyFlagTailStub(eu4_base + spec.rva, spec.prologue, spec.near_len, dirty_flag);
     if (!stub) return false;
     return perf_hook::InstallRawNear5Jump(spec.name, eu4_base + spec.rva, spec.prologue, spec.near_len, stub);
 }
@@ -1399,6 +1472,435 @@ void* EmitHarmReligStub(uintptr_t eu4_base) {
     return buf;
 }
 
+// N3: Monthly_2F36C0_CtrySer Relation Loop 2 tight-scan fast-skip at 0x2F40E0.
+// Skips any relation i where UpdateTruce (0xA675B0), Decay (0xA67550), and GetList (0xA70000)
+// are provably 100% mathematical no-ops, eliminating ~200M/yr redundant function calls.
+void __fastcall VerifyRelLoop2Cb(uintptr_t ctry, int32_t idx, uintptr_t gs) {
+    if (!ctry || !gs || idx < 0) return;
+    uintptr_t rel_arr = *reinterpret_cast<const uintptr_t*>(ctry + 0x1510);
+    uintptr_t rel_end = *reinterpret_cast<const uintptr_t*>(ctry + 0x1518);
+    if (!rel_arr || rel_end <= rel_arr) return;
+    uintptr_t rel = rel_arr + static_cast<size_t>(idx) * 72ULL;
+    if (rel >= rel_end) return;
+
+    int32_t start_date = *reinterpret_cast<const int32_t*>(gs + 0x1DD4);
+    int32_t cur_date   = *reinterpret_cast<const int32_t*>(gs + 0x1DD0);
+
+    bool c1_noop = ((*reinterpret_cast<const uint8_t*>(rel + 0x45) & 0x01u) == 0);
+    if (c1_noop) {
+        int32_t td = *reinterpret_cast<const int32_t*>(rel + 0x34);
+        c1_noop = (td <= start_date || td > cur_date);
+    }
+    bool c2_noop = ((*reinterpret_cast<const uint8_t*>(rel + 0x46) & 0x08u) != 0) ||
+                   (*reinterpret_cast<const int16_t*>(rel + 0x18) <= 0);
+    bool c3_noop = false;
+    uintptr_t mp = *reinterpret_cast<const uintptr_t*>(rel + 0x00);
+    if (mp) {
+        int16_t ocid = *reinterpret_cast<const int16_t*>(rel + 0x14);
+        bool arr_ok = true;
+        if (ocid >= 0 && ocid < *reinterpret_cast<const int32_t*>(mp + 0x314)) {
+            uintptr_t arr = *reinterpret_cast<const uintptr_t*>(mp + 0x308);
+            if (!arr || *reinterpret_cast<const int32_t*>(arr + static_cast<size_t>(ocid) * 24ULL + 0x14) > 0) {
+                arr_ok = false;
+            }
+        }
+        if (arr_ok && *reinterpret_cast<const int32_t*>(mp + 0x32C) <= 0) {
+            c3_noop = true;
+        }
+    }
+
+    if (!(c1_noop && c2_noop && c3_noop)) return;
+
+    uint8_t snap[72];
+    memcpy(snap, reinterpret_cast<const void*>(rel), 72);
+    if (g_fn_rel_update_truce) g_fn_rel_update_truce(reinterpret_cast<void*>(rel));
+    if (g_fn_rel_a67550) g_fn_rel_a67550(reinterpret_cast<void*>(rel));
+    void* lst = g_fn_rel_a70000 ? g_fn_rel_a70000(reinterpret_cast<void*>(rel)) : nullptr;
+    int32_t lsz = lst ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(lst) + 0x14) : 1;
+
+    ++g_n3_verified;
+    if (memcmp(snap, reinterpret_cast<const void*>(rel), 72) != 0 || lsz > 0) {
+        ++g_n3_mismatches;
+        if (g_n3_mismatch_logged < 16) {
+            ++g_n3_mismatch_logged;
+            char buf[200];
+            sprintf_s(buf, "[N3_VERIFY MISMATCH #%u] idx=%d lsz=%d mem_changed=%d",
+                      g_n3_mismatch_logged, idx, lsz,
+                      memcmp(snap, reinterpret_cast<const void*>(rel), 72) != 0 ? 1 : 0);
+            AppendLog(buf);
+        }
+    }
+}
+
+void* EmitRelLoop2FastStub(uintptr_t eu4_base) {
+    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(256));
+    if (!buf) return nullptr;
+    StubEmit e{buf, 0};
+    std::vector<size_t> slow_patches;
+
+    // r8 = [r12 + 0x1510] (rel_arr); rax = [r12 + 0x1518] (rel_end)
+    e.b(0x4D); e.b(0x8B); e.b(0x84); e.b(0x24); e.u32(0x1510);
+    e.b(0x4D); e.b(0x85); e.b(0xC0);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x84));
+    e.b(0x49); e.b(0x8B); e.b(0x84); e.b(0x24); e.u32(0x1518);
+    e.b(0x4C); e.b(0x39); e.b(0xC0);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x86));
+
+    // r9 = [rbp - 0x70] (gs); r10d = start_date; r11d = cur_date
+    e.b(0x4C); e.b(0x8B); e.b(0x4D); e.b(0x90);
+    e.b(0x4D); e.b(0x85); e.b(0xC9);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x84));
+    e.b(0x45); e.b(0x8B); e.b(0x91); e.u32(0x1DD4);
+    e.b(0x45); e.b(0x8B); e.b(0x99); e.u32(0x1DD0);
+
+    // rcx = r8 + rsi * 72
+    e.b(0x89); e.b(0xF2);
+    e.b(0x48); e.b(0x8D); e.b(0x14); e.b(0xD2);
+    e.b(0x49); e.b(0x8D); e.b(0x0C); e.b(0xD0);
+    e.b(0x48); e.b(0x39); e.b(0xC1);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x83));
+
+    size_t loop_top = e.n;
+
+    // Check 1 (UpdateTruce 0xA675B0)
+    e.b(0xF6); e.b(0x41); e.b(0x45); e.b(0x01);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x85));
+    e.b(0x8B); e.b(0x51); e.b(0x34);
+    e.b(0x44); e.b(0x39); e.b(0xD2);
+    size_t jle_c2 = e.n; e.b(0x7E); e.b(0x00);
+    e.b(0x44); e.b(0x39); e.b(0xDA);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x8E));
+
+    // Check 2 (Decay 0xA67550)
+    size_t c2_off = e.n;
+    buf[jle_c2 + 1] = static_cast<uint8_t>(c2_off - (jle_c2 + 2));
+    e.b(0xF6); e.b(0x41); e.b(0x46); e.b(0x08);
+    size_t jnz_c3 = e.n; e.b(0x75); e.b(0x00);
+    e.b(0x66); e.b(0x83); e.b(0x79); e.b(0x18); e.b(0x00);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x8F));
+
+    // Check 3 (GetList 0xA70000 -> size <= 0)
+    size_t c3_off = e.n;
+    buf[jnz_c3 + 1] = static_cast<uint8_t>(c3_off - (jnz_c3 + 2));
+    e.b(0x48); e.b(0x8B); e.b(0x11);
+    e.b(0x48); e.b(0x85); e.b(0xD2);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x84));
+    e.b(0x4C); e.b(0x0F); e.b(0xBF); e.b(0x69); e.b(0x14);
+    e.b(0x45); e.b(0x85); e.b(0xED);
+    size_t js_emp = e.n; e.b(0x78); e.b(0x00);
+    e.b(0x44); e.b(0x3B); e.b(0xAA); e.u32(0x314);
+    size_t jge_emp = e.n; e.b(0x7D); e.b(0x00);
+    e.b(0x4C); e.b(0x8B); e.b(0xBA); e.u32(0x308);
+    e.b(0x4D); e.b(0x85); e.b(0xFF);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x84));
+    e.b(0x4F); e.b(0x8D); e.b(0x6C); e.b(0x6D); e.b(0x00);
+    e.b(0x43); e.b(0x83); e.b(0x7C); e.b(0xEF); e.b(0x14); e.b(0x00);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x8F));
+
+    size_t emp_off = e.n;
+    buf[js_emp  + 1] = static_cast<uint8_t>(emp_off - (js_emp  + 2));
+    buf[jge_emp + 1] = static_cast<uint8_t>(emp_off - (jge_emp + 2));
+    e.b(0x83); e.b(0xBA); e.u32(0x32C); e.b(0x00);
+    slow_patches.push_back(e.jcc_rel32_placeholder(0x8F));
+
+    // Trivial relation: advance rcx += 72, esi++
+    e.b(0x48); e.b(0x83); e.b(0xC1); e.b(0x48);
+    e.b(0xFF); e.b(0xC6);
+    e.b(0x48); e.b(0x39); e.b(0xC1);
+    // jb loop_top (0F 82 rel32)
+    e.b(0x0F); e.b(0x82);
+    int32_t back_rel = static_cast<int32_t>(static_cast<intptr_t>(loop_top) - static_cast<intptr_t>(e.n + 4));
+    e.i32(back_rel);
+
+    // Entire remaining loop finished! Update [rbp+0x278] and exit cleanly to 0x2F4217.
+    e.b(0x89); e.b(0xB5); e.u32(0x278);
+    e.jmp_rel32(eu4_base + eu4::RVA_RelLoop2_Exit);
+
+    // Hit non-trivial relation (or fallback): sync [rbp+0x278], run original 5B, resume at 0x2F40E5.
+    size_t slow_off = e.n;
+    for (size_t pos : slow_patches) e.patch_rel32(pos, slow_off);
+    e.b(0x89); e.b(0xB5); e.u32(0x278);
+    e.b(0x44); e.b(0x8B); e.b(0xEE);
+    e.b(0x8B); e.b(0xD6);
+    e.jmp_rel32(eu4_base + eu4::RVA_RelLoop2_Resume);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
+    return buf;
+}
+
+void* EmitRelLoop2VerifyStub(uintptr_t eu4_base) {
+    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(128));
+    if (!buf) return nullptr;
+    StubEmit e{buf, 0};
+
+    // Save 7 volatile regs (56B) + sub rsp, 0x28 (40B) = 96B (16B aligned).
+    e.b(0x50); e.b(0x51); e.b(0x52);
+    e.b(0x41); e.b(0x50); e.b(0x41); e.b(0x51); e.b(0x41); e.b(0x52); e.b(0x41); e.b(0x53);
+    e.b(0x48); e.b(0x83); e.b(0xEC); e.b(0x28);
+
+    e.b(0x4C); e.b(0x89); e.b(0xE1);             // mov rcx, r12
+    e.b(0x89); e.b(0xF2);                        // mov edx, esi
+    e.b(0x4C); e.b(0x8B); e.b(0x45); e.b(0x90);  // mov r8, [rbp - 0x70]
+    e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(&VerifyRelLoop2Cb));
+    e.b(0xFF); e.b(0xD0);
+
+    e.b(0x48); e.b(0x83); e.b(0xC4); e.b(0x28);
+    e.b(0x41); e.b(0x5B); e.b(0x41); e.b(0x5A); e.b(0x41); e.b(0x59); e.b(0x41); e.b(0x58);
+    e.b(0x5A); e.b(0x59); e.b(0x58);
+
+    e.b(0x44); e.b(0x8B); e.b(0xEE);
+    e.b(0x8B); e.b(0xD6);
+    e.jmp_rel32(eu4_base + eu4::RVA_RelLoop2_Resume);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
+    return buf;
+}
+
+// N4: CountryCalcMod (0x327DC0) & CalcMod_93D130_Pass2 (0x93D130) redundant
+// ~CCountryModifiers() + CCountryModifiers(m_pCountry) skip.
+// When m_eState ([obj+0]) == 0 and m_pCountry ([obj+0x6DF0]) == [cache+0],
+// the 28,152-byte object is already freshly constructed & untouched.
+void __fastcall VerifyCalcModN4Cb(uintptr_t cache, int32_t site_id) {
+    if (!cache || !g_fn_cm_dtor || !g_fn_cm_ctor) return;
+    uintptr_t obj = cache + 8;
+    uintptr_t m_pCountry = *reinterpret_cast<const uintptr_t*>(cache);
+
+    bool can_skip = (*reinterpret_cast<const uint32_t*>(obj) == 0) &&
+                    (*reinterpret_cast<const uintptr_t*>(obj + 0x6DF0) == m_pCountry) &&
+                    (*reinterpret_cast<const uintptr_t*>(obj + 0x40) == 0);
+    if (!can_skip) {
+        g_fn_cm_dtor(reinterpret_cast<void*>(obj));
+        g_fn_cm_ctor(reinterpret_cast<void*>(obj), reinterpret_cast<void*>(m_pCountry));
+        return;
+    }
+
+    constexpr size_t kObjSize = 0x6DF8;
+    constexpr size_t kArrPtrOff = 0x60;  // obj + 8 + 0x58 (CModifier dynamic array ptr)
+    constexpr size_t kArrCntOff = 0x6C;  // obj + 8 + 0x64 (CModifier array size = 0x287)
+    constexpr uint32_t kExpectedArrCnt = 0x287;
+
+    // All 32 MSVC std::string fields constructed by CCountryModifiers::CCountryModifiers (0x939EF0):
+    // 10 CTimedModifier sub-objects (each has localized name at +0x18 and key at +0x158)
+    // + 3 CModifier at 0x2488 (stride 0xC0, name at +0x18) + 9 CModifier at 0x2848 (stride 0xC0, name at +0x18).
+    static constexpr size_t kStrOffs[] = {
+        0x0908 + 0x18, 0x0908 + 0x158,
+        0x0A80 + 0x18, 0x0A80 + 0x158,
+        0x0BF8 + 0x18, 0x0BF8 + 0x158,
+        0x0D70 + 0x18, 0x0D70 + 0x158,
+        0x0EE8 + 0x18, 0x0EE8 + 0x158,
+        0x1298 + 0x18, 0x1298 + 0x158,
+        0x1E90 + 0x18, 0x1E90 + 0x158,
+        0x3508 + 0x18, 0x3508 + 0x158,
+        0x3680 + 0x18, 0x3680 + 0x158,
+        0x49D0 + 0x18, 0x49D0 + 0x158,
+        0x2488 + 0x000 + 0x18, 0x2488 + 0x0C0 + 0x18, 0x2488 + 0x180 + 0x18,
+        0x2848 + 0x000 + 0x18, 0x2848 + 0x0C0 + 0x18, 0x2848 + 0x180 + 0x18,
+        0x2848 + 0x240 + 0x18, 0x2848 + 0x300 + 0x18, 0x2848 + 0x3C0 + 0x18,
+        0x2848 + 0x480 + 0x18, 0x2848 + 0x540 + 0x18, 0x2848 + 0x600 + 0x18,
+    };
+    constexpr size_t kNumStrs = sizeof(kStrOffs) / sizeof(kStrOffs[0]);
+
+    thread_local std::vector<uint8_t> snap(kObjSize);
+    thread_local std::vector<uint64_t> pre_arr(kExpectedArrCnt);
+    thread_local std::vector<std::string> pre_strs(kNumStrs);
+    thread_local std::vector<uint8_t> pre_is_heap(kNumStrs);
+
+    memcpy(snap.data(), reinterpret_cast<const void*>(obj), kObjSize);
+    uintptr_t pre_ptr = *reinterpret_cast<const uintptr_t*>(obj + kArrPtrOff);
+    uint32_t  pre_cnt = *reinterpret_cast<const uint32_t*>(obj + kArrCntOff);
+    bool has_pre_arr = (pre_ptr != 0 && pre_cnt == kExpectedArrCnt);
+    if (has_pre_arr) {
+        memcpy(pre_arr.data(), reinterpret_cast<const void*>(pre_ptr), kExpectedArrCnt * sizeof(uint64_t));
+    }
+
+    for (size_t i = 0; i < kNumStrs; ++i) {
+        size_t off = kStrOffs[i];
+        uint64_t len = *reinterpret_cast<const uint64_t*>(obj + off + 0x10);
+        uint64_t cap = *reinterpret_cast<const uint64_t*>(obj + off + 0x18);
+        if (cap >= 16 && len <= cap && len <= 4096) {
+            const char* sptr = *reinterpret_cast<const char* const*>(obj + off);
+            if (sptr) {
+                pre_strs[i].assign(sptr, static_cast<size_t>(len));
+                pre_is_heap[i] = 1;
+                continue;
+            }
+        }
+        pre_is_heap[i] = 0;
+    }
+
+    g_fn_cm_dtor(reinterpret_cast<void*>(obj));
+    g_fn_cm_ctor(reinterpret_cast<void*>(obj), reinterpret_cast<void*>(m_pCountry));
+
+    uintptr_t post_ptr = *reinterpret_cast<const uintptr_t*>(obj + kArrPtrOff);
+    uint32_t  post_cnt = *reinterpret_cast<const uint32_t*>(obj + kArrCntOff);
+
+    // Mask only the re-allocated array heap pointer at +0x60, while strictly verifying
+    // all 0x287 * 8 = 5,176 bytes of the array's actual contents!
+    bool arr_ok = has_pre_arr && (post_ptr != 0) && (post_cnt == kExpectedArrCnt) &&
+                  (memcmp(pre_arr.data(), reinterpret_cast<const void*>(post_ptr),
+                          kExpectedArrCnt * sizeof(uint64_t)) == 0);
+    memcpy(snap.data() + kArrPtrOff, &post_ptr, sizeof(uintptr_t));
+
+    // Strictly verify all heap-allocated std::string contents before normalizing their heap pointers.
+    bool strs_ok = true;
+    for (size_t i = 0; i < kNumStrs; ++i) {
+        size_t off = kStrOffs[i];
+        uint64_t post_len = *reinterpret_cast<const uint64_t*>(obj + off + 0x10);
+        uint64_t post_cap = *reinterpret_cast<const uint64_t*>(obj + off + 0x18);
+        if (pre_is_heap[i]) {
+            const char* sptr = *reinterpret_cast<const char* const*>(obj + off);
+            if (post_cap < 16 || !sptr || post_len != pre_strs[i].size() ||
+                memcmp(pre_strs[i].data(), sptr, static_cast<size_t>(post_len)) != 0) {
+                strs_ok = false;
+            } else {
+                // Content & length verified 100% identical; normalize only the 16B _Bx union (heap ptr + unused 8B).
+                memcpy(snap.data() + off, reinterpret_cast<const void*>(obj + off), 16);
+            }
+        } else if (post_cap >= 16) {
+            strs_ok = false;
+        } else if (post_len <= 15) {
+            // SSO string: strictly verify active characters [0..post_len] (including NUL),
+            // normalize only uninitialized SSO tail padding [post_len+1..15].
+            if (memcmp(snap.data() + off, reinterpret_cast<const void*>(obj + off), static_cast<size_t>(post_len) + 1) == 0) {
+                memcpy(snap.data() + off, reinterpret_cast<const void*>(obj + off), 16);
+            }
+        }
+    }
+
+    bool obj_ok = (memcmp(snap.data(), reinterpret_cast<const void*>(obj), kObjSize) == 0);
+    g_n4_verified.fetch_add(1, std::memory_order_relaxed);
+    if (!arr_ok || !strs_ok || !obj_ok) {
+        g_n4_mismatches.fetch_add(1, std::memory_order_relaxed);
+        uint32_t logged = g_n4_mismatch_logged.fetch_add(1, std::memory_order_relaxed);
+        if (logged < 16) {
+            size_t first_off = kObjSize;
+            const auto* cur = reinterpret_cast<const uint8_t*>(obj);
+            for (size_t i = 0; i < kObjSize; ++i) {
+                if (snap[i] != cur[i]) { first_off = i; break; }
+            }
+            char buf[240];
+            sprintf_s(buf, "[N4_VERIFY MISMATCH #%u] site=%d arr_ok=%d strs_ok=%d obj_ok=%d first_off=0x%zX pre_cnt=0x%X post_cnt=0x%X",
+                      logged + 1, site_id, arr_ok ? 1 : 0, strs_ok ? 1 : 0, obj_ok ? 1 : 0,
+                      first_off, pre_cnt, post_cnt);
+            AppendLog(buf);
+        }
+    }
+}
+
+void* EmitCalcModClear1FastStub(uintptr_t eu4_base) {
+    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
+    if (!buf) return nullptr;
+    StubEmit e{buf, 0};
+
+    // Original 7B: lea r15, [rsi + 0x28c0]
+    e.b(0x4C); e.b(0x8D); e.b(0xBE); e.u32(0x28C0);
+    // cmp dword ptr [r15 + 8], 0; jne slow
+    e.b(0x41); e.b(0x83); e.b(0x7F); e.b(0x08); e.b(0x00);
+    size_t jne1 = e.n; e.b(0x75); e.b(0x00);
+    // cmp qword ptr [r15 + 0x48], 0 (obj+0x40 CModifier._Myfirst == nullptr); jne slow
+    e.b(0x49); e.b(0x83); e.b(0x7F); e.b(0x48); e.b(0x00);
+    size_t jne2 = e.n; e.b(0x75); e.b(0x00);
+    // mov rax, qword ptr [r15]; cmp qword ptr [r15 + 0x6DF8], rax; jne slow
+    e.b(0x49); e.b(0x8B); e.b(0x07);
+    e.b(0x49); e.b(0x39); e.b(0x87); e.u32(0x6DF8);
+    size_t jne3 = e.n; e.b(0x75); e.b(0x00);
+    // Already clean & initialized for this country -> skip Dtor+Ctor!
+    e.jmp_rel32(eu4_base + eu4::RVA_CalcMod_Clear1_Skip);
+
+    size_t slow_off = e.n;
+    buf[jne1 + 1] = static_cast<uint8_t>(slow_off - (jne1 + 2));
+    buf[jne2 + 1] = static_cast<uint8_t>(slow_off - (jne2 + 2));
+    buf[jne3 + 1] = static_cast<uint8_t>(slow_off - (jne3 + 2));
+    e.jmp_rel32(eu4_base + eu4::RVA_CalcMod_Clear1_Resume);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
+    return buf;
+}
+
+void* EmitCalcModClear1VerifyStub(uintptr_t eu4_base) {
+    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(96));
+    if (!buf) return nullptr;
+    StubEmit e{buf, 0};
+
+    // Original 7B: lea r15, [rsi + 0x28c0]
+    e.b(0x4C); e.b(0x8D); e.b(0xBE); e.u32(0x28C0);
+    // Save 7 volatile regs (56B) + sub rsp, 0x28 (40B) = 96B (16B aligned).
+    e.b(0x50); e.b(0x51); e.b(0x52);
+    e.b(0x41); e.b(0x50); e.b(0x41); e.b(0x51); e.b(0x41); e.b(0x52); e.b(0x41); e.b(0x53);
+    e.b(0x48); e.b(0x83); e.b(0xEC); e.b(0x28);
+
+    e.b(0x4C); e.b(0x89); e.b(0xF9);             // mov rcx, r15
+    e.b(0xBA); e.u32(1);                         // mov edx, 1
+    e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(&VerifyCalcModN4Cb));
+    e.b(0xFF); e.b(0xD0);
+
+    e.b(0x48); e.b(0x83); e.b(0xC4); e.b(0x28);
+    e.b(0x41); e.b(0x5B); e.b(0x41); e.b(0x5A); e.b(0x41); e.b(0x59); e.b(0x41); e.b(0x58);
+    e.b(0x5A); e.b(0x59); e.b(0x58);
+    e.jmp_rel32(eu4_base + eu4::RVA_CalcMod_Clear1_Skip);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
+    return buf;
+}
+
+void* EmitCalcModClear2FastStub(uintptr_t eu4_base) {
+    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(64));
+    if (!buf) return nullptr;
+    StubEmit e{buf, 0};
+
+    // Original 7B: lea r15, [rcx + 8]; mov rsi, rcx
+    e.b(0x4C); e.b(0x8D); e.b(0x79); e.b(0x08);
+    e.b(0x48); e.b(0x8B); e.b(0xF1);
+    // cmp dword ptr [r15], 0; jne slow
+    e.b(0x41); e.b(0x83); e.b(0x3F); e.b(0x00);
+    size_t jne1 = e.n; e.b(0x75); e.b(0x00);
+    // cmp qword ptr [r15 + 0x40], 0 (obj+0x40 CModifier._Myfirst == nullptr); jne slow
+    e.b(0x49); e.b(0x83); e.b(0x7F); e.b(0x40); e.b(0x00);
+    size_t jne2 = e.n; e.b(0x75); e.b(0x00);
+    // mov rax, qword ptr [rsi]; cmp qword ptr [r15 + 0x6DF0], rax; jne slow
+    e.b(0x48); e.b(0x8B); e.b(0x06);
+    e.b(0x49); e.b(0x39); e.b(0x87); e.u32(0x6DF0);
+    size_t jne3 = e.n; e.b(0x75); e.b(0x00);
+    // Already clean & initialized for this country -> skip duplicate Dtor+Ctor!
+    e.jmp_rel32(eu4_base + eu4::RVA_CalcMod_Clear2_Skip);
+
+    size_t slow_off = e.n;
+    buf[jne1 + 1] = static_cast<uint8_t>(slow_off - (jne1 + 2));
+    buf[jne2 + 1] = static_cast<uint8_t>(slow_off - (jne2 + 2));
+    buf[jne3 + 1] = static_cast<uint8_t>(slow_off - (jne3 + 2));
+    e.jmp_rel32(eu4_base + eu4::RVA_CalcMod_Clear2_Resume);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
+    return buf;
+}
+
+void* EmitCalcModClear2VerifyStub(uintptr_t eu4_base) {
+    auto* buf = reinterpret_cast<unsigned char*>(perf_hook::AllocNearStub(96));
+    if (!buf) return nullptr;
+    StubEmit e{buf, 0};
+
+    // Original 7B: lea r15, [rcx + 8]; mov rsi, rcx
+    e.b(0x4C); e.b(0x8D); e.b(0x79); e.b(0x08);
+    e.b(0x48); e.b(0x8B); e.b(0xF1);
+    // Save 7 volatile regs (56B) + sub rsp, 0x28 (40B) = 96B (16B aligned).
+    e.b(0x50); e.b(0x51); e.b(0x52);
+    e.b(0x41); e.b(0x50); e.b(0x41); e.b(0x51); e.b(0x41); e.b(0x52); e.b(0x41); e.b(0x53);
+    e.b(0x48); e.b(0x83); e.b(0xEC); e.b(0x28);
+
+    e.b(0x48); e.b(0x89); e.b(0xF1);             // mov rcx, rsi
+    e.b(0xBA); e.u32(2);                         // mov edx, 2
+    e.b(0x48); e.b(0xB8); e.u64(reinterpret_cast<uint64_t>(&VerifyCalcModN4Cb));
+    e.b(0xFF); e.b(0xD0);
+
+    e.b(0x48); e.b(0x83); e.b(0xC4); e.b(0x28);
+    e.b(0x41); e.b(0x5B); e.b(0x41); e.b(0x5A); e.b(0x41); e.b(0x59); e.b(0x41); e.b(0x58);
+    e.b(0x5A); e.b(0x59); e.b(0x58);
+    e.jmp_rel32(eu4_base + eu4::RVA_CalcMod_Clear2_Skip);
+
+    FlushInstructionCache(GetCurrentProcess(), buf, e.n);
+    return buf;
+}
+
 }
 
 bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
@@ -1421,13 +1923,18 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
     g_fn_ctry_40a790     = reinterpret_cast<FnBoolPtr1>(eu4_base + eu4::RVA_Fn_CtryCheck40A790);
     g_fn_ai_099e40       = reinterpret_cast<FnBoolPtr1>(eu4_base + eu4::RVA_Fn_AiCheck099E40);
     g_fn_check_dlc       = reinterpret_cast<FnCheckDlc>(eu4_base + eu4::RVA_CheckDlcFlag);
+    g_fn_rel_update_truce = reinterpret_cast<FnVoidPtr1>(eu4_base + eu4::kHookUpdateTruce.rva);
+    g_fn_rel_a67550       = reinterpret_cast<FnVoidPtr1>(eu4_base + eu4::RVA_Fn_RelLoop2_A67550);
+    g_fn_rel_a70000       = reinterpret_cast<FnPtr1>(eu4_base + eu4::RVA_Fn_RelLoop2_A70000);
+    g_fn_cm_dtor          = reinterpret_cast<FnVoidPtr1>(eu4_base + eu4::RVA_Fn_CalcMod_Dtor93AE10);
+    g_fn_cm_ctor          = reinterpret_cast<FnVoidPtr2>(eu4_base + eu4::RVA_Fn_CalcMod_Ctor939EF0);
 
     bool ok = true;
     bool need_dirty_hooks = (cfg.fast_refresh_knowledge || cfg.fast_ai_prov_val);
     bool dirty_hooks_ok = true;
 
     if (need_dirty_hooks) {
-        // Hook only verified runtime owner/religion mutators (ProvSetOwner1/2/3 + ProvSetReligion).
+        // Hook verified runtime owner/religion + core/claim mutators.
         bool dpre = perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner.rva,
                                              eu4::kHookProvSetOwner.prologue, eu4::kHookProvSetOwner.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner2.rva,
@@ -1435,12 +1942,27 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner3.rva,
                                              eu4::kHookProvSetOwner3.prologue, eu4::kHookProvSetOwner3.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetReligion.rva,
-                                             eu4::kHookProvSetReligion.prologue, eu4::kHookProvSetReligion.len);
+                                             eu4::kHookProvSetReligion.prologue, eu4::kHookProvSetReligion.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvAddCore.rva,
+                                             eu4::kHookProvAddCore.prologue, eu4::kHookProvAddCore.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvRemCore.rva,
+                                             eu4::kHookProvRemCore.prologue, eu4::kHookProvRemCore.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvXferClaim.rva,
+                                             eu4::kHookProvXferClaim.prologue, eu4::kHookProvXferClaim.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvAddClaim.rva,
+                                             eu4::kHookProvAddClaim.prologue, eu4::kHookProvAddClaim.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvRemClaim.rva,
+                                             eu4::kHookProvRemClaim.prologue, eu4::kHookProvRemClaim.len);
         if (dpre) {
             dirty_hooks_ok = InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner2) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner3) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion);
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddCore, &g_cc_dirty) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemCore, &g_cc_dirty) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvXferClaim, &g_cc_dirty) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddClaim, &g_cc_dirty) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemClaim, &g_cc_dirty);
         } else {
             dirty_hooks_ok = false;
         }
@@ -1498,7 +2020,7 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
         }
     }
 
-    if (cfg.fast_truce_check) {
+    if (cfg.fast_truce_check && !cfg.verify_rk) {
         bool pre_ok = perf_hook::CheckPrologue(eu4_base + eu4::kHookUpdateTruce.rva,
                                                eu4::kHookUpdateTruce.prologue, eu4::kHookUpdateTruce.len);
         if (pre_ok) {
@@ -1526,7 +2048,13 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                            eu4::kHookRelUndA6BCF0.prologue, eu4::kHookRelUndA6BCF0.len);
         bool p3 = perf_hook::CheckPrologue(eu4_base + eu4::kHookCtryCheck35A470.rva,
                                            eu4::kHookCtryCheck35A470.prologue, eu4::kHookCtryCheck35A470.len);
-        bool ok1 = false, ok2 = false, ok3 = false;
+        static const unsigned char kRelLoop2Bytes[5] = {0x44, 0x8B, 0xEE, 0x8B, 0xD6};
+        static const unsigned char kCmClear1Bytes[7] = {0x4C, 0x8D, 0xBE, 0xC0, 0x28, 0x00, 0x00};
+        static const unsigned char kCmClear2Bytes[7] = {0x4C, 0x8D, 0x79, 0x08, 0x48, 0x8B, 0xF1};
+        bool p4 = perf_hook::CheckPrologue(eu4_base + eu4::RVA_RelLoop2_Start, kRelLoop2Bytes, 5);
+        bool p5 = perf_hook::CheckPrologue(eu4_base + eu4::RVA_CalcMod_Clear1_Start, kCmClear1Bytes, 7) &&
+                  perf_hook::CheckPrologue(eu4_base + eu4::RVA_CalcMod_Clear2_Start, kCmClear2Bytes, 7);
+        bool ok1 = false, ok2 = false, ok3 = false, ok4 = false, ok5a = false, ok5b = false;
         if (p1) {
             void* s = EmitFastA758C0Stub(eu4_base);
             if (s) ok1 = perf_hook::InstallRawNear5Jump(eu4::kHookRelCheckA758C0.name,
@@ -1545,11 +2073,34 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                                         eu4_base + eu4::kHookCtryCheck35A470.rva,
                                                         eu4::kHookCtryCheck35A470.prologue, 5, s);
         }
+        if (p4) {
+            void* s = cfg.verify_rk ? EmitRelLoop2VerifyStub(eu4_base) : EmitRelLoop2FastStub(eu4_base);
+            if (s) ok4 = perf_hook::InstallRawNear5Jump("RelLoop2_N3",
+                                                        eu4_base + eu4::RVA_RelLoop2_Start,
+                                                        kRelLoop2Bytes, 5, s);
+        }
+        if (p5) {
+            void* s1 = cfg.verify_rk ? EmitCalcModClear1VerifyStub(eu4_base) : EmitCalcModClear1FastStub(eu4_base);
+            void* s2 = cfg.verify_rk ? EmitCalcModClear2VerifyStub(eu4_base) : EmitCalcModClear2FastStub(eu4_base);
+            if (s1 && s2) {
+                ok5a = perf_hook::InstallRawNear5Jump("CalcMod_Clear1_N4",
+                                                      eu4_base + eu4::RVA_CalcMod_Clear1_Start,
+                                                      kCmClear1Bytes, 7, s1);
+                ok5b = perf_hook::InstallRawNear5Jump("CalcMod_Clear2_N4",
+                                                      eu4_base + eu4::RVA_CalcMod_Clear2_Start,
+                                                      kCmClear2Bytes, 7, s2);
+            }
+        }
         g_rel_noop_installed = (ok1 && ok2 && ok3);
-        ok &= g_rel_noop_installed;
-        char buf[220];
-        sprintf_s(buf, "  [N2] Pure Leaf No-Op Fast-Paths (A758C0=%d A6BCF0=%d 35A470=%d): %s",
-                  ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, g_rel_noop_installed ? "OK" : "FAILED");
+        g_n3_loop2_installed = ok4;
+        g_n4_cm_clear_installed = (ok5a && ok5b);
+        ok &= (g_rel_noop_installed && g_n3_loop2_installed && g_n4_cm_clear_installed);
+        char buf[260];
+        sprintf_s(buf, "  [N2+N3+N4] Leaf No-Op (A758C0=%d A6BCF0=%d 35A470=%d) + RelLoop2 N3 (%s=%d) + CalcMod N4 (%s=%d): %s",
+                  ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0,
+                  cfg.verify_rk ? "VERIFY" : "FAST", ok4 ? 1 : 0,
+                  cfg.verify_rk ? "VERIFY" : "FAST", g_n4_cm_clear_installed ? 1 : 0,
+                  (g_rel_noop_installed && g_n3_loop2_installed && g_n4_cm_clear_installed) ? "OK" : "FAILED");
         AppendLog(buf);
     }
 
@@ -1596,12 +2147,15 @@ void ShutdownRkAccel() {
     g_rk_outer_installed = false;
     g_truce_installed = false;
     g_rel_noop_installed = false;
+    g_n3_loop2_installed = false;
+    g_n4_cm_clear_installed = false;
     g_ai_pv_installed = false;
     g_harm_stub_installed = false;
 }
 
 void MarkWorldReligDirty() {
     g_relig_dirty.store(true, std::memory_order_release);
+    g_cc_dirty.store(true, std::memory_order_release);
 }
 
 void InvalidateStaticMap() {
@@ -1611,6 +2165,7 @@ void InvalidateStaticMap() {
     g_num_relig_groups = 0;
     g_relig_overflow = false;
     g_relig_dirty.store(true, std::memory_order_release);
+    g_cc_dirty.store(true, std::memory_order_release);
 }
 
 RkStats GetRkStats() {
@@ -1619,6 +2174,8 @@ RkStats GetRkStats() {
     s.rk_outer_active = g_rk_outer_installed;
     s.truce_active = g_truce_installed;
     s.rel_noop_active = g_rel_noop_installed;
+    s.n3_loop2_active = g_n3_loop2_installed;
+    s.n4_cm_clear_active = g_n4_cm_clear_installed;
     s.ai_pv_active = g_ai_pv_installed;
     s.verify_mode = g_cfg.verify_rk;
     s.rk_calls = g_rk_calls;
@@ -1628,6 +2185,10 @@ RkStats GetRkStats() {
     s.relig_rebuilds = g_relig_rebuilds;
     s.verified_pairs = g_verified_pairs;
     s.verify_mismatches = g_verify_mismatches;
+    s.n3_verified = g_n3_verified;
+    s.n3_mismatches = g_n3_mismatches;
+    s.n4_verified = g_n4_verified.load(std::memory_order_relaxed);
+    s.n4_mismatches = g_n4_mismatches.load(std::memory_order_relaxed);
     s.static_provs = static_cast<uint32_t>(g_static_pv_cnt);
     s.static_valid_land = static_cast<uint32_t>(g_valid_land_prov.size());
     s.static_rev_edges = static_cast<uint32_t>(g_rev_adj_dst.size());
