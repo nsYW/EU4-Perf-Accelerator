@@ -73,23 +73,23 @@ v1.0 默认启用 `profile = auto`（实现见 [`src/mod_detect.cpp`](src/mod_de
 对 **EU4 原版及所有 Mod** 生效（`profile = auto` / `universal` / `mt30`）：
 
 - **`P1–P4` — 通用启动加载、读档解析、VFS 缓存与宏展开引擎（`0x1A061D0`、`0x170E700`、`0x170F620`、`0xDB1410`、`0xDB1800`）** *（v1.0.3 新增）*
-  - **Paradox Bug**：启动时 PhysFS 在持全局互斥锁（`0x1A05E60`）与 `virtualfile.cpp` 1 字节自旋锁（`0x1581820`）期间，对 Mod/用户目录/本体搜索路径连发近 **200 万次** `GetFileAttributesExW` 内核系统调用，导致所有加载线程在锁外严重拥堵（安本纳尔累计约 `94` 线程秒）；同时无论**游戏启动**还是**读取存档**，`CTextLexer` 每读 1 字节都要发 3 次虚函数/CRT 调用并触发 CRT 区域锁，`ReadFixedPoint` 双次 `sscanf("%i")`，`metascript.cpp` 宏展开每处理 1 个参数竟然要做 **5 次整段字符串堆拷贝**（$O(M \cdot L)$）平方复杂度）。
+  - **Paradox Bug**：启动时 PhysFS 在持全局互斥锁（`0x1A05E60`）与 `virtualfile.cpp` 1 字节自旋锁（`0x1581820`）期间，对 Mod/用户目录/本体搜索路径连发近 **200 万次** `GetFileAttributesExW` 内核系统调用，导致所有加载线程在锁外严重拥堵（安本纳尔累计约 `94` 线程秒）；同时无论**游戏启动**还是**读取存档**，`CTextLexer` 每读 1 字节都要发 3 次虚函数/CRT 调用并触发 CRT 区域锁，`ReadFixedPoint` 双次 `sscanf("%i")`，`metascript.cpp` 宏展开每处理 1 个参数竟做 **5 次整段字符串堆拷贝**（`O(M · L)` 平方复杂度）。
   - **修复方式**：
     - **`P3` 启动期只读 VFS 目录缓存（`0x1A061D0`）**：对每个游戏本体/Mod/用户只读资源目录仅发 1 次 `FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH)`（`~598` 次扫描替代 `180 万+` 次系统调用），兼容自定义 `userdir.txt` 与大小写敏感卷（NTFS/Proton），严格屏蔽首次生成缓存（如 `flagfiles`）与可写目录，到达主菜单自动原子卸载；
-    - **`P4` 线性 $O(L)$ `metascript.cpp` 宏展开（`0xDB1410`、`0xDB1800`）**：用线程局部复用缓冲单趟线性拼装替代 5 次整串拷贝（安本纳尔单点直省 `~10.4s`）；
-    - **`P1 + P2` 高速 `CTextLexer` + 512K 槽 O(1) `TokenMap` + 内联 `ReadFixedPoint`**：**同时加速游戏启动脚本加载与大存档（`gamestate`）读取解析**——直扫 `CMemoryStream` 连续内存，无锁 O(1) 哈希查词（兼容 M&T 3.0 `28.7 万+` 动态关键字，带双读撕裂防护与非破坏性重置回退）并内联定点数解析；
+    - **`P4` 线性 `O(L)` `metascript.cpp` 宏展开（`0xDB1410`、`0xDB1800`）**：用线程局部复用缓冲单趟线性拼装替代 5 次整串拷贝（安本纳尔单点直省 `~10.4s`）；
+    - **`P1 + P2` 高速 `CTextLexer` + 512K 槽 `O(1)` `TokenMap` + 内联 `ReadFixedPoint`**：**同时加速游戏启动脚本加载与大存档（`gamestate`）读取解析**——直扫 `CMemoryStream` 连续内存，无锁 `O(1)` 哈希查词（兼容 M&T 3.0 `28.7 万+` 动态关键字，带双读撕裂防护与非破坏性重置回退）并内联定点数解析；
     - **实测启动提速**：安本纳尔 **`78.65s → 35.35s`（`2.22×`，`-55.1%`）**；M&T 3.0 **`63.01s → 54.38s`（`mimalloc` 基础上再提速 `1.16×`，`-13.7%`）**。
 - **`A1` — `CCountry::RefreshKnowledge`（`0x93FE30`，每月 2 日卡顿主因）**
-  - **Paradox Bug**：对每对国家重复扫描对方全部省份（$O(N^2 \cdot P)$），并在外层对约 5,000 万次/年毫无往来的国家对逐一线性遍历 12 张外交列表与 TLS 日期除法。
-  - **修复方式**：用静态反向邻接 CSR 图、宗教位图和直接源自省份真值表（`+0x490/+0x4C0`，免疫 P 社国家反向宣称表失步）的核心/宣称 CSR 索引以 $O(P_{\text{own}})$ 一次性预计算 4 个标志位，再以 Bit-7 外层快路径直接跳过 `97%+` 无关国家对。
+  - **Paradox Bug**：对每对国家重复扫描对方全部省份（`O(N² · P)`），并在外层对约 5,000 万次/年毫无往来的国家对逐一线性遍历 12 张外交列表与 TLS 日期除法。
+  - **修复方式**：用静态反向邻接 CSR 图、宗教位图和直接源自省份真值表（`+0x490/+0x4C0`，免疫 P 社国家反向宣称表失步）的核心/宣称 CSR 索引以 `O(P_own)` 一次性预计算 4 个标志位，再以 Bit-7 外层快路径直接跳过 `97%+` 无关国家对。
 - **`N1` — `CAIStrategy::CalcProvinceValue`（`0x187AD0 → 0x187C00`）**
-  - **Paradox Bug**：每次都通过 TBB 并行对全图约 7,000 个省份（含海洋、荒地、自持、未探索省，其中 `99.91%` 返回 0）调用 `8.8 KB` 的打分函数，和谐宗教分支还会嵌套全图扫描（$O(P^2)$）。
-  - **修复方式**：开局缓存陆地省份，先做国家级全零早退与实时归属/探索/殖民前置过滤（削减 `94.8%` 调用，候选 `< 128` 时单线程直跑免 TBB 调度），并将和谐宗教计数替换为 $O(1)$ 查表。
+  - **Paradox Bug**：每次都通过 TBB 并行对全图约 7,000 个省份（含海洋、荒地、自持、未探索省，其中 `99.91%` 返回 0）调用 `8.8 KB` 的打分函数，和谐宗教分支还会嵌套全图扫描（`O(P²)`）。
+  - **修复方式**：开局缓存陆地省份，先做国家级全零早退与实时归属/探索/殖民前置过滤（削减 `94.8%` 调用，候选 `< 128` 时单线程直跑免 TBB 调度），并将和谐宗教计数替换为 `O(1)` 查表。
 - **`A2 + N2 + Est71E` — 高频无栈帧叶子快路径（`0xA675B0`、`0xA758C0`、`0xA6BCF0`、`0x35A470`、`0x71E000`）** *（v1.0.3 新增 `Est71E`）*
   - **Paradox Bug**：5 个年调用超 `1.5 亿`次的外交与阶层辅助函数（含 `CEstate::UpdatePrivileges @ 0x71E000`）先建立栈帧、查 TLS、算哈希或走链表，最后才发现目标为空或未激活。
   - **修复方式**：部署 15~74 字节无栈帧纯叶子快路径，入口直接判定空/非活跃条件并立刻返回，完整保留所有非易失寄存器。
 - **`N3 + N5` — `Monthly_2F36C0` 月度外交一/二轮空转快跳（`0x2F3F58`、`0x2F40E0`）** *（v1.0.3 新增 `N5`）*
-  - **Paradox Bug**：月度国家结算两次遍历全局 $N \times N$ 外交关系矩阵，即便国家已灭亡或两国互相未探索且三项全为空操作，仍反复调用底层函数（年省约 `3 亿+`次空调用）。
+  - **Paradox Bug**：月度国家结算两次遍历全局 `N × N` 外交关系矩阵，即便国家已灭亡或两国互相未探索且三项全为空操作，仍反复调用底层函数（年省约 `3 亿+`次空调用）。
   - **修复方式**：在第一轮（`0x2F3F58`，令安本纳尔 `MonthlySub` 再降 **`-17.3%`**）与第二轮（`0x2F40E0`）嵌入紧凑汇编扫描桩，数学上确认为空操作的关系直接跳过。
 - **`N4` — `CountryCalcMod` + `Pass2` 国家修正冗余重建跳过（`0x327F7F`、`0x93D146`）**
   - **Paradox Bug**：每次重算国家修正时引擎先析构+重建 28 KB 的 `CCountryModifiers`，仅 50 条指令后 `Pass2 (0x93D130)` 又对同一干净对象白白再析构+重建一遍，且灭亡国家每月也在反复重建空对象。
@@ -103,11 +103,11 @@ v1.0 默认启用 `profile = auto`（实现见 [`src/mod_detect.cpp`](src/mod_de
   - **修复方式**：45 个 `CEffect`/`CTrigger` 入口全部通过 `.rdata` 原子虚表替换（`0` 字节 `.text` 修改），仅非虚函数在挂起线程并校验 `RIP` 后写入 5 字节 `E9` 近跳中继。
 - **字符串驻留、`FlatTable` 变量存储与读存档直通（`FastSaveLoad`：`Read` + `FastSaveWrite`）（[`src/var_accel.cpp`](src/var_accel.cpp)）** *（v1.0.3 升级）*
   - **Paradox Bug**：原生 `CVariables` 基于堆分配的 `std::map<std::string, CFixedPoint>` 红黑树，海量变量读写、读档反序列化（`ReadMember`）与存档写出（`WriteMembers`）全部退化为堆指针跳转、红黑树平衡与字符串格式化。
-  - **修复方式**：将 AST 变量名一次性驻留为 `uint16_t` 索引并映射到分块 $O(1)$ `FlatTable`，为 `variable_arithmetic_trigger` 提供零堆分配栈覆盖层；**读档阶段**免红黑树直入 `FlatTable`（叠加 `P1 + P2` 高速 `gamestate` 词法/定点数解析），**存档阶段（`FastSaveWrite`）**在 `bound_cv + bound_head` 双重校验保护下跳过红黑树刷回直接有序流式写出（M&T 3.0 实测 `1,200 万` 条存档变量仅耗时 **`~185–230 ms`**，免去 `5,796+` 次整树刷回）。
+  - **修复方式**：将 AST 变量名一次性驻留为 `uint16_t` 索引并映射到分块 `O(1)` `FlatTable`，为 `variable_arithmetic_trigger` 提供零堆分配栈覆盖层；**读档阶段**免红黑树直入 `FlatTable`（叠加 `P1 + P2` 高速 `gamestate` 词法/定点数解析），**存档阶段（`FastSaveWrite`）**在 `bound_cv + bound_head` 双重校验保护下跳过红黑树刷回直接有序流式写出（M&T 3.0 实测 `1,200 万` 条存档变量仅耗时 **`~185–230 ms`**，免去 `5,796+` 次整树刷回）。
 - **微字节码 IR、原生 x64 JIT 与零栈帧事件触发器（[`src/micro_ir.h`](src/micro_ir.h)、[`src/jit_x64.cpp`](src/jit_x64.cpp)）** *（v1.0.3 升级）*
   - **Paradox Bug**：深层嵌套的 `if / AND / OR / NOT` 脚本 AST 与事件 `can_trigger` 检查每次都要经历密集的虚函数分发、重复 DLC 校验与作用域解析。
   - **修复方式**：将热点效果/触发器树展平为扁平 `MicroOp[]` 字节码（含德摩根短路、`AndBoolWrap` 展平、`has_dlc` 折叠、11 项事件 DLC 位掩码缓存及 5 个零栈帧原生触发器：`is_year`、`ai`、`is_at_war`、`is_subject`、SSE2 `has_global_flag`）并编译为原生 x64 机器码，严格复现 32 位饱和 `CFixedPoint` 与无分支除零语义。
-- **$O(K)$ 自愈稠密位图倒排索引（[`src/mt_custom.cpp`](src/mt_custom.cpp)）**
+- **`O(K)` 自愈稠密位图倒排索引（[`src/mt_custom.cpp`](src/mt_custom.cpp)）**
   - **Paradox Bug**：M&T 高频执行 `every_province / any_province`，每次为了筛选极少数带特定旗标的省份都要线性扫遍全图 ~5,650 省。
   - **修复方式**：通过 `CFlags::Set/Clear` 实时维护 L1 常驻的 2 KB 稠密位图，遍历时用 `_BitScanForward64` 按原版顺序直达命中省，并为单次旗标查询配备 SSE2 SIMD 加速。
 - **严屏障修正合并与微软 `mimalloc v2.1.9`（[`src/var_accel.cpp`](src/var_accel.cpp)、[`src/slab_alloc.cpp`](src/slab_alloc.cpp)）**
