@@ -1,0 +1,147 @@
+name: "🐛 Bug 反馈 / Bug Report"
+description: "反馈崩溃、存读档异常、文字乱码、数值/UI 异常或与其他 DLL 插件冲突 / Report crashes, save/load issues, garbled text, gameplay/UI anomalies, or DLL conflicts"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！为便于我们快速定位问题（区分插件本身、原版引擎还是其他二进制插件冲突），请尽量完整填写以下信息，并附上 **日志与复现存档**。
+        Thank you for reporting! To help us pinpoint the exact root cause (our plugin vs. vanilla EU4 vs. another binary plugin), please fill out the fields below and attach your **logs and reproduction save**.
+
+        > **📎 上传提示 / Upload Tip**：GitHub 评论区支持直接拖拽上传图片、`.log`、`.txt` 和 `.zip` 文件。`.eu4` 存档请先压缩成 `.zip` 再拖入，若文件过大可附上 Google Drive / 百度网盘 / 蓝奏云等链接。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: "问题类型 / Issue Category"
+      description: "选择最符合当前问题的分类 / Select the category that best matches your issue"
+      options:
+        - "游戏崩溃 / 闪退 (Crash / CTD)"
+        - "存读档异常 (Save / Load Issue)"
+        - "文字乱码 / 字体或编码异常 (Garbled Text / Encoding Issue)"
+        - "数值、逻辑或 UI 异常 (Gameplay / Numerical / UI Anomaly)"
+        - "与其他 DLL / 二进制补丁冲突 (Conflict with Another DLL / Binary Patch)"
+        - "插件未生效 / 性能退化 (Not Activating / Performance Regression)"
+        - "其他 (Other)"
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: "插件版本 / Plugin Version"
+      description: "例如 v1.0.3、v1.0.2 或自行编译的 commit hash / e.g., v1.0.3, v1.0.2, or self-built commit hash"
+      placeholder: "v1.0.3"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: eu4_platform
+    attributes:
+      label: "EU4 版本与运行平台 / EU4 Version & Platform"
+      description: "当前仅官方支持 Steam 1.37.5.0 Inca x64 (Windows) / Only Steam 1.37.5.0 Inca x64 (Windows) is officially supported"
+      options:
+        - "Steam 1.37.5.0 x64 (Windows)"
+        - "Epic / Microsoft Store / 其他正版 1.37.5.0 (Windows)"
+        - "Linux / Steam Deck (Proton / Wine) 1.37.5.0"
+        - "其他 EU4 版本（请在下方注明） / Other EU4 version (specify below)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: active_mods
+    attributes:
+      label: "启用的 Mod 与存档类型 / Active Mods & Save Type"
+      description: "列出当前启用的主要 Mod 及版本（如原版 / M&T 3.0 / Anbennar / 汉化 Mod 等），并注明存档是普通文本/压缩存档还是铁人（二进制）存档 / List active mods & versions, and note whether the save is normal text/compressed or Ironman (binary)"
+      placeholder: |
+        - Mod 列表 / Mods: Vanilla / M&T 3.0.x / Anbennar / 52汉化 Mod ...
+        - 存档类型 / Save Type: 普通压缩存档 / 普通明文存档 / 铁人二进制存档 (Compressed / Uncompressed / Ironman binary)
+    validations:
+      required: true
+
+  - type: textarea
+    id: binary_plugins
+    attributes:
+      label: "其他二进制 / 内存修改插件（必答）/ Other Binary / Memory-Modifying Plugins (Required)"
+      description: |
+        是否同时安装了任何 DLL 代理、内存补丁、汉化插件、修改器或画质注入工具？
+        如有，请务必列出名称、版本并**附上 GitHub / 下载地址**（如无请填“无 / None”）。
+        Are you using any other DLL proxies, memory patches, localization DLLs, trainers, or overlays?
+        If yes, list each name/version AND **include its GitHub or download URL** (write "None" if not).
+      placeholder: |
+        示例 / Example:
+        - 52汉化 plugin64.dll (版本 / version + 链接 / URL)
+        - EU4-Unicode-Patch (https://github.com/YozoraTempest/EU4-Unicode-Patch)
+        - ReShade / Cheat Engine / WeMod / 其他 version.dll, d3d9.dll, dinput8.dll 链式加载器...
+        - 若无请写：无 / None
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "问题描述与复现步骤 / Problem Description & Steps to Reproduce"
+      description: "请详细描述具体现象、触发时机（启动 / 过日 / 过月 / 存档 / 读档）以及稳定复现步骤 / Describe what happened, when it happens, and step-by-step instructions to reproduce"
+      placeholder: |
+        1. 现象 / What happened: ...
+        2. 预期行为 / Expected behavior: ...
+        3. 复现步骤 / Steps to reproduce:
+           1) ...
+           2) ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: ini_config
+    attributes:
+      label: "插件配置 (`eu4_perf_accel.ini`) / Plugin Configuration"
+      description: "是否修改过 `eu4_perf_accel.ini`？如为默认配置可写“默认 / Default”；如改动过请直接贴出文件内容 / Paste your `eu4_perf_accel.ini` if modified, or write 'Default'"
+      placeholder: "默认 (profile = auto) / Default (profile = auto)"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: ab_checks
+    attributes:
+      label: "最小 A/B 排查（强烈建议）/ Minimal A/B Verification (Strongly Recommended)"
+      description: "以下快速对比可帮助 1 分钟内定位是否由特定模块引起 / These quick checks help isolate the exact module within 1 minute"
+      options:
+        - label: "已测 `enabled = 0`（或移走插件 DLL）用同一存档/步骤测试，确认**仅在开启插件时**复现 / Tested with `enabled = 0` (or DLL removed) on the same save/steps and confirmed it ONLY happens with the plugin enabled"
+        - label: "（存读档 / 乱码 / 启动问题）已测单独将 `fast_parser = 0` / (Save-load / garbled text / startup) Tested with `fast_parser = 0`"
+        - label: "（M&T 3.0 等重脚本 Mod）已测将 `profile = universal` / (M&T 3.0 / heavy-script mods) Tested with `profile = universal`"
+        - label: "已尝试暂时移除其他第三方二进制/DLL 插件单独测试 / Tested with other third-party binary/DLL plugins temporarily removed"
+
+  - type: textarea
+    id: ab_results
+    attributes:
+      label: "A/B 排查结果说明 / A/B Test Results"
+      description: "简述上述对比测试的结果（例如：`enabled = 0` 正常、`fast_parser = 0` 后消失等） / Briefly describe the outcomes of the checks above"
+      placeholder: |
+        - enabled = 0: 正常 / 依然复现 (Works / Still reproduces)
+        - fast_parser = 0: 正常 / 依然复现 (Works / Still reproduces)
+    validations:
+      required: false
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: "日志、截图与复现存档（请上传）/ Logs, Screenshots & Save File"
+      description: |
+        请直接拖拽上传或附下载链接（`.eu4` 存档请打包为 `.zip`）：
+        1. **`eu4_perf_accel.log`**（必传：位于 `eu4.exe` 同目录或 `plugins/` 目录）
+        2. **`logs/error.log`**（位于 `Documents\Paradox Interactive\Europa Universalis IV\logs\error.log`，如有）
+        3. **可复现的 `.eu4` 存档（`.zip`）** & **问题截图**
+        4. `eu4_perf_accel_summary.txt` 或崩溃 dump（如有）
+
+        Drag & drop files below or paste download links (zip `.eu4` saves first):
+        1. **`eu4_perf_accel.log`** (Required: in the EU4 root folder or `plugins/` folder)
+        2. **`logs/error.log`** (if available)
+        3. **Reproducible `.eu4` save (`.zip`)** & **screenshots**
+        4. `eu4_perf_accel_summary.txt` or crash dump (if available)
+      placeholder: |
+        - eu4_perf_accel.log: (拖入文件或粘贴内容 / drag & drop or paste)
+        - 复现存档 / Save file (.zip): (拖入文件或附链接 / drag & drop or link)
+        - 截图 / Screenshots: (直接粘贴 / paste directly)
+    validations:
+      required: true
