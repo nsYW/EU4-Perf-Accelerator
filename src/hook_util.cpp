@@ -21,7 +21,9 @@ HookRecord g_hooks[kMaxHooks] = {};
 size_t g_hook_count = 0;
 
 struct SuspendedThreads {
-    std::vector<HANDLE> handles;
+    static constexpr size_t kMaxSuspended = 256;
+    HANDLE handles[kMaxSuspended]{};
+    size_t count = 0;
 
     void SuspendOthers(uintptr_t patch_start, size_t patch_len) {
         DWORD self_tid = GetCurrentThreadId();
@@ -34,6 +36,7 @@ struct SuspendedThreads {
         if (Thread32First(snap, &te)) {
             do {
                 if (te.th32OwnerProcessID == self_pid && te.th32ThreadID != self_tid) {
+                    if (count >= kMaxSuspended) break;
                     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
                     if (h) {
                         if (SuspendThread(h) != static_cast<DWORD>(-1)) {
@@ -55,7 +58,7 @@ struct SuspendedThreads {
                                     }
                                 }
                             }
-                            if (h) handles.push_back(h);
+                            if (h) handles[count++] = h;
                         } else {
                             CloseHandle(h);
                         }
@@ -68,7 +71,7 @@ struct SuspendedThreads {
 
     void EnsureRipNotInRange(uintptr_t patch_start, size_t patch_len) {
         if (patch_start == 0 || patch_len == 0) return;
-        for (size_t i = 0; i < handles.size(); ++i) {
+        for (size_t i = 0; i < count; ++i) {
             HANDLE h = handles[i];
             if (!h) continue;
             for (int retry = 0; retry < 8; ++retry) {
@@ -91,13 +94,15 @@ struct SuspendedThreads {
     }
 
     void ResumeAll() {
-        for (HANDLE h : handles) {
+        for (size_t i = 0; i < count; ++i) {
+            HANDLE h = handles[i];
             if (h) {
                 ResumeThread(h);
                 CloseHandle(h);
+                handles[i] = nullptr;
             }
         }
-        handles.clear();
+        count = 0;
     }
 
     ~SuspendedThreads() {
@@ -187,16 +192,19 @@ unsigned char* AllocNearRwPool(uintptr_t anchor_addr) {
     return nullptr;
 }
 
-bool EnsurePoolWritable() {
+bool EnsurePoolWritable(bool threads_suspended) {
     if (!g_pool) return false;
     if (!g_pool_is_rx) return true;
+    // Never strip EXECUTE from g_pool if live hooks already exist and other threads are running!
+    // SealNearPool() flips g_pool back to strict PAGE_EXECUTE_READ immediately after the write.
+    DWORD prot = (threads_suspended || g_hook_count == 0) ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
     DWORD old_prot = 0;
-    if (!VirtualProtect(g_pool, kPoolSize, PAGE_READWRITE, &old_prot)) return false;
+    if (!VirtualProtect(g_pool, kPoolSize, prot, &old_prot)) return false;
     g_pool_is_rx = false;
     return true;
 }
 
-void* AllocCode(size_t bytes) {
+void* AllocCode(size_t bytes, bool threads_suspended) {
     if (!g_pool) {
         g_pool = reinterpret_cast<unsigned char*>(
             VirtualAlloc(nullptr, kPoolSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -206,7 +214,7 @@ void* AllocCode(size_t bytes) {
         g_pool_is_rx   = false;
         eu4_compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(g_pool), kPoolSize);
     }
-    if (!EnsurePoolWritable()) return nullptr;
+    if (!EnsurePoolWritable(threads_suspended)) return nullptr;
     size_t aligned = (g_pool_used + 15) & ~size_t(15);
     if (aligned + bytes > kPoolSize) return nullptr;
     void* p = g_pool + aligned;
@@ -261,7 +269,7 @@ bool InitNearPool(uintptr_t anchor_addr) {
 }
 
 void* AllocNearStub(size_t bytes) {
-    return AllocCode(bytes);
+    return AllocCode(bytes, g_in_batch);
 }
 
 bool SealNearPool() {
@@ -442,7 +450,7 @@ bool InstallHookNear5(const char* name,
         local_guard.SuspendOthers(target_addr, near_len);
     }
 
-    auto* relay = reinterpret_cast<unsigned char*>(AllocCode(16 + near_len + 16));
+    auto* relay = reinterpret_cast<unsigned char*>(AllocCode(16 + near_len + 16, true));
     if (!relay) {
         SealNearPool();
         return false;

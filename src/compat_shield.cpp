@@ -172,15 +172,18 @@ void ScanLoadedModules() {
 
 } // namespace
 
+SRWLOCK g_self_range_lock = SRWLOCK_INIT;
+
 void RegisterSelfCodeRange(uintptr_t base, size_t size) {
     if (!base || size == 0) return;
-    uint32_t idx = g_self_range_cnt.fetch_add(1, std::memory_order_acq_rel);
+    AcquireSRWLockExclusive(&g_self_range_lock);
+    uint32_t idx = g_self_range_cnt.load(std::memory_order_relaxed);
     if (idx < kMaxSelfRanges) {
         g_self_ranges[idx].beg = base;
         g_self_ranges[idx].end = base + size;
-    } else {
-        g_self_range_cnt.store(kMaxSelfRanges, std::memory_order_release);
+        g_self_range_cnt.store(idx + 1, std::memory_order_release);
     }
+    ReleaseSRWLockExclusive(&g_self_range_lock);
 }
 
 TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t eu4_base) {
@@ -309,8 +312,8 @@ bool ProbeForeignLexerHooks(uintptr_t eu4_base) {
         g_foreign_lexer_hooked.store(true, std::memory_order_release);
     }
 
-    // CLexer::GetQuotedString @ +0x170E360 (common target of EU4-Unicode-Patch / 52cn)
-    constexpr uintptr_t kRvaLexerGetQuotedString = 0x170E360;
+    // CLexer::GetQuotedString @ +0x170DF00 (eu4::RVA_Fn_LexerQuotedStr; target of EU4-Unicode-Patch / 52cn)
+    constexpr uintptr_t kRvaLexerGetQuotedString = 0x170DF00;
     auto ti_qstr = InspectTargetOwnership(eu4_base + kRvaLexerGetQuotedString, eu4_base);
     bool qstr_foreign = (ti_qstr.kind == OwnerKind::ForeignModule || ti_qstr.kind == OwnerKind::ForeignAnonymous);
     if (qstr_foreign) {

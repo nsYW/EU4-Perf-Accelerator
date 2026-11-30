@@ -471,8 +471,8 @@ __declspec(noinline) void SyncTokenHashTable() {
     if (!cur_tbl) {
         TokTable* fresh = BuildFreshTokenTableLocked(dbeg, dcnt);
         if (fresh) {
-            g_tok_synced_dyn.store(dcnt, std::memory_order_release);
             g_active_tok_tbl.store(fresh, std::memory_order_release);
+            g_tok_synced_dyn.store(dcnt, std::memory_order_release);
             char buf[180];
             sprintf_s(buf, "  [Parser v2.0] Built Umbra-12B O(1) TokenMap: %u keywords (dyn=%u) in %u slots",
                       fresh->entries.load(std::memory_order_relaxed), dcnt, kTokHashSize);
@@ -495,8 +495,8 @@ __declspec(noinline) void SyncTokenHashTable() {
             // Keep old table in retired list (freed on shutdown) -> 100% UAF-free, stays fast forever!
             TokTable* fresh = BuildFreshTokenTableLocked(dbeg, dcnt);
             if (fresh) {
-                g_tok_synced_dyn.store(dcnt, std::memory_order_release);
                 g_active_tok_tbl.store(fresh, std::memory_order_release);
+                g_tok_synced_dyn.store(dcnt, std::memory_order_release);
                 g_retired_tok_tbls.push_back(cur_tbl);
                 char buf[180];
                 sprintf_s(buf, "  [Parser v2.0] Dynamic tokens reset (%u -> %u); rebuilt TokenMap (%u entries) cleanly!",
@@ -517,11 +517,14 @@ __forceinline int32_t FastTokenLookupId(const char* key, uint32_t len) {
         return p ? *reinterpret_cast<const int32_t*>(p) : 0;
     }
 
+    // Reader loads synced_dyn BEFORE active_tok_tbl (matching writer's active_tok_tbl -> synced_dyn release order).
+    uint32_t synced = g_tok_synced_dyn.load(std::memory_order_acquire);
     TokTable* tbl = g_active_tok_tbl.load(std::memory_order_acquire);
-    if (!tbl || dcnt != g_tok_synced_dyn.load(std::memory_order_acquire)) {
+    if (!tbl || dcnt != synced) {
         SyncTokenHashTable();
+        synced = g_tok_synced_dyn.load(std::memory_order_acquire);
         tbl = g_active_tok_tbl.load(std::memory_order_acquire);
-        if (!tbl || dcnt != g_tok_synced_dyn.load(std::memory_order_acquire)) {
+        if (!tbl || dcnt != synced) {
             void* p = g_fn_token_lookup(reinterpret_cast<void*>(g_eu4_base + eu4::RVA_g_TokenMap), key);
             return p ? *reinterpret_cast<const int32_t*>(p) : 0;
         }
@@ -1164,7 +1167,8 @@ bool NormalizeAndCheckVfsPathStack(const char* fname,
 
     static constexpr const char* kDenySegs[] = {
         "logs", "save games", "shadercache", "dumps", "screenshots",
-        "map\\cache", "pdx_online_assets", "crashes", "pops_filestorage"
+        "map\\cache", "cache", "gfx\\fonts", "eu4-unicode", "plugins",
+        "pdx_online_assets", "crashes", "pops_filestorage"
     };
     for (const char* seg : kDenySegs) {
         if (HasPathSeg(norm, nlen, seg)) return false;
@@ -1172,7 +1176,8 @@ bool NormalizeAndCheckVfsPathStack(const char* fname,
     if (strstr(norm, "flagfiles") || strstr(norm, "settings.txt") ||
         strstr(norm, "dlc_load.json") || strstr(norm, "pdx_settings") ||
         strstr(norm, "dlc_signature") || strstr(norm, ".eu4") ||
-        strstr(norm, ".log") || strstr(norm, ".json") || strstr(norm, ".sqlite")) {
+        strstr(norm, ".fnt") || strstr(norm, ".log") ||
+        strstr(norm, ".json") || strstr(norm, ".sqlite")) {
         return false;
     }
 
@@ -2080,8 +2085,10 @@ void OnStartupPhaseDone() {
     }
 }
 
-void ShutdownParserAccel() {
-    OnStartupPhaseDone();
+void ShutdownParserAccel(bool process_terminating) {
+    if (!process_terminating) {
+        OnStartupPhaseDone();
+    }
     g_lexer_installed = false;
     g_fixed_installed = false;
     g_vfs_installed   = false;

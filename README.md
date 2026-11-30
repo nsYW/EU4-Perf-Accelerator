@@ -65,9 +65,15 @@ To override auto-detection, set `profile = universal`, `profile = mt30`, or `pro
 
 ---
 
-## Technical Architecture (v1.0.3)
+## Technical Architecture (v2.0.0)
 
 Each optimization follows a strict **Paradox Bug → Fix** design, preserving 100% bit-exact game semantics.
+
+### What's New in v2.0.0
+- **Third-Party Plugin Compatibility Shield ([`src/compat_shield.cpp`](src/compat_shield.cpp) + `P1/P3 v2.0`)**: Detects third-party plugin hooks at launch, uses **0-byte `.text` VTable interception** with atomic fallback on non-ASCII bytes for `CTextLexer`, and excludes font and runtime cache directories from `P3` VFS caching for clean coexistence with other plugins.
+- **AVX2 Lexer Kernels, Umbra-12B `TokenMap` & Auto-Reclaiming VFS Cache ([`src/parser_simd_avx2.cpp`](src/parser_simd_avx2.cpp), [`src/parser_accel.cpp`](src/parser_accel.cpp))**: Runtime CPUID-dispatched AVX2/BMI1 kernels (2-nibble `VPSHUFB`, 32B/step), 12-byte inline-prefix Umbra hash slots, zero-allocation stack VFS normalization, and automatic reclamation of startup VFS directory cache RAM upon reaching the Main Menu.
+- **x64 JIT v2.0 + 1-Witness Adaptive Event Shortcut + Religion False-Positive Removal ([`src/jit_x64.cpp`](src/jit_x64.cpp), [`src/var_accel_events.inl`](src/var_accel_events.inl), [`src/rk_accel.cpp`](src/rk_accel.cpp))**: Upgrades JIT slabs to **W^X dual-mapping (`PAGE_EXECUTE_READ`) + Granlund-Montgomery magic division/round/mod + hot/cold splitting + Mini-SSA**; adds **K-SWI Tier-0 + 1-Witness pure-leaf adaptive short-circuiting** (skipping `1.75M+` event checks across 776 M&T 3.0 days); removes 2 false-positive religion hooks (`0x9FBCE0`/`0xA0C6D0`), cutting `RefreshKnowledge` religion rebuilds by **99.4%**, and hooks `ChangeTags` in `UNIVERSAL_NATIVE` so tag formations always invalidate caches cleanly.
+- **Core Infrastructure ([`src/async_log.cpp`](src/async_log.cpp), [`src/os_tune.cpp`](src/os_tune.cpp), [`src/mod_detect.cpp`](src/mod_detect.cpp))**: Lock-free SPSC async logger (overwrites per launch, permanently ≤ 8 KB), hybrid P/E-core scheduling with EcoQoS disable, ZIP archive (EOCD) & bracket-safe mod detection, and modular `.inl` decomposition of `var_accel`.
 
 ### Part 1: Universal Native C++ Engine & Startup Acceleration ([`src/rk_accel.cpp`](src/rk_accel.cpp), [`src/parser_accel.cpp`](src/parser_accel.cpp))
 Active on **Vanilla and all mods** (`profile = auto` / `universal` / `mt30`):
@@ -179,9 +185,8 @@ The `eu4.exe` path is optional; when omitted (e.g., in GitHub Actions), PE byte 
   - `N4` (`CountryCalcMod` + `Pass2` Clear Skip): **`76,049`** full 28,152-byte struct + 5,176-byte array + 32-string content checks → **`0 mismatches`**.
   - `N1` (`AI CalcProvinceValue`): **`4,885,519`** skipped-province checks → **`0 mismatches`**.
   - `CVariables`, Triggers & x64 JIT: **`394,214,945`** live trigger/event checks + `11.91M` `FastSaveWrite` live save audit + 200+ arithmetic/overflow/div-by-zero unit tests → **`0 mismatches`**.
-- **Multi-Year Dual-Save Invariant Audits (OFF vs ON, v1.0.3)**: Full save-file audits on **M&T 3.0** (`1356 → 1359.2.10`, 3 Jan-2 / Feb-1 annual cycles, `5,657` provinces / `1,324` countries / `12.03M` variables, including `Class_Total`, `SF_Total`, `Class_Wealth`, `Land_Travel`, `pv_ce`, and production/infrastructure tiers) and **Anbennar** (`1444.11.11 → 1446.11.11`, `7,038` provinces / `1,869` countries, Base Tax/Prod/MP & Estates/Privileges) confirmed clean parity with `0` hidden gameplay bugs.
-- **Red-Team Static Security & Concurrency Audit (v1.0.3)**: Audited across all parser, VFS, save-writer, native-loop, and diagnostic modules, hardening `CVariables` `bound_head` identity checks, `TokenMap` torn-read & non-destructive shrink fallback, `userdir.txt` / Proton case-collision VFS isolation, `N5` reentrancy epoch guards, and `DllMain` / SEH Loader-Lock safety.
-- **Offline Self-Test (`test_offline.exe`)**: Validates all `48` inline prologues, `8` mid-function patch sites, `51` VTable slots, `27` `FastParseFixedPointAscii` edge cases, `ntdll` shield instruction decoding, all `17` `version.dll` proxy exports with live `GetFileVersionInfoSizeW` forwarding, and an 800,000-op 16-thread `mimalloc` concurrency stress test.
+- **Multi-Year Dual-Save Invariant Audits (OFF vs ON)**: Full save-file audits on **M&T 3.0** (`1356 → 1359.2.15`, multiple Jan-2 / Feb-1 annual cycles, `5,657` provinces / `1,324` countries / `12.03M` variables, including `Class_Total`, `SF_Total`, `Class_Wealth`, `Land_Travel`, Communication Efficiency (CE), and production/infrastructure tiers) and **Anbennar** (`1444.11.11 → 1446.11.25`, `7,038` provinces / `1,869` countries, Base Tax/Prod/MP, Estates/Privileges & discovery propagation) confirmed clean parity with `0` hidden gameplay bugs.
+- **Offline Self-Test (`test_offline.exe`, 15/15 PASS)**: Validates all `48` inline prologues, `8` mid-function patch sites, `51` VTable slots, `108,028` JIT v2.0 machine-code checks, 3,000-buffer AVX2 guard-page fuzzing, 500,000-string fixed-point fuzzing, `ntdll` shield instruction decoding, all `17` `version.dll` proxy exports with live `GetFileVersionInfoSizeW` forwarding, 8-thread lock-free logger stress, ModDetect v2 JSON/ZIP tests, and an 800,000-op 16-thread `mimalloc` concurrency stress test.
 - **Process Exit Safety**: `DllMain(DLL_PROCESS_DETACH)` checks `lpvReserved != nullptr` so process termination flushes reports without suspending exiting threads.
 
 ---

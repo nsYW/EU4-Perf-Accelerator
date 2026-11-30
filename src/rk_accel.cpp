@@ -2256,7 +2256,10 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
     bool dirty_hooks_ok = true;
 
     if (need_dirty_hooks) {
-        // Hook ALL verified runtime owner/religion (including ProvSetReligion2/3!) + core/claim mutators.
+        // Hook ALL verified runtime owner/religion + core/claim mutators.
+        // Note: 0x9FBCE0 & 0xA0C6D0 do NOT write CProvince+0x440 (they only execute `mov qword ptr [rsp+0x40], 4`,
+        // whose bytes `44 24 40 04 00 00 00` falsely matched `40 04 00 00`; 0xA0C6D0 is called by CtryMod_34DEA0!).
+        // ProvSetReligion (0xA15C60) is the ONLY runtime writer to CProvince+0x440 in the entire CProvince module.
         bool dpre = perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner.rva,
                                              eu4::kHookProvSetOwner.prologue, eu4::kHookProvSetOwner.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner2.rva,
@@ -2265,10 +2268,6 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                              eu4::kHookProvSetOwner3.prologue, eu4::kHookProvSetOwner3.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetReligion.rva,
                                              eu4::kHookProvSetReligion.prologue, eu4::kHookProvSetReligion.len) &&
-                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetReligion2.rva,
-                                             eu4::kHookProvSetReligion2.prologue, eu4::kHookProvSetReligion2.len) &&
-                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetReligion3.rva,
-                                             eu4::kHookProvSetReligion3.prologue, eu4::kHookProvSetReligion3.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvAddCore.rva,
                                              eu4::kHookProvAddCore.prologue, eu4::kHookProvAddCore.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvRemCore.rva,
@@ -2284,8 +2283,6 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner2) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner3) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion2) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion3) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddCore, &g_cc_dirty) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemCore, &g_cc_dirty) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvXferClaim, &g_cc_dirty) &&

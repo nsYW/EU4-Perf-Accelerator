@@ -193,6 +193,7 @@ void InitPlugin(HMODULE hMod) {
             sprintf_s(mcfg.stats_path, "%seu4_perf_mt_custom.txt", dir);
             mt_custom::InitMtCustom(eu4_base, mcfg);
         }
+        eu4_log::FlushAll();
     }
 }
 

@@ -527,11 +527,20 @@ struct X64Asm {
             size_t cold_jz_fail = ColdJcc8(0x74);
             EmitColdJmpToHot(hot_resume);
             ColdPatch8(cold_jz_fail);
-            // Allocation OOM fallback (practically impossible): skip store and jump past store
-            // Emit store right at hot_resume, so cold_jz_fail jumps to after_store (patched below).
+            // Allocation OOM fallback (all prior dirty chunks were already flushed before this alloc):
+            // return safely from the JIT block without dereferencing null r10!
+            CB(0x48, 0x83, 0xC4, 0x38); // add rsp, 0x38
+            CB(0x41, 0x5F);             // pop r15
+            CB(0x41, 0x5E);             // pop r14
+            CB(0x41, 0x5D);             // pop r13
+            CB(0x41, 0x5C);             // pop r12
+            CB(0x5F);                   // pop rdi
+            CB(0x5E);                   // pop rsi
+            CB(0x5D);                   // pop rbp
+            CB(0x5B);                   // pop rbx
+            CB(0xC3);                   // ret
+
             EmitStoreValToR10(val_off);
-            size_t after_store = code.size();
-            EmitColdJmpToHot(after_store);
 
             cached_dst_ci = ci;
             cached_dst_nonnull = true;
@@ -1191,6 +1200,7 @@ JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count) {
         }
     }
 
+    a.FlushPendingDirtyBits();
     op_offsets[count] = a.code.size();
     a.EmitEpilogue();
     a.FinalizeColdSplit();

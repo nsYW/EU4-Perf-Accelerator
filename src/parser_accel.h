@@ -47,7 +47,7 @@ struct ParserStats {
 
 bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg);
 void OnStartupPhaseDone();
-void ShutdownParserAccel();
+void ShutdownParserAccel(bool process_terminating = false);
 ParserStats GetParserStats();
 
 // Exposed for offline unit testing in test_offline.cpp.

@@ -61,8 +61,9 @@ HANDLE EnsureChannelHandle(uint32_t ch_id) {
     Channel& ch = g_log.channels[ch_id];
     if (ch.handle != INVALID_HANDLE_VALUE) return ch.handle;
     if (!ch.used || !ch.path[0]) return INVALID_HANDLE_VALUE;
-    ch.handle = CreateFileA(ch.path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Overwrite cleanly once per process launch so eu4_perf_accel.log stays small (<= 8 KB) and never bloats disk.
+    ch.handle = CreateFileA(ch.path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     return ch.handle;
 }
 
@@ -205,6 +206,10 @@ void StartBackgroundDrainThread() {
     if (!g_log.thread_started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
     }
+    // Pin our DLL in memory so a rogue FreeLibrary can never unmap the background drain thread.
+    HMODULE hPin = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCSTR>(&DrainThreadProc), &hPin);
     HANDLE h = CreateThread(nullptr, 0, &DrainThreadProc, nullptr, 0, nullptr);
     if (h) {
         g_log.drain_thread = h;
@@ -342,11 +347,14 @@ void ShutdownAsyncLogger(bool process_terminating) {
         return;
     }
 
+    bool had_thread = false;
     if (g_log.wake_event) {
         SetEvent(g_log.wake_event);
     }
+    // Never WaitForSingleObject(drain_thread) inside DllMain (would deadlock on OS Loader Lock).
+    // The DLL is pinned via GET_MODULE_HANDLE_EX_FLAG_PIN while drain_thread is active.
     if (g_log.drain_thread) {
-        WaitForSingleObject(g_log.drain_thread, 500);
+        had_thread = true;
         CloseHandle(g_log.drain_thread);
         g_log.drain_thread = nullptr;
     }
@@ -363,7 +371,8 @@ void ShutdownAsyncLogger(bool process_terminating) {
     }
     ReleaseSRWLockExclusive(&g_log.drain_lock);
 
-    if (g_log.wake_event) {
+    // Only close wake_event if no background thread could still be waking up on it.
+    if (g_log.wake_event && !had_thread) {
         CloseHandle(g_log.wake_event);
         g_log.wake_event = nullptr;
     }

@@ -2,7 +2,7 @@ EU4 性能加速插件（1.37.5.0 Inca x64）
   
    面向 《欧陆风云 4》1.37.5.0（Steam Windows x64） 的原生 C++ 性能优化插件。
 
-   1. 将plugins文件夹解压入 EU4游戏根目录（已有旧版双字节补丁者无须将version.dll解压入根目录）。默认 profile = auto 会在每次启动时根据当前播放集自动匹配 universal 或 mt30 模式。
+   1. 将plugins文件夹解压入 EU4游戏根目录（已有旧版双字节补丁或其他 plugin 引导器者无须将version.dll解压入根目录）。默认 profile = auto 会在每次启动时根据当前播放集自动匹配 universal 或 mt30 模式。
    2. 正常启动游戏。运行日志输出在同目录 eu4_perf_accel.log 中；如需记录每日耗时，将配置项 log_bench 改为 1 即可。
 
 EU4 Performance Accelerate Plugin (1.37.5.0 Inca x64)

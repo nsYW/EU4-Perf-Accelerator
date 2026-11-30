@@ -42,7 +42,7 @@ cl /nologo /O2 /W4 /wd4324 /utf-8 /MT /EHsc /std:c++20 /arch:AVX2 /fp:precise /c
     /Fo:"build\parser_simd_avx2.obj"
 if errorlevel 1 (popd & exit /b 1)
 
-echo [1/3] Compiling eu4_perf_accel.dll (v2.0.0-dev) ...
+echo [1/3] Compiling eu4_perf_accel.dll (v2.0.0) ...
 cl /nologo /O2 /W4 /wd4324 /utf-8 /MT /EHsc /std:c++20 /fp:precise /LD ^
     /I"." ^
     /I"third_party\mimalloc\include" ^

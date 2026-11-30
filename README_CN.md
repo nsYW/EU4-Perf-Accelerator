@@ -65,9 +65,15 @@ v1.0 默认启用 `profile = auto`（实现见 [`src/mod_detect.cpp`](src/mod_de
 
 ---
 
-## 核心技术实现（`v1.0.3`）
+## 核心技术实现（`v2.0.0`）
 
 每项优化均遵循 **Paradox Bug → 修复方式** 的严格等价重构原则，保证 100% 比特精确。
+
+### `v2.0.0` 架构升级亮点
+- **第三方插件兼容护盾（[`src/compat_shield.cpp`](src/compat_shield.cpp) + `P1/P3 v2.0`）**：启动期自动检测第三方插件钩子，`P1` 词法采用 **0 字节 `.text` 纯虚表**挂钩并在遇到非 ASCII 字节时原地原子回退，`P3` VFS 缓存自动跳过字体与运行期动态缓存目录，确保与其他插件平稳共存。
+- **AVX2 词法内核、Umbra-12B `TokenMap` 与零分配 VFS 缓存（[`src/parser_simd_avx2.cpp`](src/parser_simd_avx2.cpp)、[`src/parser_accel.cpp`](src/parser_accel.cpp)）**：运行期 CPUID 动态派发 AVX2/BMI1（2-nibble `VPSHUFB` 32 字节/拍扫描），`TokenMap` 升级为 12 字节内联前缀哈希表，到达主菜单后自动回收启动期 VFS 目录缓存内存。
+- **x64 JIT v2.0 + 1-Witness 自适应事件短路 + 宗教误报根除（[`src/jit_x64.cpp`](src/jit_x64.cpp)、[`src/var_accel_events.inl`](src/var_accel_events.inl)、[`src/rk_accel.cpp`](src/rk_accel.cpp)）**：JIT 升级为 **W^X 双映射（常驻 `PAGE_EXECUTE_READ`）+ Granlund-Montgomery 魔数除法/取整/取模 + 冷热代码分离 + Mini-SSA**；事件系统新增 **K-SWI Tier-0 + 1-Witness 纯叶子自适应短路**（M&T 3.0 776 天额外跳过 `175 万+` 事件）；移除 `0x9FBCE0`/`0xA0C6D0` 两处宗教误报钩子使 `RefreshKnowledge` 宗教重建暴降 **99.4%**，并在 `UNIVERSAL_NATIVE` 补齐 `ChangeTags` 缓存失效联动。
+- **基础设施升级（[`src/async_log.cpp`](src/async_log.cpp)、[`src/os_tune.cpp`](src/os_tune.cpp)、[`src/mod_detect.cpp`](src/mod_detect.cpp)）**：无锁 SPSC 异步日志（每次启动覆盖写，永久 ≤ 8 KB 零磁盘累积）、混合架构 CPU 大核优先调度与关闭 EcoQoS、支持 ZIP 归档（EOCD）与含 `]` 字符 Mod 名的自动探测，以及 `var_accel` 六模块 `.inl` 拆分重构。
 
 ### 一、通用原生 C++ 引擎与启动加速层（[`src/rk_accel.cpp`](src/rk_accel.cpp)、[`src/parser_accel.cpp`](src/parser_accel.cpp)）
 对 **EU4 原版及所有 Mod** 生效（`profile = auto` / `universal` / `mt30`）：
@@ -125,7 +131,7 @@ v1.0 默认启用 `profile = auto`（实现见 [`src/mod_detect.cpp`](src/mod_de
 1. 从最新 [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) 下载 `EU4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
 2. 按你的游戏环境二选一解压至 `<EU4 游戏根目录>`（含 `eu4.exe` 的目录）：
    - **未装过插件引导器（纯英文原版 / 根目录无 `version.dll`）**：将压缩包内的 `version.dll` 与 `plugins\` 文件夹一起解压到 `<EU4 游戏根目录>`。内置的 `version.dll` 为极简开源透明代理加载器（源码见 [`src/loader/`](src/loader/)），仅将系统 `System32\version.dll` 的 17 个接口无损转发，且仅在宿主为 `eu4.exe` 时加载 `plugins\*.dll`，开箱即用。
-   - **已装双字节汉化补丁（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\eu4_perf_accel.dll` 和 `plugins\eu4_perf_accel.ini` 复制进 `<EU4 游戏根目录>\plugins\` 即可。
+   - **已装双字节汉化补丁或第三方插件引导器（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\eu4_perf_accel.dll` 和 `plugins\eu4_perf_accel.ini` 复制进 `<EU4 游戏根目录>\plugins\` 即可。
 
    最终目录结构如下：
    ```text
@@ -179,9 +185,8 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
   - `N4`（`CountryCalcMod` + `Pass2` 冗余重建跳过）：全量 28,152 字节结构体 + 5,176 字节主数组 + 32 个字符串逐位校验 **`76,049`** 次 → **`0` 误差**；
   - `N1`（`AI CalcProvinceValue`）：累计校验 **`4,885,519`** 次过滤省份 → **`0` 误差**；
   - `CVariables`、触发器与 x64 JIT：实机触发器/事件影子校验 **`394,214,945`** 次 + `1,191 万` 变量 `FastSaveWrite` 实机存档核验 + 200+ 组溢出/饱和/除零单测 → **`0` 误差**。
-- **多年同档双存档全量审计（原版关 vs 加速开，v1.0.3）**：在 **M&T 3.0**（`1356 → 1359.2.10`，覆盖 3 轮 1月2日/2月1日年度结算，5,657 省份 / 1,324 国家 / 1,203 万条变量，核验 `Class_Total`、`SF_Total`、`Class_Wealth`、`Land_Travel`、`pv_ce` 与产业/基建全指标）与 **安本纳尔**（`1444.11.11 → 1446.11.11`，7,038 省份 / 1,869 国家，税产人/阶层/特权全核验）上完成完整双档比对，零隐藏逻辑 Bug。
-- **双红队静态安全与并发审计（v1.0.3）**：对解析器、VFS、存档直写、原生关系循环与诊断采样器完成全量红队静态审计，加固了 `CVariables` `bound_head` 一致性校验、`TokenMap` 撕裂读与缩容安全回退、`userdir.txt`/Proton 大小写冲突隔离、`N5` 重入 epoch 防护及 `DllMain`/SEH Loader-Lock 死锁防护。
-- **离线验证套件（`test_offline.exe`）**：覆盖全部 `48` 个内联入口字节、`8` 处中段补丁点、`51` 个虚表槽位、`27` 组定点数解析边界单测、`ntdll` 保护层指令解码、`version.dll` 全部 17 项导出及 `GetFileVersionInfoSizeW` 实时转发验证，以及 16 线程 80 万次 `mimalloc` 并发压力测试。
+- **多年同档双存档全量审计（原版关 vs 加速开）**：在 **M&T 3.0**（`1356 → 1359.2.15`，覆盖多轮 1月2日/2月1日年度结算，5,657 省份 / 1,324 国家 / 1,203 万条变量，核验 `Class_Total`、`SF_Total`、`Class_Wealth`、`Land_Travel`、通信效率 CE 与产业/基建全指标）与 **安本纳尔**（`1444.11.11 → 1446.11.25`，7,038 省份 / 1,869 国家，税产人/阶层/特权与视野传播全核验）上完成完整双档比对，零隐藏逻辑 Bug。
+- **离线验证套件（`test_offline.exe`，15/15 全过）**：覆盖全部 `48` 个内联入口字节、`8` 处中段补丁点、`51` 个虚表槽位、`108,028` 项 JIT v2.0 机器码校验、3,000 组 AVX2 护栏页防越界 fuzz、50 万次定点数 fuzz、`ntdll` 保护层指令解码、`version.dll` 全部 17 项导出及 `GetFileVersionInfoSizeW` 实时转发验证、8 线程无锁日志压测、ModDetect v2 JSON/ZIP 单测以及 16 线程 80 万次 `mimalloc` 并发压力测试。
 - **安全退出处理**：`DllMain(DLL_PROCESS_DETACH)` 区分进程终止（`lpvReserved != nullptr`）与动态卸载，在进程退出阶段仅执行日志落盘，不挂起或恢复退出中的线程。
 
 ---

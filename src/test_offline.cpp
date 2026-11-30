@@ -355,6 +355,40 @@ static bool RunJitV2FuzzAndWxTests() {
         delete c0;
     }
 
+    // 4. Regression test: JCC targeting epilogue (target_ip == count) when last op wrote a variable!
+    // Must flush pending dirty bits BEFORE op_offsets[count], so skipped branches never execute FlushPendingDirtyBits!
+    {
+        std::vector<MicroOp> bops(3);
+        // var_id in chunk 12 (slot 73 -> offset 0x124, exact pattern from M&T 3.0 live test)
+        const uint16_t vid = static_cast<uint16_t>((12u << kChunkShift) | 73u);
+        bops[0].op = MOP_JZ_CHECK_IMM; bops[0].lhs_id = vid; bops[0].imm = 10;    bops[0].target_ip = 3;
+        bops[1].op = MOP_JZ_CHECK_IMM; bops[1].lhs_id = vid; bops[1].imm = 50000; bops[1].target_ip = 3;
+        bops[2].op = MOP_SET_IMM;      bops[2].lhs_id = vid; bops[2].imm = 50000;
+        JitBlockFn bfn = eu4_jit::CompileBlockToX64(bops.data(), 3);
+        if (!bfn) { printf("[FAIL] JIT v2 branch-to-epilogue compile failed\n"); return false; }
+
+        // Case A: chunk 12 is null (v == 0 < 10) -> MUST skip without crashing or allocating or marking dirty!
+        FlatTable tbl_skip{};
+        bfn(&tbl_skip, &tbl_skip, nullptr, 0, &rt);
+        if (tbl_skip.chunks[12] != nullptr || tbl_skip.has_dirty != 0) {
+            printf("[FAIL] JIT v2 branch-to-epilogue leaked dirty write on skipped branch!\n");
+            return false;
+        }
+        // Case B: v == 60000 >= 50000 -> MUST execute write and mark present/dirty!
+        FlatTable tbl_hit{};
+        VarChunk* c12 = TestAllocChunk(&tbl_hit, 12);
+        c12->val[73] = 60000;
+        bfn(&tbl_hit, &tbl_hit, nullptr, 0, &rt);
+        const uint64_t bit = 1ULL << (73u & 63u);
+        if (c12->val[73] != 50000 || (c12->present[1] & bit) == 0 || (c12->dirty[1] & bit) == 0 || tbl_hit.has_dirty == 0) {
+            printf("[FAIL] JIT v2 branch-to-epilogue missed dirty write on taken branch!\n");
+            delete c12;
+            return false;
+        }
+        delete c12;
+        ++total_checks;
+    }
+
     printf("[PASS] JIT v2.0 W^X Dual-Mapping (PAGE_EXECUTE_READ) + Magic-Div/Mul/Round/Mod verified BIT-EXACT (%llu checks)!\n",
            static_cast<unsigned long long>(total_checks));
     return true;

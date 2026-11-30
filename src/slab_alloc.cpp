@@ -366,7 +366,9 @@ struct NtdllHookBackup {
 };
 
 struct SlabSuspendGuard {
-    std::vector<HANDLE> handles;
+    static constexpr size_t kMaxSuspended = 256;
+    HANDLE handles[kMaxSuspended]{};
+    size_t count = 0;
     void SuspendOthers(uintptr_t patch_start, size_t patch_len) {
         DWORD self_tid = GetCurrentThreadId();
         DWORD self_pid = GetCurrentProcessId();
@@ -377,6 +379,7 @@ struct SlabSuspendGuard {
         if (Thread32First(snap, &te)) {
             do {
                 if (te.th32OwnerProcessID == self_pid && te.th32ThreadID != self_tid) {
+                    if (count >= kMaxSuspended) break;
                     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
                     if (h) {
                         if (SuspendThread(h) != static_cast<DWORD>(-1)) {
@@ -398,7 +401,7 @@ struct SlabSuspendGuard {
                                     }
                                 }
                             }
-                            if (h) handles.push_back(h);
+                            if (h) handles[count++] = h;
                         } else {
                             CloseHandle(h);
                         }
@@ -409,9 +412,11 @@ struct SlabSuspendGuard {
         CloseHandle(snap);
     }
     ~SlabSuspendGuard() {
-        for (HANDLE h : handles) {
-            ResumeThread(h);
-            CloseHandle(h);
+        for (size_t i = 0; i < count; ++i) {
+            if (handles[i]) {
+                ResumeThread(handles[i]);
+                CloseHandle(handles[i]);
+            }
         }
     }
 };
@@ -591,6 +596,11 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
     }
     FlushInstructionCache(GetCurrentProcess(), g_ntdll_tramp_page, 4096);
     MemoryBarrier();
+
+    // Pin DLL in memory permanently once ntdll Rtl*Heap shields are installed so FreeLibrary can never unmap them.
+    HMODULE hPin = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCSTR>(&DetourRtlFreeHeap), &hPin);
 
     void* detours[3] = {
         reinterpret_cast<void*>(&DetourRtlFreeHeap),

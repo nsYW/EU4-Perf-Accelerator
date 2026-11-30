@@ -49,7 +49,7 @@ void RegisterSelfCodeRange(uintptr_t base, size_t size);
 // Inspect a target function address to see if it starts with a jump/detour and who owns the destination.
 TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t eu4_base);
 
-// Probes EU4 parser/lexer entrypoints (0x170E700, 0x170E360) for foreign .text detours.
+// Probes EU4 parser/lexer entrypoints (0x170E700, 0x170DF00) for foreign .text detours.
 // Returns true if a foreign hook is currently installed on CLexer::GetNextToken or GetQuotedString.
 bool ProbeForeignLexerHooks(uintptr_t eu4_base);
 
