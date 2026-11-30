@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include "slab_alloc.h"
+#include "async_log.h"
+#include "compat_shield.h"
 #include "mimalloc.h"
 #include <atomic>
 #include <cstdio>
@@ -19,15 +21,19 @@ constexpr uintptr_t kIatHeapReAllocRva = 0x1B665B8;
 constexpr uintptr_t kIatHeapSizeRva    = 0x1B665C8;
 
 constexpr size_t kMaxMimallocBytes = 16ULL * 1024 * 1024;
+constexpr uint32_t kStatFlushMask  = 63u;
 
 uintptr_t g_eu4_base = 0;
-std::atomic<HANDLE> g_crt_heap{nullptr};
-std::atomic<bool> g_accept_new{false};
+alignas(128) std::atomic<HANDLE> g_crt_heap{nullptr};
+alignas(128) std::atomic<bool>   g_accept_new{false};
 bool g_initialized = false;
 
-alignas(64) std::atomic<uint64_t> g_passthrough_allocs{0};
-alignas(64) std::atomic<uint64_t> g_cross_dll_frees{0};
+alignas(128) std::atomic<uint64_t> g_passthrough_allocs{0};
+alignas(128) std::atomic<uint64_t> g_cross_dll_frees{0};
 uint64_t g_shielded_hooks = 0;
+
+thread_local uint32_t t_passthrough_batch = 0;
+thread_local uint32_t t_cross_free_batch  = 0;
 
 using FnHeapAlloc   = LPVOID(WINAPI*)(HANDLE, DWORD, SIZE_T);
 using FnHeapFree    = BOOL(WINAPI*)(HANDLE, DWORD, LPVOID);
@@ -49,6 +55,7 @@ FnRtlSizeHeap       g_orig_rtl_size_heap    = nullptr;
 
 uint8_t* g_ntdll_tramp_page = nullptr;
 size_t   g_ntdll_tramp_used = 0;
+bool     g_ntdll_tramp_near = false;
 
 __forceinline HANDLE GetEu4CrtHeap() {
     HANDLE h = g_crt_heap.load(std::memory_order_relaxed);
@@ -65,7 +72,10 @@ __forceinline size_t AlignReq16(size_t bytes) {
 
 BOOLEAN NTAPI DetourRtlFreeHeap(PVOID hHeap, ULONG flags, PVOID BaseAddress) {
     if (BaseAddress && mi_is_in_heap_region(BaseAddress)) {
-        g_cross_dll_frees.fetch_add(1, std::memory_order_relaxed);
+        if ((++t_cross_free_batch & kStatFlushMask) == 0u) {
+            g_cross_dll_frees.fetch_add(64, std::memory_order_relaxed);
+            t_cross_free_batch = 0;
+        }
         mi_free(BaseAddress);
         return TRUE;
     }
@@ -116,7 +126,10 @@ LPVOID WINAPI DetourHeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes) {
         void* p = (dwFlags & HEAP_ZERO_MEMORY) ? mi_zalloc(req) : mi_malloc(req);
         if (p) return p;
     }
-    g_passthrough_allocs.fetch_add(1, std::memory_order_relaxed);
+    if ((++t_passthrough_batch & kStatFlushMask) == 0u) {
+        g_passthrough_allocs.fetch_add(64, std::memory_order_relaxed);
+        t_passthrough_batch = 0;
+    }
     return g_orig_heap_alloc(hHeap, dwFlags, dwBytes);
 }
 
@@ -186,16 +199,19 @@ size_t DecodeSafeX64InsnLen(const uint8_t* p) {
     }
 
     size_t i = 0;
-
     uint8_t rex = 0;
     if ((p[i] & 0xF0) == 0x40) {
         rex = p[i++];
     }
     uint8_t op = p[i++];
 
-    if ((op & 0xF0) == 0x50) return i;
+    if ((op & 0xF0) == 0x50) return i; // push / pop r64
+    if (op == 0x90) return i;          // nop
 
-    if (op == 0x90) return i;
+    // mov r32, imm32 (or mov r64, imm64 if REX.W)
+    if (op >= 0xB8 && op <= 0xBF) {
+        return i + ((rex & 0x08) ? 8 : 4);
+    }
 
     if (op == 0x83) {
         uint8_t modrm = p[i++];
@@ -209,14 +225,22 @@ size_t DecodeSafeX64InsnLen(const uint8_t* p) {
         return 0;
     }
 
-    if (op == 0x89 || op == 0x8B || op == 0x31 || op == 0x33 || op == 0x85 || op == 0x8D) {
+    if (op == 0xC7) {
+        uint8_t modrm = p[i++];
+        if ((modrm & 0xC0) == 0xC0) return i + 4;
+        return 0;
+    }
+
+    // mov / xor / test / lea / movsxd (r/m, reg or reg, r/m)
+    if (op == 0x88 || op == 0x89 || op == 0x8A || op == 0x8B ||
+        op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 ||
+        op == 0x84 || op == 0x85 || op == 0x8D || op == 0x63) {
         uint8_t modrm = p[i++];
         uint8_t mod = modrm >> 6;
         uint8_t rm  = modrm & 7;
         if (mod == 3) return i;
-        if (mod == 0 && rm == 5) return 0;
+        if (mod == 0 && rm == 5) return 0; // RIP-relative
         if (rm == 4) {
-
             uint8_t sib = p[i++];
             uint8_t base = sib & 7;
             if (mod == 0 && base == 5) return i + 4;
@@ -226,7 +250,6 @@ size_t DecodeSafeX64InsnLen(const uint8_t* p) {
         if (mod == 2) return i + 4;
     }
 
-    (void)rex;
     return 0;
 }
 
@@ -241,6 +264,17 @@ size_t ComputeSafePrologueLen(const uint8_t* fn, size_t min_bytes) {
     return total;
 }
 
+bool FitsRel32(uintptr_t src_after_jmp, uintptr_t dst) {
+    int64_t diff = static_cast<int64_t>(dst) - static_cast<int64_t>(src_after_jmp);
+    return diff >= INT32_MIN && diff <= INT32_MAX;
+}
+
+void WriteRel32Jmp(uint8_t* dst, uintptr_t target) {
+    int64_t diff = static_cast<int64_t>(target) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(dst) + 5);
+    dst[0] = 0xE9;
+    *reinterpret_cast<int32_t*>(dst + 1) = static_cast<int32_t>(diff);
+}
+
 void WriteAbsJmp64(uint8_t* dst, uint64_t target) {
     dst[0] = 0xFF;
     dst[1] = 0x25;
@@ -248,10 +282,87 @@ void WriteAbsJmp64(uint8_t* dst, uint64_t target) {
     *reinterpret_cast<uint64_t*>(dst + 6) = target;
 }
 
+uint8_t* AllocNearNtdllTrampPage(uintptr_t anchor_addr, bool& out_is_near) {
+    out_is_near = false;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+    const uintptr_t max_dist = 0x6C000000ULL; // ±1.75 GB safe rel32 margin
+
+    uintptr_t min_addr = (anchor_addr > max_dist) ? (anchor_addr - max_dist) : gran;
+    if (min_addr < reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress))
+        min_addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    uintptr_t max_addr = anchor_addr + max_dist;
+    if (max_addr > reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress))
+        max_addr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+
+    min_addr = (min_addr + gran - 1) & ~(gran - 1);
+    max_addr = (max_addr & ~(gran - 1)) - 1;
+
+    using FnVirtualAlloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    auto fn = kb ? reinterpret_cast<FnVirtualAlloc2>(GetProcAddress(kb, "VirtualAlloc2")) : nullptr;
+
+    if (fn && min_addr + 4096 <= max_addr) {
+        MEM_ADDRESS_REQUIREMENTS req{};
+        req.LowestStartingAddress = reinterpret_cast<PVOID>(min_addr);
+        req.HighestEndingAddress  = reinterpret_cast<PVOID>(max_addr);
+        MEM_EXTENDED_PARAMETER param{};
+        param.Type    = MemExtendedParameterAddressRequirements;
+        param.Pointer = &req;
+
+        // Allocate strictly PAGE_READWRITE (W^X: flipped to PAGE_EXECUTE_READ before patching ntdll!)
+        void* p = fn(GetCurrentProcess(), nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &param, 1);
+        if (p) {
+            memset(p, 0xCC, 4096);
+            out_is_near = true;
+            return reinterpret_cast<uint8_t*>(p);
+        }
+    }
+
+    // Fallback: VirtualQuery scan near ntdll
+    for (int dir = 0; dir < 2; ++dir) {
+        uintptr_t cur = (dir == 0) ? ((anchor_addr + 0x02000000ULL) & ~(gran - 1))
+                                   : ((anchor_addr > 0x02000000ULL) ? ((anchor_addr - 0x02000000ULL) & ~(gran - 1)) : min_addr);
+        for (int tries = 0; tries < 2048; ++tries) {
+            if (cur < min_addr || cur > max_addr) break;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof(mbi))) break;
+            if (mbi.State == MEM_FREE && mbi.RegionSize >= 4096) {
+                uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) & ~(gran - 1);
+                if (cand >= min_addr && cand + 4096 <= max_addr) {
+                    void* p = VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (p) {
+                        memset(p, 0xCC, 4096);
+                        out_is_near = true;
+                        return reinterpret_cast<uint8_t*>(p);
+                    }
+                }
+            }
+            if (dir == 0) {
+                uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                if (next <= cur) break;
+                cur = (next + gran - 1) & ~(gran - 1);
+            } else {
+                uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                if (base <= min_addr + gran) break;
+                cur = (base - gran) & ~(gran - 1);
+            }
+        }
+    }
+
+    // Last resort: arbitrary RW page (will require 14-byte abs jump)
+    void* p = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (p) memset(p, 0xCC, 4096);
+    return reinterpret_cast<uint8_t*>(p);
+}
+
 struct NtdllHookBackup {
     uint8_t* src = nullptr;
     size_t   len = 0;
     uint8_t  orig[32]{};
+    uint8_t* relay = nullptr;
+    bool     use_near5 = false;
 };
 
 struct SlabSuspendGuard {
@@ -269,20 +380,22 @@ struct SlabSuspendGuard {
                     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
                     if (h) {
                         if (SuspendThread(h) != static_cast<DWORD>(-1)) {
-                            for (int retry = 0; retry < 8; ++retry) {
-                                CONTEXT ctx{};
-                                ctx.ContextFlags = CONTEXT_CONTROL;
-                                if (!GetThreadContext(h, &ctx)) break;
-                                if (ctx.Rip >= patch_start && ctx.Rip < patch_start + patch_len) {
-                                    ResumeThread(h);
-                                    Sleep(0);
-                                    if (SuspendThread(h) == static_cast<DWORD>(-1)) {
-                                        CloseHandle(h);
-                                        h = nullptr;
+                            if (patch_start != 0 && patch_len > 0) {
+                                for (int retry = 0; retry < 8; ++retry) {
+                                    CONTEXT ctx{};
+                                    ctx.ContextFlags = CONTEXT_CONTROL;
+                                    if (!GetThreadContext(h, &ctx)) break;
+                                    if (ctx.Rip >= patch_start && ctx.Rip < patch_start + patch_len) {
+                                        ResumeThread(h);
+                                        Sleep(0);
+                                        if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+                                            CloseHandle(h);
+                                            h = nullptr;
+                                            break;
+                                        }
+                                    } else {
                                         break;
                                     }
-                                } else {
-                                    break;
                                 }
                             }
                             if (h) handles.push_back(h);
@@ -316,47 +429,63 @@ void RollbackNtdllHook(const NtdllHookBackup& b) {
     }
 }
 
-bool InstallNtdllShieldHook(void* target_fn, void* detour_fn, void** out_orig, NtdllHookBackup& out_bak) {
-    if (!target_fn || !detour_fn || !out_orig) return false;
+// Phase 1: prepare relay + trampoline into the RW g_ntdll_tramp_page without patching ntdll yet.
+bool PrepareNtdllShieldHook(void* target_fn, void* detour_fn, void** out_orig, NtdllHookBackup& out_bak) {
+    if (!target_fn || !detour_fn || !out_orig || !g_ntdll_tramp_page) return false;
     auto* src = reinterpret_cast<uint8_t*>(target_fn);
-    size_t plen = ComputeSafePrologueLen(src, 14);
-    if (plen < 14 || plen > sizeof(out_bak.orig)) return false;
 
-    if (!g_ntdll_tramp_page) {
-        g_ntdll_tramp_page = reinterpret_cast<uint8_t*>(
-            VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-        if (!g_ntdll_tramp_page) return false;
-        memset(g_ntdll_tramp_page, 0xCC, 4096);
-    }
     size_t off = (g_ntdll_tramp_used + 15) & ~size_t(15);
-    if (off + plen + 16 > 4096) return false;
+    if (off + 80 > 4096) return false;
+    uint8_t* relay = g_ntdll_tramp_page + off;
 
-    uint8_t* tramp = g_ntdll_tramp_page + off;
-    memcpy(tramp, src, plen);
-    WriteAbsJmp64(tramp + plen, reinterpret_cast<uint64_t>(src + plen));
-    g_ntdll_tramp_used = off + plen + 14;
-    FlushInstructionCache(GetCurrentProcess(), tramp, plen + 14);
+    bool can_near5 = g_ntdll_tramp_near && FitsRel32(reinterpret_cast<uintptr_t>(src) + 5, reinterpret_cast<uintptr_t>(relay));
+    size_t min_bytes = can_near5 ? 5 : 14;
+    size_t plen = ComputeSafePrologueLen(src, min_bytes);
+    if (plen < min_bytes || plen > sizeof(out_bak.orig)) return false;
+
+    uint8_t* tramp = nullptr;
+    if (can_near5) {
+        WriteAbsJmp64(relay, reinterpret_cast<uint64_t>(detour_fn));
+        tramp = relay + 16;
+        memcpy(tramp, src, plen);
+        WriteAbsJmp64(tramp + plen, reinterpret_cast<uint64_t>(src + plen));
+        g_ntdll_tramp_used = off + 16 + plen + 14;
+    } else {
+        tramp = relay;
+        memcpy(tramp, src, plen);
+        WriteAbsJmp64(tramp + plen, reinterpret_cast<uint64_t>(src + plen));
+        g_ntdll_tramp_used = off + plen + 14;
+    }
 
     *out_orig = tramp;
-    MemoryBarrier();
-
-    out_bak.src = src;
-    out_bak.len = plen;
+    out_bak.src       = src;
+    out_bak.len       = plen;
+    out_bak.relay     = relay;
+    out_bak.use_near5 = can_near5;
     memcpy(out_bak.orig, src, plen);
+    return true;
+}
 
+// Phase 2: apply patch to ntdll after g_ntdll_tramp_page has been sealed PAGE_EXECUTE_READ!
+bool CommitNtdllShieldHook(const NtdllHookBackup& b, void* detour_fn) {
+    if (!b.src || b.len == 0) return false;
     SlabSuspendGuard guard;
-    guard.SuspendOthers(reinterpret_cast<uintptr_t>(src), plen);
+    guard.SuspendOthers(reinterpret_cast<uintptr_t>(b.src), b.len);
 
     DWORD old_prot = 0;
-    if (!VirtualProtect(src, plen, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        out_bak.src = nullptr;
+    if (!VirtualProtect(b.src, b.len, PAGE_EXECUTE_READWRITE, &old_prot)) {
         return false;
     }
-    WriteAbsJmp64(src, reinterpret_cast<uint64_t>(detour_fn));
-    for (size_t i = 14; i < plen; ++i) src[i] = 0x90;
-    FlushInstructionCache(GetCurrentProcess(), src, plen);
+    if (b.use_near5) {
+        WriteRel32Jmp(b.src, reinterpret_cast<uintptr_t>(b.relay));
+        for (size_t i = 5; i < b.len; ++i) b.src[i] = 0x90;
+    } else {
+        WriteAbsJmp64(b.src, reinterpret_cast<uint64_t>(detour_fn));
+        for (size_t i = 14; i < b.len; ++i) b.src[i] = 0x90;
+    }
+    FlushInstructionCache(GetCurrentProcess(), b.src, b.len);
     DWORD tmp = 0;
-    VirtualProtect(src, plen, old_prot, &tmp);
+    VirtualProtect(b.src, b.len, old_prot, &tmp);
     return true;
 }
 
@@ -373,7 +502,6 @@ bool SwapIatSlot(uintptr_t slot_addr, void* new_fn, void** out_orig) {
     auto* slot = reinterpret_cast<PVOID volatile*>(slot_addr);
     void* cur = *slot;
     if (!cur) return false;
-    // Publish original function pointer before swapping IAT so concurrent threads never see nullptr.
     if (out_orig) *out_orig = cur;
     MemoryBarrier();
     DWORD old_prot = 0;
@@ -389,19 +517,13 @@ bool SwapIatSlot(uintptr_t slot_addr, void* new_fn, void** out_orig) {
 }
 
 void AppendLog(const char* path, const char* line) {
-    if (!path || !path[0]) return;
-    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-    WriteFile(h, "\r\n", 2, &w, nullptr);
-    CloseHandle(h);
+    eu4_log::AppendLinePath(path, line);
 }
 
 void ConfigureMimalloc() {
     mi_process_init();
 
+    mi_option_set(mi_option_eager_commit, 1);
     mi_option_set(mi_option_purge_delay, 2000);
     mi_option_set(mi_option_show_errors, 0);
     mi_option_set(mi_option_show_stats, 0);
@@ -409,12 +531,14 @@ void ConfigureMimalloc() {
     mi_option_set(mi_option_destroy_on_exit, 0);
 }
 
-}
+} // namespace
 
 bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
     if (g_initialized) return true;
     g_eu4_base = eu4_base;
 
+    // Eagerly cache _crtheap if already initialized
+    GetEu4CrtHeap();
     ConfigureMimalloc();
 
     HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
@@ -433,37 +557,79 @@ bool InitSlabAllocator(uintptr_t eu4_base, const char* log_path) {
         VerifyIatPointsToKernelOrNtdll(eu4_base + kIatHeapReAllocRva, hK32, hNtdll, "HeapReAlloc", "RtlReAllocateHeap") &&
         VerifyIatPointsToKernelOrNtdll(eu4_base + kIatHeapSizeRva,    hK32, hNtdll, "HeapSize",    "RtlSizeHeap");
     if (!iat_match) {
-        AppendLog(log_path, "[mimalloc] eu4.exe IAT slot signature mismatch — safe fallback to native heap");
+        eu4_compat::g_foreign_heap_hooked.store(true, std::memory_order_release);
+        AppendLog(log_path, "[mimalloc] eu4.exe IAT slot signature mismatch (possible foreign heap hook) — safe fallback to native heap");
         return false;
     }
 
-    // Install ntdll Rtl*Heap free/realloc/size shields before swapping eu4.exe Heap IAT.
+    if (!g_ntdll_tramp_page) {
+        g_ntdll_tramp_page = AllocNearNtdllTrampPage(reinterpret_cast<uintptr_t>(pRtlFree), g_ntdll_tramp_near);
+        if (!g_ntdll_tramp_page) {
+            AppendLog(log_path, "[mimalloc] trampoline page allocation failed — fallback to native heap");
+            return false;
+        }
+        g_ntdll_tramp_used = 0;
+        eu4_compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(g_ntdll_tramp_page), 4096);
+    }
+
+    // Prepare all 3 trampolines while page is PAGE_READWRITE
     NtdllHookBackup bak[3]{};
-    bool rtl_ok = true;
-    rtl_ok &= InstallNtdllShieldHook(pRtlFree,    reinterpret_cast<void*>(&DetourRtlFreeHeap),       reinterpret_cast<void**>(&g_orig_rtl_free_heap),    bak[0]);
-    rtl_ok &= InstallNtdllShieldHook(pRtlReAlloc, reinterpret_cast<void*>(&DetourRtlReAllocateHeap), reinterpret_cast<void**>(&g_orig_rtl_realloc_heap), bak[1]);
-    rtl_ok &= InstallNtdllShieldHook(pRtlSize,    reinterpret_cast<void*>(&DetourRtlSizeHeap),       reinterpret_cast<void**>(&g_orig_rtl_size_heap),    bak[2]);
-    if (!rtl_ok) {
-        for (int i = 2; i >= 0; --i) RollbackNtdllHook(bak[i]);
+    bool prep_ok = true;
+    prep_ok &= PrepareNtdllShieldHook(pRtlFree,    reinterpret_cast<void*>(&DetourRtlFreeHeap),       reinterpret_cast<void**>(&g_orig_rtl_free_heap),    bak[0]);
+    prep_ok &= PrepareNtdllShieldHook(pRtlReAlloc, reinterpret_cast<void*>(&DetourRtlReAllocateHeap), reinterpret_cast<void**>(&g_orig_rtl_realloc_heap), bak[1]);
+    prep_ok &= PrepareNtdllShieldHook(pRtlSize,    reinterpret_cast<void*>(&DetourRtlSizeHeap),       reinterpret_cast<void**>(&g_orig_rtl_size_heap),    bak[2]);
+    if (!prep_ok) {
         AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap prologue check failed — safe fallback to native heap");
         return false;
     }
+
+    // W^X seal: flip trampoline page to PAGE_EXECUTE_READ BEFORE patching ntdll!
+    DWORD old_tramp_prot = 0;
+    if (!VirtualProtect(g_ntdll_tramp_page, 4096, PAGE_EXECUTE_READ, &old_tramp_prot)) {
+        AppendLog(log_path, "[mimalloc] W^X seal on ntdll trampoline failed — fallback to native heap");
+        return false;
+    }
+    FlushInstructionCache(GetCurrentProcess(), g_ntdll_tramp_page, 4096);
+    MemoryBarrier();
+
+    void* detours[3] = {
+        reinterpret_cast<void*>(&DetourRtlFreeHeap),
+        reinterpret_cast<void*>(&DetourRtlReAllocateHeap),
+        reinterpret_cast<void*>(&DetourRtlSizeHeap)
+    };
+    int committed = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (!CommitNtdllShieldHook(bak[i], detours[i])) {
+            for (int r = committed - 1; r >= 0; --r) RollbackNtdllHook(bak[r]);
+            AppendLog(log_path, "[mimalloc] ntdll Rtl*Heap commit failed — rolled back cleanly");
+            return false;
+        }
+        ++committed;
+    }
     g_shielded_hooks = 3;
 
-    bool ok = true;
-    ok &= SwapIatSlot(eu4_base + kIatHeapFreeRva,    reinterpret_cast<void*>(&DetourHeapFree),    reinterpret_cast<void**>(&g_orig_heap_free));
-    ok &= SwapIatSlot(eu4_base + kIatHeapSizeRva,    reinterpret_cast<void*>(&DetourHeapSize),    reinterpret_cast<void**>(&g_orig_heap_size));
-    ok &= SwapIatSlot(eu4_base + kIatHeapReAllocRva, reinterpret_cast<void*>(&DetourHeapReAlloc), reinterpret_cast<void**>(&g_orig_heap_realloc));
-    ok &= SwapIatSlot(eu4_base + kIatHeapAllocRva,   reinterpret_cast<void*>(&DetourHeapAlloc),   reinterpret_cast<void**>(&g_orig_heap_alloc));
+    // Swap eu4.exe IAT slots with full rollback on partial failure
+    bool ok0 = SwapIatSlot(eu4_base + kIatHeapFreeRva,    reinterpret_cast<void*>(&DetourHeapFree),    reinterpret_cast<void**>(&g_orig_heap_free));
+    bool ok1 = ok0 && SwapIatSlot(eu4_base + kIatHeapSizeRva,    reinterpret_cast<void*>(&DetourHeapSize),    reinterpret_cast<void**>(&g_orig_heap_size));
+    bool ok2 = ok1 && SwapIatSlot(eu4_base + kIatHeapReAllocRva, reinterpret_cast<void*>(&DetourHeapReAlloc), reinterpret_cast<void**>(&g_orig_heap_realloc));
+    bool ok3 = ok2 && SwapIatSlot(eu4_base + kIatHeapAllocRva,   reinterpret_cast<void*>(&DetourHeapAlloc),   reinterpret_cast<void**>(&g_orig_heap_alloc));
 
-    if (!ok) {
-        AppendLog(log_path, "[mimalloc] eu4.exe IAT hook failed — fallback to native heap");
+    if (!ok3) {
+        if (ok2 && g_orig_heap_realloc) SwapIatSlot(eu4_base + kIatHeapReAllocRva, reinterpret_cast<void*>(g_orig_heap_realloc), nullptr);
+        if (ok1 && g_orig_heap_size)    SwapIatSlot(eu4_base + kIatHeapSizeRva,    reinterpret_cast<void*>(g_orig_heap_size),    nullptr);
+        if (ok0 && g_orig_heap_free)    SwapIatSlot(eu4_base + kIatHeapFreeRva,    reinterpret_cast<void*>(g_orig_heap_free),    nullptr);
+        for (int r = 2; r >= 0; --r) RollbackNtdllHook(bak[r]);
+        g_shielded_hooks = 0;
+        AppendLog(log_path, "[mimalloc] eu4.exe IAT hook failed — rolled back cleanly to native heap");
         return false;
     }
 
     g_accept_new.store(true, std::memory_order_release);
     g_initialized = true;
-    AppendLog(log_path, "  [IAT+RtlShield]  Microsoft mimalloc v2.1.9 (_crtheap <=16MB, process-wide ntdll Rtl*Heap shield) : OK");
+    char msg[220];
+    sprintf_s(msg, "  [IAT+RtlShield v2.0] Microsoft mimalloc v2.1.9 (eager_commit=1, W^X RX tramp, %s ntdll shield) : OK",
+              g_ntdll_tramp_near ? "5B-near" : "14B-abs");
+    AppendLog(log_path, msg);
     return true;
 }
 
@@ -527,16 +693,35 @@ bool TestVerifyNtdllPrologues() {
     HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
     if (!hNtdll) return false;
     const char* names[3] = { "RtlFreeHeap", "RtlReAllocateHeap", "RtlSizeHeap" };
+    void* p0 = reinterpret_cast<void*>(GetProcAddress(hNtdll, names[0]));
+    if (!p0) return false;
+
+    // Verify 5-byte near-jump allocation near ntdll + W^X transition works cleanly
+    bool is_near = false;
+    uint8_t* test_page = AllocNearNtdllTrampPage(reinterpret_cast<uintptr_t>(p0), is_near);
+    if (!test_page) {
+        printf("[FAIL] AllocNearNtdllTrampPage failed\n");
+        return false;
+    }
+    DWORD old_p = 0;
+    bool wx_ok = VirtualProtect(test_page, 4096, PAGE_EXECUTE_READ, &old_p) != FALSE;
+    VirtualFree(test_page, 0, MEM_RELEASE);
+    if (!wx_ok) {
+        printf("[FAIL] W^X PAGE_EXECUTE_READ transition failed\n");
+        return false;
+    }
+
+    size_t min_bytes = is_near ? 5 : 14;
     for (int i = 0; i < 3; ++i) {
         auto* p = reinterpret_cast<const uint8_t*>(GetProcAddress(hNtdll, names[i]));
         if (!p) return false;
-        size_t len = ComputeSafePrologueLen(p, 14);
-        if (len < 14) {
-            printf("[FAIL] ntdll!%s safe prologue decode failed (len=%zu)\n", names[i], len);
+        size_t len = ComputeSafePrologueLen(p, min_bytes);
+        if (len < min_bytes) {
+            printf("[FAIL] ntdll!%s safe prologue decode failed (len=%zu, need=%zu)\n", names[i], len, min_bytes);
             return false;
         }
     }
     return true;
 }
 
-}
+} // namespace eu4_slab

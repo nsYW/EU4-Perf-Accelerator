@@ -3,6 +3,8 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include "startup_xray.h"
+#include "async_log.h"
+#include "os_tune.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -83,14 +85,7 @@ std::vector<TrackedThread> g_threads;
 BucketData g_buckets[3];
 
 void AppendLog(const char* line) {
-    if (!g_log_path[0]) return;
-    HANDLE h = CreateFileA(g_log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-    WriteFile(h, "\r\n", 2, &w, nullptr);
-    CloseHandle(h);
+    eu4_log::AppendLinePath(g_log_path, line);
 }
 
 void ParseEu4PeMetadata(uintptr_t base) {
@@ -523,6 +518,7 @@ void SampleOneThread(TrackedThread& tt, uint64_t dt_us, BucketData& bd,
 
 DWORD WINAPI SamplerThreadProc(LPVOID) {
     g_sampler_tid = GetCurrentThreadId();
+    eu4_ostune::SteerBackgroundThreadToEfficiencyCores();
     Sleep(100);
 
     HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002u, TIMER_ALL_ACCESS);

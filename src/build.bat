@@ -35,11 +35,21 @@ if not exist "build\mimalloc_static.obj" (
     if errorlevel 1 (popd & exit /b 1)
 )
 
-echo [1/3] Compiling eu4_perf_accel.dll (v1.0.3) ...
-cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 /LD ^
+echo [0.5/3] Compiling runtime-dispatched AVX2 SIMD parser kernels (/arch:AVX2) ...
+cl /nologo /O2 /W4 /wd4324 /utf-8 /MT /EHsc /std:c++20 /arch:AVX2 /fp:precise /c ^
+    /I"." ^
+    "parser_simd_avx2.cpp" ^
+    /Fo:"build\parser_simd_avx2.obj"
+if errorlevel 1 (popd & exit /b 1)
+
+echo [1/3] Compiling eu4_perf_accel.dll (v2.0.0-dev) ...
+cl /nologo /O2 /W4 /wd4324 /utf-8 /MT /EHsc /std:c++20 /fp:precise /LD ^
     /I"." ^
     /I"third_party\mimalloc\include" ^
     "dll_main.cpp" ^
+    "async_log.cpp" ^
+    "compat_shield.cpp" ^
+    "os_tune.cpp" ^
     "mod_detect.cpp" ^
     "hook_util.cpp" ^
     "jit_x64.cpp" ^
@@ -51,6 +61,7 @@ cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 /LD ^
     "parser_accel.cpp" ^
     "var_accel.cpp" ^
     "mt_custom.cpp" ^
+    "build\parser_simd_avx2.obj" ^
     "build\mimalloc_static.obj" ^
     /Fe:"build\eu4_perf_accel.dll" ^
     /Fo:"build\\" ^
@@ -58,15 +69,19 @@ cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 /LD ^
 if errorlevel 1 (popd & exit /b 1)
 
 echo [2/3] Compiling test_offline.exe ...
-cl /nologo /O2 /W4 /utf-8 /MT /EHsc /std:c++17 ^
+cl /nologo /O2 /W4 /wd4324 /utf-8 /MT /EHsc /std:c++20 /fp:precise ^
     /I"." ^
     /I"third_party\mimalloc\include" ^
     "test_offline.cpp" ^
+    "async_log.cpp" ^
+    "compat_shield.cpp" ^
+    "os_tune.cpp" ^
     "parser_accel.cpp" ^
     "mod_detect.cpp" ^
     "hook_util.cpp" ^
     "jit_x64.cpp" ^
     "slab_alloc.cpp" ^
+    "build\parser_simd_avx2.obj" ^
     "build\mimalloc_static.obj" ^
     /Fe:"build\test_offline.exe" ^
     /Fo:"build\\" ^

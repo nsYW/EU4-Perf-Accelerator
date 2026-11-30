@@ -12,6 +12,10 @@
 #include "slab_alloc.h"
 #include "mod_detect.h"
 #include "parser_accel.h"
+#include "parser_simd_avx2.h"
+#include "async_log.h"
+#include "compat_shield.h"
+#include "os_tune.h"
 #include <thread>
 #include <atomic>
 
@@ -224,6 +228,455 @@ static bool RunJitUnitTests() {
     return true;
 }
 
+static bool RunJitV2FuzzAndWxTests() {
+    using namespace eu4_accel;
+    JitRuntime rt = {&TestAllocChunk, &TestDivZero, &TestNativeChild, &TestNativeTrig, &TestFlagCb, &TestFlagCb};
+
+    // 1. Verify W^X Dual Mapping (PAGE_EXECUTE_READ, zero permanent RWX!)
+    std::vector<MicroOp> check_ops(1);
+    memset(check_ops.data(), 0, sizeof(MicroOp));
+    check_ops[0].op = MOP_SET_IMM; check_ops[0].lhs_id = 1; check_ops[0].imm = 42000;
+    JitBlockFn wx_fn = eu4_jit::CompileBlockToX64(check_ops.data(), 1);
+    if (!wx_fn) { printf("[FAIL] JIT v2 W^X compile failed!\n"); return false; }
+    uint32_t prot = eu4_jit::GetJitCodeProtectionForTest(reinterpret_cast<const void*>(wx_fn));
+    if (!eu4_jit::IsJitWxDualMapped() || prot != PAGE_EXECUTE_READ) {
+        printf("[FAIL] JIT W^X check failed: dual=%d prot=0x%X (expected PAGE_EXECUTE_READ=0x20)\n",
+               eu4_jit::IsJitWxDualMapped() ? 1 : 0, prot);
+        return false;
+    }
+
+    // 2. Exhaustive constant-divisor magic multiply + FixedMul + FixedRound + FixedMod + Mini-SSA
+    static const int32_t kDivisors[] = {
+        1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 7, -7, 8, -8, 9, -9, 10, -10,
+        12, -12, 16, -16, 25, -25, 32, -32, 64, -64, 100, -100, 125, -125,
+        250, -250, 365, -365, 500, -500, 999, -999, 1000, -1000, 1001, -1001,
+        2000, -2000, 3000, -3000, 12000, -12000, 365000, -365000,
+        0x7FFFFFFF, static_cast<int32_t>(0x80000000u)
+    };
+    static const int32_t kEdgeA[] = {
+        0, 1, -1, 499, -499, 500, -500, 501, -501, 999, -999, 1000, -1000,
+        1001, -1001, 1499, -1499, 1500, -1500, 123456, -123456,
+        1000000000, -1000000000, 0x7FFFFF00, static_cast<int32_t>(0x80000100u),
+        0x7FFFFFFF, static_cast<int32_t>(0x80000000u)
+    };
+
+    uint64_t total_checks = 0;
+    // Compile one JIT function per constant divisor so we test ALL magic-multiply codegen paths!
+    for (int32_t d : kDivisors) {
+        std::vector<MicroOp> ops(7);
+        memset(ops.data(), 0, ops.size() * sizeof(MicroOp));
+        // Input in var 1 (dst_tbl), rhs in var 2 (rd_tbl) — read from var 2 so Mini-SSA doesn't fold away runtime magic div!
+        ops[0].op = MOP_SET_VAR;   ops[0].lhs_id = 3; ops[0].rhs_id = 1; // v3 = a
+        ops[1].op = MOP_DIV_IMM;   ops[1].lhs_id = 3; ops[1].imm    = d; // v3 = FixedDiv(a, d) via magic mul!
+        ops[2].op = MOP_SET_VAR;   ops[2].lhs_id = 4; ops[2].rhs_id = 1; // v4 = a
+        ops[3].op = MOP_MUL_IMM;   ops[3].lhs_id = 4; ops[3].imm    = d; // v4 = FixedMul(a, d) via /1000 magic mul!
+        ops[4].op = MOP_SET_VAR;   ops[4].lhs_id = 5; ops[4].rhs_id = 1; // v5 = a
+        ops[5].op = MOP_MOD_IMM;   ops[5].lhs_id = 5; ops[5].imm    = d; // v5 = FixedMod(a, d)
+        ops[6].op = MOP_ROUND_IMM; ops[6].lhs_id = 1; ops[6].imm    = (d > 0) ? 1 : ((d < 0) ? -1 : 0);
+
+        JitBlockFn fn = eu4_jit::CompileBlockToX64(ops.data(), static_cast<uint32_t>(ops.size()));
+        if (!fn) { printf("[FAIL] JIT v2 compile failed for d=%d\n", d); return false; }
+
+        FlatTable tbl{};
+        VarChunk* c0 = TestAllocChunk(&tbl, 0);
+        uint32_t rng = 0xCAFEBABEu ^ static_cast<uint32_t>(d * 2654435761u);
+        for (int t = 0; t < 500; ++t) {
+            int32_t a;
+            if (t < static_cast<int>(sizeof(kEdgeA) / sizeof(kEdgeA[0]))) {
+                a = kEdgeA[t];
+            } else {
+                rng = rng * 1664525u + 1013904223u;
+                a = static_cast<int32_t>(rng);
+            }
+            c0->val[1] = a;
+            fn(&tbl, &tbl, nullptr, 0, &rt);
+
+            int32_t exp_div = eu4::FixedDiv(a, d);
+            int32_t exp_mul = eu4::FixedMul(a, d);
+            int32_t exp_mod = eu4::FixedMod(a, d);
+            int32_t rmode   = (d > 0) ? 1 : ((d < 0) ? -1 : 0);
+            int32_t exp_rnd = eu4::FixedRound(a, rmode);
+
+            if (c0->val[3] != exp_div || c0->val[4] != exp_mul ||
+                c0->val[5] != exp_mod || c0->val[1] != exp_rnd) {
+                printf("[FAIL] JIT v2 magic-div/mul/mod/round mismatch (a=%d, d=%d): div=%d/%d mul=%d/%d mod=%d/%d rnd=%d/%d\n",
+                       a, d, c0->val[3], exp_div, c0->val[4], exp_mul, c0->val[5], exp_mod, c0->val[1], exp_rnd);
+                delete c0;
+                return false;
+            }
+            total_checks += 4;
+        }
+        delete c0;
+    }
+
+    // 3. Verify round-half (mode == 0) across edge & random values
+    {
+        std::vector<MicroOp> rops(2);
+        memset(rops.data(), 0, rops.size() * sizeof(MicroOp));
+        rops[0].op = MOP_SET_VAR;   rops[0].lhs_id = 2; rops[0].rhs_id = 1;
+        rops[1].op = MOP_ROUND_IMM; rops[1].lhs_id = 2; rops[1].imm = 0;
+        JitBlockFn rfn = eu4_jit::CompileBlockToX64(rops.data(), 2);
+        FlatTable tbl{};
+        VarChunk* c0 = TestAllocChunk(&tbl, 0);
+        for (int32_t a : kEdgeA) {
+            c0->val[1] = a;
+            rfn(&tbl, &tbl, nullptr, 0, &rt);
+            if (c0->val[2] != eu4::FixedRound(a, 0)) {
+                printf("[FAIL] JIT v2 MOP_ROUND_IMM(0) mismatch for a=%d: got=%d exp=%d\n",
+                       a, c0->val[2], eu4::FixedRound(a, 0));
+                delete c0;
+                return false;
+            }
+            ++total_checks;
+        }
+        delete c0;
+    }
+
+    // 4. Verify INT32_MIN + INT32_MIN == 0 exact EU4 quirk in out-of-line cold stub
+    {
+        std::vector<MicroOp> qops(2);
+        memset(qops.data(), 0, qops.size() * sizeof(MicroOp));
+        qops[0].op = MOP_ADD_VAR; qops[0].lhs_id = 1; qops[0].rhs_id = 2;
+        qops[1].op = MOP_SUB_VAR; qops[1].lhs_id = 3; qops[1].rhs_id = 4;
+        JitBlockFn qfn = eu4_jit::CompileBlockToX64(qops.data(), 2);
+        FlatTable tbl{};
+        VarChunk* c0 = TestAllocChunk(&tbl, 0);
+        c0->val[1] = static_cast<int32_t>(0x80000000u);
+        c0->val[2] = static_cast<int32_t>(0x80000000u);
+        c0->val[3] = static_cast<int32_t>(0x80000000u);
+        c0->val[4] = 1;
+        qfn(&tbl, &tbl, nullptr, 0, &rt);
+        if (c0->val[1] != eu4::FixedAdd(static_cast<int32_t>(0x80000000u), static_cast<int32_t>(0x80000000u)) ||
+            c0->val[3] != eu4::FixedSub(static_cast<int32_t>(0x80000000u), 1)) {
+            printf("[FAIL] JIT v2 cold overflow quirk mismatch!\n");
+            delete c0;
+            return false;
+        }
+        delete c0;
+    }
+
+    printf("[PASS] JIT v2.0 W^X Dual-Mapping (PAGE_EXECUTE_READ) + Magic-Div/Mul/Round/Mod verified BIT-EXACT (%llu checks)!\n",
+           static_cast<unsigned long long>(total_checks));
+    return true;
+}
+
+static bool RunSimdParserGuardPageFuzzTests() {
+    auto level = eu4_parser_simd::DetectSimdLevel();
+    const bool has_avx2 = (level == eu4_parser_simd::SimdLevel::Avx2);
+
+    // Allocate 2 pages: [page 0: RW] [page 1: PAGE_NOACCESS hardware guard page!]
+    auto* pages = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!pages) { printf("[FAIL] Guard-page VirtualAlloc failed\n"); return false; }
+    DWORD old_p = 0;
+    if (!VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &old_p)) {
+        VirtualFree(pages, 0, MEM_RELEASE);
+        printf("[FAIL] Guard-page PAGE_NOACCESS failed\n");
+        return false;
+    }
+
+    static const char kAlpha[] = " \t\r\n\v\f!\"#(),;<=>{}abcXYZ_0123456789.-\\\x00\x7F\x80\xE4\xB8\xAD";
+    uint32_t rng = 0x14441821u;
+    uint64_t tok_compared = 0;
+
+    if (has_avx2) {
+        for (int iter = 0; iter < 3000; ++iter) {
+            rng = rng * 1664525u + 1013904223u;
+            int32_t len = static_cast<int32_t>(rng % 513u); // 0..512 bytes flush against guard page!
+            uint8_t* buf = pages + 4096 - len;
+            for (int32_t i = 0; i < len; ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                buf[i] = static_cast<uint8_t>(kAlpha[(rng >> 16) % (sizeof(kAlpha) - 1)]);
+            }
+
+            // 1. Direct kernel differential check right at PAGE_NOACCESS boundary
+            int32_t nl_avx = 0, nl_sca = 0;
+            int32_t p_avx = eu4_parser_simd::SkipWhitespaceAvx2(buf, 0, len, nl_avx);
+            p_avx = eu4_parser_simd::SkipWhitespaceScalar(buf, p_avx, len, nl_avx);
+            int32_t p_sca = eu4_parser_simd::SkipWhitespaceScalar(buf, 0, len, nl_sca);
+            if (p_avx != p_sca || nl_avx != nl_sca) {
+                printf("[FAIL] SkipWhitespace AVX2 != Scalar at iter=%d len=%d: pos=%d/%d nl=%d/%d\n",
+                       iter, len, p_avx, p_sca, nl_avx, nl_sca);
+                VirtualFree(pages, 0, MEM_RELEASE);
+                return false;
+            }
+
+            for (int rna = 0; rna < 2; ++rna) {
+                bool reject = (rna != 0);
+                int32_t qa = eu4_parser_simd::ScanQuotedAvx2(buf, 0, len, reject);
+                qa = eu4_parser_simd::ScanQuotedScalar(buf, qa, len, reject);
+                int32_t qs = eu4_parser_simd::ScanQuotedScalar(buf, 0, len, reject);
+                if (qa != qs) {
+                    printf("[FAIL] ScanQuoted AVX2 != Scalar at iter=%d len=%d rna=%d: %d/%d\n", iter, len, rna, qa, qs);
+                    VirtualFree(pages, 0, MEM_RELEASE);
+                    return false;
+                }
+                int32_t ia = eu4_parser_simd::ScanIdentAvx2(buf, 0, len, reject);
+                ia = eu4_parser_simd::ScanIdentScalar(buf, ia, len, reject);
+                int32_t is = eu4_parser_simd::ScanIdentScalar(buf, 0, len, reject);
+                if (ia != is) {
+                    printf("[FAIL] ScanIdent AVX2 != Scalar at iter=%d len=%d rna=%d: %d/%d\n", iter, len, rna, ia, is);
+                    VirtualFree(pages, 0, MEM_RELEASE);
+                    return false;
+                }
+            }
+
+            // 2. Full multi-token Lexer step equivalence (AVX2 vs Scalar)
+            int32_t pos = 0, line = 1;
+            uint8_t last = 0, pb = 0;
+            for (int step = 0; step < 32 && pos <= len; ++step) {
+                auto ta = eu4_parser::RunLexerStepForTest(buf, len, pos, line, last, pb, true, false);
+                auto ts = eu4_parser::RunLexerStepForTest(buf, len, pos, line, last, pb, false, false);
+                if (ta.handled_fast != ts.handled_fast || ta.ret != ts.ret || ta.tok_id != ts.tok_id ||
+                    ta.new_pos != ts.new_pos || ta.new_line != ts.new_line || ta.new_last != ts.new_last ||
+                    ta.new_putback != ts.new_putback || ta.is_quoted != ts.is_quoted ||
+                    strcmp(ta.text, ts.text) != 0) {
+                    printf("[FAIL] LexerStep AVX2 != Scalar at iter=%d step=%d\n", iter, step);
+                    VirtualFree(pages, 0, MEM_RELEASE);
+                    return false;
+                }
+                ++tok_compared;
+                if (!ta.handled_fast || ta.ret == 0) break;
+                pos  = ta.new_pos;
+                line = ta.new_line;
+                last = ta.new_last;
+                pb   = ta.new_putback;
+            }
+        }
+    }
+
+    // 3. Unicode coexistence mock (EU4-Unicode-Patch / 52cn):
+    //    ASCII tokens take fast path; UTF-8 Chinese tokens fall back cleanly with ZERO stream mutation!
+    {
+        const char* sample = "name = \"\xE5\xA4\xA7\xE6\x98\x8E\" culture = han";
+        int32_t slen = static_cast<int32_t>(strlen(sample));
+        uint8_t* sbuf = pages + 4096 - slen;
+        memcpy(sbuf, sample, static_cast<size_t>(slen));
+
+        auto t1 = eu4_parser::RunLexerStepForTest(sbuf, slen, 0, 1, 0, 0, has_avx2, true);
+        if (!t1.handled_fast || strcmp(t1.text, "name") != 0) {
+            printf("[FAIL] Unicode-coexist ASCII token 1 failed!\n");
+            VirtualFree(pages, 0, MEM_RELEASE);
+            return false;
+        }
+        auto t2 = eu4_parser::RunLexerStepForTest(sbuf, slen, t1.new_pos, t1.new_line, t1.new_last, t1.new_putback, has_avx2, true);
+        if (!t2.handled_fast || strcmp(t2.text, "=") != 0) {
+            printf("[FAIL] Unicode-coexist '=' token failed!\n");
+            VirtualFree(pages, 0, MEM_RELEASE);
+            return false;
+        }
+        // Next token is UTF-8 Chinese quoted string: MUST return handled_fast=false with untouched stream!
+        auto t3 = eu4_parser::RunLexerStepForTest(sbuf, slen, t2.new_pos, t2.new_line, t2.new_last, t2.new_putback, has_avx2, true);
+        if (t3.handled_fast || t3.new_pos != t2.new_pos || t3.new_line != t2.new_line ||
+            t3.new_last != t2.new_last || t3.new_putback != t2.new_putback) {
+            printf("[FAIL] Unicode-coexist non-ASCII fallback mutated stream or failed to yield!\n");
+            VirtualFree(pages, 0, MEM_RELEASE);
+            return false;
+        }
+    }
+
+    VirtualFree(pages, 0, MEM_RELEASE);
+    printf("[PASS] P1 SIMD(%s) Guard-Page Fuzz (3,000 buffers / %llu tokens, 0 over-reads) + Unicode Coexistence verified!\n",
+           has_avx2 ? "AVX2" : "Scalar", static_cast<unsigned long long>(tok_compared));
+    return true;
+}
+
+static bool RunP2FixedPointFuzzTests() {
+    uint32_t rng = 0x20260405u;
+    char buf[32];
+    for (int i = 0; i < 500000; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        int32_t whole = static_cast<int32_t>(rng % 1000000u);
+        rng = rng * 1664525u + 1013904223u;
+        int32_t frac = static_cast<int32_t>(rng % 1000u);
+        bool neg = ((rng >> 30) & 1u) != 0;
+        int mode = static_cast<int>((rng >> 28) & 3u);
+        if (mode == 0) {
+            sprintf_s(buf, "%s%d", neg ? "-" : "", whole);
+            frac = 0;
+        } else if (mode == 1) {
+            sprintf_s(buf, "%s%d.%03d", neg ? "-" : "", whole, frac);
+        } else if (mode == 2) {
+            int f2 = frac / 10;
+            sprintf_s(buf, "%s%d.%02d", neg ? "-" : "", whole, f2);
+            frac = f2 * 10;
+        } else {
+            int extra = static_cast<int>((rng >> 20) % 100u);
+            sprintf_s(buf, "%s%d.%03d%02d", neg ? "-" : "", whole, frac, extra);
+        }
+        int32_t exp = whole * 1000 + frac;
+        if (neg) exp = -exp;
+        int32_t got = 0;
+        if (!eu4_parser::FastParseFixedPointAscii(buf, got) || got != exp) {
+            printf("[FAIL] P2 fuzz mismatch on '%s': got=%d exp=%d\n", buf, got, exp);
+            return false;
+        }
+    }
+    printf("[PASS] P2 FastParseFixedPointAscii 500,000-string differential fuzz verified BIT-EXACT!\n");
+    return true;
+}
+
+static bool RunAsyncLoggerStressTests() {
+    char tmp_dir[MAX_PATH]{};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    char log_file[MAX_PATH]{};
+    sprintf_s(log_file, "%seu4_perf_v2_asynclog_test_%lu.log", tmp_dir, static_cast<unsigned long>(GetCurrentProcessId()));
+    DeleteFileA(log_file);
+
+    eu4_log::InitAsyncLogger();
+    eu4_log::StartBackgroundDrainThread();
+    uint32_t ch = eu4_log::RegisterChannel(log_file);
+    if (ch == eu4_log::kInvalidChannel) {
+        printf("[FAIL] AsyncLogger RegisterChannel failed\n");
+        return false;
+    }
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 2000;
+    std::vector<std::thread> ths;
+    for (int t = 0; t < kThreads; ++t) {
+        ths.emplace_back([ch, t]() {
+            char line[96];
+            for (int i = 0; i < kPerThread; ++i) {
+                sprintf_s(line, "T%02d_LINE_%05d_PAYLOAD_OK", t, i);
+                eu4_log::AppendLine(ch, line);
+            }
+        });
+    }
+    for (auto& th : ths) th.join();
+    eu4_log::FlushAll();
+    eu4_log::ShutdownAsyncLogger(false);
+
+    FILE* f = nullptr;
+    if (fopen_s(&f, log_file, "rb") != 0 || !f) {
+        printf("[FAIL] AsyncLogger output file missing!\n");
+        return false;
+    }
+    int line_cnt = 0;
+    char rbuf[256];
+    while (fgets(rbuf, sizeof(rbuf), f)) {
+        if (strncmp(rbuf, "T", 1) == 0 && strstr(rbuf, "_PAYLOAD_OK") != nullptr) {
+            ++line_cnt;
+        }
+    }
+    fclose(f);
+    DeleteFileA(log_file);
+
+    if (line_cnt != kThreads * kPerThread) {
+        printf("[FAIL] AsyncLogger line count mismatch: got=%d exp=%d\n", line_cnt, kThreads * kPerThread);
+        return false;
+    }
+    printf("[PASS] Lock-Free 8-Thread SPSC AsyncLogger Stress Test verified (%d/%d lines intact, 0 lost)!\n",
+           line_cnt, kThreads * kPerThread);
+    return true;
+}
+
+static bool RunModDetectV2AndCompatTests() {
+    // 1. JSON array parser with ']' and escaped quotes inside mod names
+    {
+        std::string json = R"({"enabled_mods":["mod/[CN] M&T [3.0] \"Test\".mod","mod/normal_mod.mod"]})";
+        std::vector<std::string> mods;
+        eu4_detect::ParseDlcLoadJsonForTest(json, mods);
+        if (mods.size() != 2 || mods[0] != "mod/[CN] M&T [3.0] \"Test\".mod" || mods[1] != "mod/normal_mod.mod") {
+            printf("[FAIL] ModDetect JSON ']' parser failed (count=%zu, m0='%s')\n",
+                   mods.size(), mods.empty() ? "" : mods[0].c_str());
+            return false;
+        }
+    }
+
+    // 2. Zero-dependency ZIP EOCD reader test (synthetic ZIP with 12 common/scripted_effects/SYS-*.txt entries)
+    {
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        wchar_t zip_path[MAX_PATH]{};
+        swprintf_s(zip_path, L"%seu4_perf_v2_test_%lu.zip", tmp_dir, static_cast<unsigned long>(GetCurrentProcessId()));
+
+        std::vector<uint8_t> z;
+        auto put16 = [&](uint16_t v) { z.push_back(static_cast<uint8_t>(v)); z.push_back(static_cast<uint8_t>(v >> 8)); };
+        auto put32 = [&](uint32_t v) {
+            z.push_back(static_cast<uint8_t>(v)); z.push_back(static_cast<uint8_t>(v >> 8));
+            z.push_back(static_cast<uint8_t>(v >> 16)); z.push_back(static_cast<uint8_t>(v >> 24));
+        };
+        uint32_t cd_off = 0; // Valid minimal ZIP containing Central Directory + EOCD
+        constexpr uint32_t kNumEntries = 12;
+        for (uint32_t i = 0; i < kNumEntries; ++i) {
+            char ename[64];
+            sprintf_s(ename, "common/scripted_effects/SYS-Test%02u.txt", i);
+            uint16_t nlen = static_cast<uint16_t>(strlen(ename));
+            put32(0x02014B50u); // Central dir sig
+            put16(20); put16(20); put16(0); put16(0);
+            put16(0); put16(0);
+            put32(0); // crc
+            put32(100000u); // comp size
+            put32(250000u); // uncomp size
+            put16(nlen); put16(0); put16(0); put16(0); put16(0);
+            put32(0); put32(0);
+            for (uint16_t k = 0; k < nlen; ++k) z.push_back(static_cast<uint8_t>(ename[k]));
+        }
+        uint32_t cd_sz = static_cast<uint32_t>(z.size()) - cd_off;
+        put32(0x06054B50u); // EOCD sig
+        put16(0); put16(0);
+        put16(static_cast<uint16_t>(kNumEntries)); put16(static_cast<uint16_t>(kNumEntries));
+        put32(cd_sz); put32(cd_off);
+        put16(0);
+
+        HANDLE hf = CreateFileW(zip_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD w = 0;
+        if (hf != INVALID_HANDLE_VALUE) {
+            WriteFile(hf, z.data(), static_cast<DWORD>(z.size()), &w, nullptr);
+            CloseHandle(hf);
+        }
+        uint32_t se_f = 0, sys_f = 0;
+        uint64_t se_b = 0;
+        bool ok = eu4_detect::InspectZipArchiveForTest(zip_path, se_f, sys_f, se_b);
+        DeleteFileW(zip_path);
+        if (!ok || se_f != 12 || sys_f != 12 || se_b != 12ULL * 250000ULL) {
+            printf("[FAIL] ZIP EOCD reader failed: ok=%d se=%u sys=%u bytes=%llu\n",
+                   ok ? 1 : 0, se_f, sys_f, static_cast<unsigned long long>(se_b));
+            return false;
+        }
+    }
+
+    // 3. CompatShield jump-owner resolution (clean bytes + FF 25 jmp to kernel32!Sleep + 48 B8 FF E0)
+    {
+        uint8_t clean_bytes[16] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xC3};
+        auto c_res = eu4_compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(clean_bytes), 0);
+        if (c_res.kind != eu4_compat::OwnerKind::Clean) {
+            printf("[FAIL] CompatShield misclassified clean bytes!\n");
+            return false;
+        }
+        uint8_t jmp_ff25[16]{};
+        jmp_ff25[0] = 0xFF; jmp_ff25[1] = 0x25;
+        uint64_t sleep_addr = reinterpret_cast<uint64_t>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep"));
+        memcpy(jmp_ff25 + 6, &sleep_addr, 8);
+        auto f_res = eu4_compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(jmp_ff25), 0);
+        if (f_res.kind != eu4_compat::OwnerKind::ForeignModule || !f_res.owner_mod[0]) {
+            printf("[FAIL] CompatShield failed to resolve FF 25 foreign module (kind=%u, mod='%s')\n",
+                   static_cast<unsigned>(f_res.kind), f_res.owner_mod);
+            return false;
+        }
+        uint8_t jmp_abs12[16]{};
+        jmp_abs12[0] = 0x48; jmp_abs12[1] = 0xB8;
+        memcpy(jmp_abs12 + 2, &sleep_addr, 8);
+        jmp_abs12[10] = 0xFF; jmp_abs12[11] = 0xE0;
+        auto f_res2 = eu4_compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(jmp_abs12), 0);
+        if (f_res2.kind != eu4_compat::OwnerKind::ForeignModule) {
+            printf("[FAIL] CompatShield failed to resolve 48 B8 FF E0 foreign module!\n");
+            return false;
+        }
+    }
+
+    // 4. OSTune topology detection
+    eu4_ostune::InitOsTune();
+    const auto& topo = eu4_ostune::GetTopologyInfo();
+    if (topo.logical_cpus == 0) {
+        printf("[FAIL] OSTune reported 0 logical CPUs!\n");
+        return false;
+    }
+
+    printf("[PASS] ModDetect v2 (JSON ']' + ZIP EOCD) + CompatShield + OSTune (%s) verified!\n", topo.summary);
+    return true;
+}
+
 static bool RunSlabStressTests() {
     if (!eu4_slab::InitSlabArenaForTest()) {
         printf("[FAIL] InitSlabArenaForTest failed!\n");
@@ -354,6 +807,7 @@ static bool RunSlabStressTests() {
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     auto d1 = eu4::DecodeEu4Date(55678560);
     auto d2 = eu4::DecodeEu4Date(55678560 + 31 * 24);
     auto d3 = eu4::DecodeEu4Date(55678560 + 364 * 24);
@@ -376,6 +830,11 @@ int main(int argc, char** argv) {
     printf("[PASS] FixedRound & FixedMod verified BIT-EXACT!\n");
 
     if (!RunJitUnitTests()) return 1;
+    if (!RunJitV2FuzzAndWxTests()) return 1;
+    if (!RunSimdParserGuardPageFuzzTests()) return 1;
+    if (!RunP2FixedPointFuzzTests()) return 1;
+    if (!RunAsyncLoggerStressTests()) return 1;
+    if (!RunModDetectV2AndCompatTests()) return 1;
     if (!RunSlabStressTests()) return 1;
 
     {
@@ -595,8 +1054,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto hs = perf_hook::GetHookStats();
-    if (fn(1, 2, 3, 4) != 111 || g_dummy_calls != 1 || hs.vtable_hooks != 1 || hs.inline_near5_hooks != 1) {
-        printf("[FAIL] Near5 hook call or stats mismatch (vt=%zu near5=%zu)\n", hs.vtable_hooks, hs.inline_near5_hooks);
+    uint32_t near_prot = perf_hook::GetNearPoolProtectionForTest();
+    if (fn(1, 2, 3, 4) != 111 || g_dummy_calls != 1 || hs.vtable_hooks != 1 || hs.inline_near5_hooks != 1 ||
+        !hs.pool_is_wx_sealed || near_prot != PAGE_EXECUTE_READ) {
+        printf("[FAIL] Near5 hook call, W^X seal, or stats mismatch (vt=%zu near5=%zu wx=%d prot=0x%X)\n",
+               hs.vtable_hooks, hs.inline_near5_hooks, hs.pool_is_wx_sealed ? 1 : 0, near_prot);
         return 1;
     }
     perf_hook::UninstallAllHooks();
@@ -604,7 +1066,7 @@ int main(int argc, char** argv) {
         printf("[FAIL] UninstallAllHooks restore failed!\n");
         return 1;
     }
-    printf("[PASS] Live VTable Atomic Hook (0B .text) + Live 5-Byte Near-Jump Hook + Clean Restore verified!\n");
+    printf("[PASS] Live VTable Atomic Hook (0B .text) + Live 5-Byte Near-Jump Hook (W^X PAGE_EXECUTE_READ) + Clean Restore verified!\n");
 
     wchar_t exe_dir[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);

@@ -5,6 +5,7 @@
 #include "slab_alloc.h"
 #include "eu4_rvas.h"
 #include "hook_util.h"
+#include "async_log.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -295,7 +296,7 @@ const eu4::HookSpec kEngineSpecs[EP_COUNT] = {
 using Fn8 = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 Fn8 g_orig_ep[EP_COUNT]{};
 
-struct ProbeStats {
+struct alignas(128) ProbeStats {
     std::atomic<uint64_t> calls[PHASE_COUNT]{};
     std::atomic<uint64_t> tsc[PHASE_COUNT]{};
 
@@ -472,14 +473,7 @@ bool SwapIatSlot(uintptr_t slot_addr, void* new_fn, void** out_orig) {
 }
 
 void AppendLog(const char* line) {
-    if (!g_log_path[0]) return;
-    HANDLE h = CreateFileA(g_log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-    WriteFile(h, "\r\n", 2, &w, nullptr);
-    CloseHandle(h);
+    eu4_log::AppendLinePath(g_log_path, line);
 }
 
 void DumpTopVtbls(FILE* f, const char* title, const VtblEntry* tbl, size_t max_rows) {
@@ -692,14 +686,32 @@ void RecordLogicTrig(uint64_t total_tsc, bool is_jit) {
 void OnCalcModEnter(uintptr_t src_ptr, uint64_t country_ptr, CalcModKind& out_prev) {
     out_prev = t_cm_kind;
     if (!g_enabled) return;
+    static std::atomic<uintptr_t> s_ptr_estate{0};
+    static std::atomic<uintptr_t> s_ptr_addmod{0};
+    static std::atomic<uintptr_t> s_ptr_remmod{0};
     CalcModKind kind = CMK_OTHER;
     if (src_ptr > 0x10000) {
-        __try {
-            const char* s = reinterpret_cast<const char*>(src_ptr);
-            if (strstr(s, "estates.cpp:1278")) kind = CMK_ESTATE;
-            else if (strstr(s, "country.cpp:20214")) kind = CMK_ADDMOD;
-            else if (strstr(s, "country.cpp:20135")) kind = CMK_REMMOD;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (src_ptr == s_ptr_estate.load(std::memory_order_relaxed)) {
+            kind = CMK_ESTATE;
+        } else if (src_ptr == s_ptr_addmod.load(std::memory_order_relaxed)) {
+            kind = CMK_ADDMOD;
+        } else if (src_ptr == s_ptr_remmod.load(std::memory_order_relaxed)) {
+            kind = CMK_REMMOD;
+        } else {
+            __try {
+                const char* s = reinterpret_cast<const char*>(src_ptr);
+                if (strstr(s, "estates.cpp:1278")) {
+                    kind = CMK_ESTATE;
+                    s_ptr_estate.store(src_ptr, std::memory_order_relaxed);
+                } else if (strstr(s, "country.cpp:20214")) {
+                    kind = CMK_ADDMOD;
+                    s_ptr_addmod.store(src_ptr, std::memory_order_relaxed);
+                } else if (strstr(s, "country.cpp:20135")) {
+                    kind = CMK_REMMOD;
+                    s_ptr_remmod.store(src_ptr, std::memory_order_relaxed);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
     }
     t_cm_kind = kind;
     g_cm_diag[kind].total_calls.fetch_add(1, std::memory_order_relaxed);

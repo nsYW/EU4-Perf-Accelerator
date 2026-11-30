@@ -12,6 +12,8 @@
 #include "mt_custom.h"
 #include "eu4_rvas.h"
 #include "hook_util.h"
+#include "async_log.h"
+#include "os_tune.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -99,12 +101,27 @@ enum EventCacheState : uint8_t {
     EV_TRUE     = 2,
     EV_COMPILED = 3,
 };
-struct EventCacheSlot {
+// 64-byte K-SWI Tier-0 EventCertSlot: 0B Trigger-JIT required for instant O(1) rejection!
+struct alignas(64) EventCacheSlot {
     std::atomic<uintptr_t> key{0};
-    CompiledTrigger* trig = nullptr;
-    uint16_t         dlc_mask = 0;
-    uint8_t          state = EV_FALLBACK;
+    CompiledTrigger*       trig = nullptr;
+    int32_t                min_year = -1000000;
+    uint32_t               cached_gflag_epoch = 0;
+    uint16_t               dlc_mask = 0;
+    uint16_t               req_gflag_id = 0xFFFFu;
+    uint8_t                state = EV_FALLBACK;
+    uint8_t                req_ai = 0;       // 0=any, 1=must_be_ai, 2=must_be_human
+    uint8_t                req_war = 0;      // 0=any, 1=must_be_at_war, 2=must_be_peace
+    uint8_t                req_subj = 0;     // 0=any, 1=must_be_subject, 2=must_be_indep
+    uint8_t                cached_gflag_val = 0;
+    uint8_t                has_tier0_guards = 0;
+    uint8_t                pad_[6]{};
 };
+static_assert(sizeof(EventCacheSlot) == 64, "EventCacheSlot must fit in 1 cache line");
+
+std::atomic<uint32_t> g_global_flag_epoch{1};
+bool                  g_flag_hooks_installed = false;
+std::atomic<uint64_t> g_kswi_tier0_skips{0};
 
 struct LocalArithStep {
     uint8_t  eff_op;
@@ -180,9 +197,23 @@ TrigCacheSlot* g_trig_cache = nullptr;
 EventCacheSlot* g_event_cache = nullptr;
 VarArithSlot* g_var_arith_cache = nullptr;
 
+constexpr uint32_t kInternHashSize = 65536u;
+constexpr uint32_t kInternHashMask = kInternHashSize - 1u;
+
+// 32-byte Umbra German-String slot: 12B inline prefix eliminates pointer chasing for >80% of variable names!
+struct InternHashSlot {
+    uint64_t              hash;
+    char                  prefix[12];
+    uint16_t              len;
+    uint16_t              pad_;
+    std::atomic<uint32_t> var_id; // 0 = empty, >0 = valid var_id (published with release)
+};
+static_assert(sizeof(InternHashSlot) == 32, "InternHashSlot must be 32 bytes");
+
 SRWLOCK g_intern_lock = SRWLOCK_INIT;
-std::unordered_map<std::string, uint16_t> g_str_to_id;
+InternHashSlot* g_intern_table = nullptr;
 InternedString* g_id_to_str = nullptr;
+uint16_t* g_var_sort_rank = nullptr;
 std::atomic<uint32_t> g_next_var_id{1};
 
 std::atomic<uint64_t> g_verify_ops{0};
@@ -424,14 +455,7 @@ FnTrigEval g_fn_orig_is_subj = nullptr;
 FnTrigEval g_fn_orig_has_glob_flag = nullptr;
 
 void LogLine(const char* path, const char* line) {
-    if (!path || !path[0]) return;
-    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-    WriteFile(h, "\r\n", 2, &w, nullptr);
-    CloseHandle(h);
+    eu4_log::AppendLinePath(path, line);
 }
 
 void ReportMismatch(const char* where, const char* var_name, int32_t flat_v, int32_t native_v, uintptr_t cv) {
@@ -555,50 +579,94 @@ bool __fastcall JitCountryFlagCb(void* scope, uint16_t flag_id) {
     return CheckCountryFlagSimd(static_cast<int16_t>(tag >> 32), flag_id);
 }
 
-uint16_t FindExistingVarId(const char* s, size_t len) {
-    if (!s || len == 0 || len > 512) return 0;
-    std::string key(s, len);
-    AcquireSRWLockShared(&g_intern_lock);
-    auto it = g_str_to_id.find(key);
-    uint16_t id = (it != g_str_to_id.end()) ? it->second : 0;
-    ReleaseSRWLockShared(&g_intern_lock);
-    return id;
+__forceinline uint64_t RapidMixVar(uint64_t a, uint64_t b) {
+    uint64_t hi = 0;
+    uint64_t lo = _umul128(a, b, &hi);
+    return lo ^ hi;
+}
+
+__forceinline uint64_t HashVarSlice64(const char* s, size_t len) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(s);
+    size_t rem = len;
+    uint64_t h = 0x2D358DCCAA6C78A5ULL ^ (static_cast<uint64_t>(len) * 0x8BB84B93962EACC9ULL);
+    while (rem >= 8u) {
+        uint64_t w = 0;
+        memcpy(&w, p, 8);
+        h = RapidMixVar(h ^ w, 0xE7037ED1A0B428DBULL);
+        p += 8;
+        rem -= 8;
+    }
+    if (rem > 0) {
+        uint64_t tail = 0;
+        for (size_t i = 0; i < rem; ++i) tail |= static_cast<uint64_t>(p[i]) << (i * 8);
+        h = RapidMixVar(h ^ tail, 0xA0761D6478BD642FULL);
+    }
+    h = RapidMixVar(h ^ len, 0x8BB84B93962EACC9ULL);
+    return h ? h : 1ULL;
+}
+
+// Lock-free zero-allocation lookup in 65536-slot Umbra 12B German-String table!
+__forceinline uint16_t FindExistingVarId(const char* s, size_t len) {
+    if (!s || len == 0 || len > 512 || !g_intern_table) return 0;
+    uint64_t h = HashVarSlice64(s, len);
+    uint32_t idx = static_cast<uint32_t>(h ^ (h >> 32)) & kInternHashMask;
+    size_t plen = (len < 12u) ? len : 12u;
+    for (;;) {
+        const InternHashSlot& sl = g_intern_table[idx];
+        uint32_t id = sl.var_id.load(std::memory_order_acquire);
+        if (id == 0) return 0;
+        if (sl.hash == h && sl.len == len && memcmp(sl.prefix, s, plen) == 0) {
+            if (len <= 12u || memcmp(g_id_to_str[id].storage.data(), s, len) == 0) {
+                return static_cast<uint16_t>(id);
+            }
+        }
+        idx = (idx + 1u) & kInternHashMask;
+    }
 }
 
 uint16_t InternSlice(const char* s, size_t len) {
-    if (!s || len > 512) return 0;
-    std::string key(s, len);
-    AcquireSRWLockShared(&g_intern_lock);
-    auto it = g_str_to_id.find(key);
-    if (it != g_str_to_id.end()) {
-        uint16_t id = it->second;
-        ReleaseSRWLockShared(&g_intern_lock);
-        return id;
-    }
-    ReleaseSRWLockShared(&g_intern_lock);
+    if (!s || len == 0 || len > 512 || !g_intern_table) return 0;
+    uint16_t fast = FindExistingVarId(s, len);
+    if (fast != 0) return fast;
 
     AcquireSRWLockExclusive(&g_intern_lock);
-    auto it2 = g_str_to_id.find(key);
-    if (it2 != g_str_to_id.end()) {
-        uint16_t id = it2->second;
-        ReleaseSRWLockExclusive(&g_intern_lock);
-        return id;
+    uint64_t h = HashVarSlice64(s, len);
+    uint32_t idx = static_cast<uint32_t>(h ^ (h >> 32)) & kInternHashMask;
+    size_t plen = (len < 12u) ? len : 12u;
+    for (;;) {
+        InternHashSlot& sl = g_intern_table[idx];
+        uint32_t cur = sl.var_id.load(std::memory_order_relaxed);
+        if (cur == 0) break;
+        if (sl.hash == h && sl.len == len && memcmp(sl.prefix, s, plen) == 0) {
+            if (len <= 12u || memcmp(g_id_to_str[cur].storage.data(), s, len) == 0) {
+                ReleaseSRWLockExclusive(&g_intern_lock);
+                return static_cast<uint16_t>(cur);
+            }
+        }
+        idx = (idx + 1u) & kInternHashMask;
     }
+
     uint32_t nid = g_next_var_id.load(std::memory_order_relaxed);
-    if (nid >= kMaxVarIds) {
+    if (nid >= kMaxVarIds || nid >= (kInternHashSize * 3u) / 4u) {
         ReleaseSRWLockExclusive(&g_intern_lock);
         return 0;
     }
-    g_next_var_id.store(nid + 1, std::memory_order_relaxed);
     uint16_t id = static_cast<uint16_t>(nid);
-    g_str_to_id.emplace(key, id);
-
     InternedString& slot = g_id_to_str[id];
-    slot.storage = std::move(key);
+    slot.storage.assign(s, len);
     if (slot.storage.capacity() < 16) slot.storage.reserve(32);
-    slot.msvc.ptr = slot.storage.data();
+    slot.msvc.ptr  = slot.storage.data();
     slot.msvc.size = slot.storage.size();
-    slot.msvc.cap = slot.storage.capacity();
+    slot.msvc.cap  = slot.storage.capacity();
+
+    InternHashSlot& hsl = g_intern_table[idx];
+    hsl.hash = h;
+    memset(hsl.prefix, 0, sizeof(hsl.prefix));
+    memcpy(hsl.prefix, s, plen);
+    hsl.len  = static_cast<uint16_t>(len);
+    hsl.var_id.store(id, std::memory_order_release);
+
+    g_next_var_id.store(nid + 1, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_intern_lock);
     return id;
 }
@@ -850,9 +918,9 @@ void ClearTableChunks(FlatTable* tbl) {
         VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
         if (c) {
             memset(c->val, 0, sizeof(c->val));
-            for (int w = 0; w < 8; ++w) {
-                c->present[w].store(0, std::memory_order_relaxed);
-                c->dirty[w].store(0, std::memory_order_relaxed);
+            for (uint32_t w = 0; w < kChunkWords; ++w) {
+                c->present[w] = 0;
+                c->dirty[w]   = 0;
             }
         }
     }
@@ -897,7 +965,7 @@ void EnsureImported(FlatTable* tbl, void* cv) {
                 VarChunk* c = GetOrAllocChunk(tbl, ci);
                 if (c) {
                     c->val[slot] = val;
-                    c->present[slot >> 6].fetch_or(1ULL << (slot & 63), std::memory_order_relaxed);
+                    c->present[slot >> 6] |= (1ULL << (slot & 63));
                 }
             }
             node = *reinterpret_cast<const uintptr_t*>(node);
@@ -923,10 +991,11 @@ __forceinline void FlatSetNoImport(FlatTable* tbl, uint16_t var_id, int32_t val)
     if (!c) return;
     c->val[slot] = val;
     uint64_t bit = 1ULL << (slot & 63);
-    c->present[slot >> 6].fetch_or(bit, std::memory_order_relaxed);
+    // Single-writer (sim thread): zero LOCK OR overhead!
+    c->present[slot >> 6] |= bit;
     if (!g_cfg.verify_mode) {
-        c->dirty[slot >> 6].fetch_or(bit, std::memory_order_acq_rel);
-        if (tbl->has_dirty.load(std::memory_order_acquire) == 0) {
+        c->dirty[slot >> 6] |= bit;
+        if (tbl->has_dirty.load(std::memory_order_relaxed) == 0) {
             tbl->has_dirty.store(1, std::memory_order_release);
         }
     }
@@ -942,7 +1011,7 @@ __forceinline bool FlatHas(FlatTable* tbl, void* cv, uint16_t var_id) {
     VarChunk* c = tbl->chunks[var_id >> kChunkShift].load(std::memory_order_acquire);
     if (!c) return false;
     uint32_t slot = var_id & kChunkMask;
-    return (c->present[slot >> 6].load(std::memory_order_relaxed) & (1ULL << (slot & 63))) != 0;
+    return (c->present[slot >> 6] & (1ULL << (slot & 63))) != 0;
 }
 
 __forceinline void FlatSet(FlatTable* tbl, void* cv, uint16_t var_id, int32_t val) {
@@ -965,12 +1034,14 @@ void SyncSingleVarIfDirty(FlatTable* tbl, void* cv, uint16_t var_id) {
     VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
     if (!c) return;
     uint64_t bit = 1ULL << (slot & 63);
-    if ((c->dirty[slot >> 6].load(std::memory_order_acquire) & bit) == 0) return;
+    if ((static_cast<const volatile uint64_t*>(c->dirty)[slot >> 6] & bit) == 0) return;
 
+    // Single-writer invariant: UI thread reads dirty & syncs value under flush_lock WITHOUT clearing dirty[]!
+    // Sim thread remains the sole writer to present[]/dirty[], eliminating all LOCK OR prefixes in JIT & VM.
     AcquireSRWLockExclusive(&tbl->flush_lock);
     if (IsFlatTableBoundToCv(tbl, cv)) {
-        if (c->dirty[slot >> 6].fetch_and(~bit, std::memory_order_acq_rel) & bit) {
-            int32_t v = c->val[slot];
+        if ((static_cast<const volatile uint64_t*>(c->dirty)[slot >> 6] & bit) != 0) {
+            int32_t v = static_cast<const volatile int32_t*>(c->val)[slot];
             g_orig_set_var(cv, &g_id_to_str[var_id].msvc, &v);
             ++g_loc_var_syncs;
         }
@@ -987,13 +1058,15 @@ void FlushTableToNative(FlatTable* tbl, void* cv) {
     if (IsFlatTableBoundToCv(tbl, cv) &&
         tbl->has_dirty.load(std::memory_order_acquire)) {
         g_flush_count.fetch_add(1, std::memory_order_relaxed);
-        tbl->has_dirty.store(0, std::memory_order_seq_cst);
+        tbl->has_dirty.store(0, std::memory_order_release);
         uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
         for (uint32_t ci = 0; ci < mc; ++ci) {
             VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
             if (!c) continue;
-            for (uint32_t w = 0; w < 8; ++w) {
-                uint64_t mask = c->dirty[w].exchange(0, std::memory_order_acq_rel);
+            for (uint32_t w = 0; w < kChunkWords; ++w) {
+                uint64_t mask = c->dirty[w];
+                if (!mask) continue;
+                c->dirty[w] = 0;
                 while (mask) {
                     unsigned long bit = 0;
                     _BitScanForward64(&bit, mask);
@@ -2001,6 +2074,16 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
             case MOP_JMP:
                 ip = m.target_ip;
                 break;
+            case MOP_ROUND_IMM:
+                FlatSetNoImport(dst_tbl, m.lhs_id, eu4::FixedRound(FlatGetNoImport(dst_tbl, m.lhs_id), m.imm));
+                break;
+            case MOP_MOD_IMM:
+                FlatSetNoImport(dst_tbl, m.lhs_id, eu4::FixedMod(FlatGetNoImport(dst_tbl, m.lhs_id), m.imm));
+                break;
+            case MOP_MOD_VAR:
+                FlatSetNoImport(dst_tbl, m.lhs_id,
+                    eu4::FixedMod(FlatGetNoImport(dst_tbl, m.lhs_id), rd_tbl ? FlatGetNoImport(rd_tbl, m.rhs_id) : 0));
+                break;
         }
     }
     if (xr_vm) eu4_xray::OnBlockExit(__rdtsc() - vm_t0, false);
@@ -2411,6 +2494,131 @@ __forceinline bool CheckEventDlcMaskExact(uint16_t mask) {
     return true;
 }
 
+// Fast helper: cached current game year (1 integer compare per day)
+__forceinline int32_t GetCurrentYearCached(uintptr_t gs) {
+    int32_t raw_date = *reinterpret_cast<const int32_t*>(gs + eu4::OFF_GameState_Date);
+    thread_local int32_t t_raw = static_cast<int32_t>(0x80000000u);
+    thread_local int32_t t_yr  = 0;
+    if (raw_date != t_raw) {
+        t_yr  = g_fn_get_date_year(reinterpret_cast<const void*>(gs + eu4::OFF_GameState_Date));
+        t_raw = raw_date;
+    }
+    return t_yr;
+}
+
+// K-SWI Tier-0 O(1) certificate check: returns true if event is PROVABLY FALSE (instant skip!).
+__forceinline bool CheckEventTier0Reject(EventCacheSlot& slot, void* scope) {
+    if (!slot.has_tier0_guards) return false;
+    uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    if (!gs) return false;
+
+    if (slot.min_year > -1000000) {
+        if (GetCurrentYearCached(gs) < slot.min_year) return true;
+    }
+    if (slot.req_gflag_id != 0xFFFFu) {
+        uint32_t ep = g_global_flag_epoch.load(std::memory_order_acquire);
+        bool has_gf = false;
+        if (g_flag_hooks_installed && slot.cached_gflag_epoch == ep) {
+            has_gf = (slot.cached_gflag_val != 0);
+        } else {
+            const auto* b = *reinterpret_cast<const uint16_t* const*>(gs + 0xB48);
+            const auto* e = *reinterpret_cast<const uint16_t* const*>(gs + 0xB50);
+            has_gf = SimdScanU16Array(b, e, slot.req_gflag_id);
+            if (g_flag_hooks_installed) {
+                slot.cached_gflag_val   = has_gf ? 1u : 0u;
+                slot.cached_gflag_epoch = ep;
+            }
+        }
+        if (!has_gf) return true;
+    }
+    if (slot.req_ai | slot.req_war | slot.req_subj) {
+        auto* sc = reinterpret_cast<const uint8_t*>(scope);
+        uint32_t off = (sc[0x4B] != 0) ? 0x44u : 0x2Cu;
+        uint64_t tag = *reinterpret_cast<const uint64_t*>(sc + off);
+        if ((tag >> 56) != 0) {
+            int16_t cid = static_cast<int16_t>(tag >> 32);
+            if (slot.req_ai != 0) {
+                uintptr_t beg = *reinterpret_cast<const uintptr_t*>(gs + 0x1D48);
+                uintptr_t end = *reinterpret_cast<const uintptr_t*>(gs + 0x1D50);
+                int32_t cnt = (beg && end >= beg) ? static_cast<int32_t>((end - beg) >> 2) : 0;
+                if (cnt > 0 && cid >= 0 && cid < cnt) {
+                    uint8_t is_ai = (*reinterpret_cast<const int32_t*>(beg + static_cast<int64_t>(cid) * 4) == 0) ? 1u : 0u;
+                    uint8_t want  = (slot.req_ai == 1u) ? 1u : 0u;
+                    if (is_ai != want) return true;
+                }
+            }
+            if (slot.req_war | slot.req_subj) {
+                const uint8_t* c = GetCountryFromScopeFast(scope);
+                if (c) {
+                    if (slot.req_war != 0) {
+                        uint8_t want = (slot.req_war == 1u) ? 1u : 0u;
+                        if (c[0x289B] != want) return true;
+                    }
+                    if (slot.req_subj != 0) {
+                        uint8_t has_ov = static_cast<uint8_t>((*reinterpret_cast<const uint64_t*>(c + 0x18F0)) >> 56);
+                        uint8_t want = (slot.req_subj == 1u) ? 1u : 0u;
+                        if (has_ov != want) return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Extracts K-SWI Tier-0 top-level conjunction guards from CEvent::m_Trigger (ev + 0x40).
+// Returns true if any immutable HasDlcTrig evaluated permanently FALSE.
+bool ExtractEventTier0Cert(const uint8_t* ev, void* live_scope, EventCacheSlot& out_cert) {
+    auto* arr = *reinterpret_cast<void* const* const*>(ev + 0x40 + 0x08);
+    int32_t cnt = *reinterpret_cast<const int32_t*>(ev + 0x40 + 0x14);
+    if (!arr || cnt <= 0 || cnt > 256) return false;
+
+    bool perm_false = false;
+    bool any_guard = false;
+    for (int32_t i = 0; i < cnt; ++i) {
+        void* ch = arr[i];
+        if (!ch) continue;
+        uintptr_t vt = *reinterpret_cast<const uintptr_t*>(ch);
+        auto* tb = reinterpret_cast<const uint8_t*>(ch);
+        if (vt == g_vtbl_has_dlc && g_fn_has_dlc_eval) {
+            if (!g_fn_has_dlc_eval(ch, live_scope, 0, 0)) {
+                g_has_dlc_folded.fetch_add(1, std::memory_order_relaxed);
+                perm_false = true;
+                break;
+            }
+        } else if (vt == g_vtbl_trig_is_year) {
+            int32_t y = *reinterpret_cast<const int32_t*>(tb + 0x68);
+            if (y > out_cert.min_year) out_cert.min_year = y;
+            any_guard = true;
+        } else if (vt == g_vtbl_trig_ai) {
+            uint8_t want = tb[0x68] ? 1u : 2u;
+            if (out_cert.req_ai != 0 && out_cert.req_ai != want) { perm_false = true; break; }
+            out_cert.req_ai = want;
+            any_guard = true;
+        } else if (vt == g_vtbl_trig_is_at_war) {
+            uint8_t want = tb[0x68] ? 1u : 2u;
+            if (out_cert.req_war != 0 && out_cert.req_war != want) { perm_false = true; break; }
+            out_cert.req_war = want;
+            any_guard = true;
+        } else if (vt == g_vtbl_trig_is_subj) {
+            uint8_t want = tb[0x68] ? 1u : 2u;
+            if (out_cert.req_subj != 0 && out_cert.req_subj != want) { perm_false = true; break; }
+            out_cert.req_subj = want;
+            any_guard = true;
+        } else if (vt == g_vtbl_has_glob_flag && out_cert.req_gflag_id == 0xFFFFu) {
+            if (*reinterpret_cast<const uint64_t*>(tb + 0x80) == 0) {
+                uint16_t fid = *reinterpret_cast<const uint16_t*>(tb + 0x68);
+                if (fid != 0xFFFFu) {
+                    out_cert.req_gflag_id = fid;
+                    any_guard = true;
+                }
+            }
+        }
+    }
+    out_cert.has_tier0_guards = any_guard ? 1u : 0u;
+    return perm_false;
+}
+
 bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a4, bool& out_used_fast) {
     out_used_fast = true;
     auto* ev = reinterpret_cast<const uint8_t*>(ev_void);
@@ -2426,20 +2634,27 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
                 return false;
             }
             uint8_t st = slot.state;
-            if (st == EV_COMPILED) return EvalCompiledTrigger(slot.trig, scope);
             if (st == EV_FALSE) { HOT_INC(g_fast_event_dlc_skips); return false; }
             if (st == EV_TRUE)  return true;
+            if (CheckEventTier0Reject(slot, scope)) {
+                HOT_INC(g_kswi_tier0_skips);
+                return false;
+            }
+            if (st == EV_COMPILED) return EvalCompiledTrigger(slot.trig, scope);
             out_used_fast = false;
             return g_orig_event_can_trigger(ev_void, scope, a3, a4);
         }
         if (cur == 0) {
-            uint16_t dmask = ComputeEventDlcMask(ev);
+            EventCacheSlot tmp{};
+            tmp.dlc_mask = ComputeEventDlcMask(ev);
             uint8_t st = EV_FALLBACK;
             CompiledTrigger* ct = nullptr;
             int32_t cnt = *reinterpret_cast<const int32_t*>(ev + 0x40 + 0x14);
             if (cnt == 0) {
                 st = EV_TRUE;
-            } else {
+            } else if (ExtractEventTier0Cert(ev, scope, tmp)) {
+                st = EV_FALSE;
+            } else if (g_cfg.bytecode_triggers) {
                 ct = GetOrCompileTrigger(const_cast<uint8_t*>(ev + 0x40), true, false);
                 if (ct) {
                     if (ct->const_result == 1)      st = EV_FALSE;
@@ -2449,21 +2664,31 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
             }
             uintptr_t expected = 0;
             if (slot.key.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-                slot.trig = ct;
-                slot.dlc_mask = dmask;
-                slot.state = st;
+                slot.trig             = ct;
+                slot.min_year         = tmp.min_year;
+                slot.dlc_mask         = tmp.dlc_mask;
+                slot.req_gflag_id     = tmp.req_gflag_id;
+                slot.state            = st;
+                slot.req_ai           = tmp.req_ai;
+                slot.req_war          = tmp.req_war;
+                slot.req_subj         = tmp.req_subj;
+                slot.has_tier0_guards = tmp.has_tier0_guards;
                 slot.key.store(k, std::memory_order_release);
             } else if (expected == 1) {
                 while (slot.key.load(std::memory_order_acquire) == 1) { _mm_pause(); }
             }
             HOT_INC(g_fast_event_can_trig);
-            if (dmask != 0 && !CheckEventDlcMaskExact(dmask)) {
+            if (tmp.dlc_mask != 0 && !CheckEventDlcMaskExact(tmp.dlc_mask)) {
                 HOT_INC(g_fast_event_dlc_skips);
                 return false;
             }
-            if (st == EV_COMPILED) return EvalCompiledTrigger(ct, scope);
             if (st == EV_FALSE) { HOT_INC(g_fast_event_dlc_skips); return false; }
             if (st == EV_TRUE)  return true;
+            if (CheckEventTier0Reject(tmp, scope)) {
+                HOT_INC(g_kswi_tier0_skips);
+                return false;
+            }
+            if (st == EV_COMPILED) return EvalCompiledTrigger(ct, scope);
             out_used_fast = false;
             return g_orig_event_can_trigger(ev_void, scope, a3, a4);
         } else if (cur == 1) {
@@ -2475,9 +2700,13 @@ bool EvalEventCanTriggerFast(void* ev_void, void* scope, uint64_t a3, uint64_t a
                     return false;
                 }
                 uint8_t st = slot.state;
-                if (st == EV_COMPILED) return EvalCompiledTrigger(slot.trig, scope);
                 if (st == EV_FALSE) { HOT_INC(g_fast_event_dlc_skips); return false; }
                 if (st == EV_TRUE)  return true;
+                if (CheckEventTier0Reject(slot, scope)) {
+                    HOT_INC(g_kswi_tier0_skips);
+                    return false;
+                }
+                if (st == EV_COMPILED) return EvalCompiledTrigger(slot.trig, scope);
                 out_used_fast = false;
                 return g_orig_event_can_trigger(ev_void, scope, a3, a4);
             }
@@ -3231,44 +3460,68 @@ bool FlatHasAnyPresent(FlatTable* tbl) {
     for (uint32_t ci = 0; ci < limit_mc; ++ci) {
         VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
         if (!c) continue;
-        for (uint32_t w = 0; w < 8; ++w) {
-            if (c->present[w].load(std::memory_order_relaxed) != 0) return true;
+        for (uint32_t w = 0; w < kChunkWords; ++w) {
+            if (c->present[w] != 0) return true;
         }
     }
     return false;
 }
 
+// 200-byte 2-digit decimal LUT + fast unsigned /1000 (zero idiv on save serialization!)
+static constexpr char kDigits200[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
 inline char* AppendFixedPointFast(char* p, int32_t val) {
-    int32_t whole = val / 1000;
-    int32_t frac  = val - whole * 1000;
-    uint32_t uwhole;
-    uint32_t ufrac;
+    uint32_t uval;
     if (val < 0) {
         *p++ = '-';
-        uwhole = static_cast<uint32_t>(-static_cast<int64_t>(whole));
-        ufrac  = static_cast<uint32_t>(-frac);
+        uval = static_cast<uint32_t>(-static_cast<int64_t>(val));
     } else {
-        uwhole = static_cast<uint32_t>(whole);
-        ufrac  = static_cast<uint32_t>(frac);
+        uval = static_cast<uint32_t>(val);
     }
+    // Exact unsigned /1000 for uval <= 2^31 via magic multiply: (uval * 0x10624DD3ULL) >> 38
+    uint32_t uwhole = static_cast<uint32_t>((static_cast<uint64_t>(uval) * 0x10624DD3ULL) >> 38);
+    uint32_t ufrac  = uval - uwhole * 1000u;
+
+    // Format uwhole (up to 7 digits: max 2147483) using 2-digit LUT
     char tmp[12];
-    int n = 0;
-    do {
-        tmp[n++] = static_cast<char>('0' + (uwhole % 10));
-        uwhole /= 10;
-    } while (uwhole != 0);
-    while (n > 0) *p++ = tmp[--n];
+    char* t = tmp + 12;
+    while (uwhole >= 100u) {
+        uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(uwhole) * 0x51EB851FULL) >> 37);
+        uint32_t r = uwhole - q * 100u;
+        uwhole = q;
+        t -= 2;
+        t[0] = kDigits200[r * 2];
+        t[1] = kDigits200[r * 2 + 1];
+    }
+    if (uwhole >= 10u) {
+        t -= 2;
+        t[0] = kDigits200[uwhole * 2];
+        t[1] = kDigits200[uwhole * 2 + 1];
+    } else {
+        *--t = static_cast<char>('0' + uwhole);
+    }
+    size_t wlen = static_cast<size_t>((tmp + 12) - t);
+    memcpy(p, t, wlen);
+    p += wlen;
+
     *p++ = '.';
-    p[0] = static_cast<char>('0' + (ufrac / 100));
-    ufrac %= 100;
-    p[1] = static_cast<char>('0' + (ufrac / 10));
-    p[2] = static_cast<char>('0' + (ufrac % 10));
+    uint32_t f_hi = (ufrac * 0x51EB851FULL) >> 37; // ufrac / 100 (0..9)
+    uint32_t f_lo = ufrac - f_hi * 100u;           // ufrac % 100 (0..99)
+    p[0] = static_cast<char>('0' + f_hi);
+    p[1] = kDigits200[f_lo * 2];
+    p[2] = kDigits200[f_lo * 2 + 1];
     return p + 3;
 }
 
 void EnsureSortedVarIds() {
     uint32_t cur_next = g_next_var_id.load(std::memory_order_acquire);
     if (cur_next <= 1) return;
+    if (g_sorted_var_gen == cur_next) return;
     AcquireSRWLockExclusive(&g_sorted_var_lock);
     AcquireSRWLockShared(&g_intern_lock);
     cur_next = g_next_var_id.load(std::memory_order_acquire);
@@ -3280,6 +3533,11 @@ void EnsureSortedVarIds() {
         std::sort(g_sorted_var_ids.begin(), g_sorted_var_ids.end(), [](uint16_t a, uint16_t b) {
             return g_id_to_str[a].storage < g_id_to_str[b].storage;
         });
+        if (g_var_sort_rank) {
+            for (size_t r = 0; r < g_sorted_var_ids.size(); ++r) {
+                g_var_sort_rank[g_sorted_var_ids[r]] = static_cast<uint16_t>(r);
+            }
+        }
         g_sorted_var_gen = cur_next;
     }
     ReleaseSRWLockShared(&g_intern_lock);
@@ -3311,8 +3569,8 @@ bool TryFastWriteMembersFromFlat(FlatTable* tbl, void* cv, uint64_t writer_u) {
     QueryPerformanceCounter(&q0);
 
     const uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
-    VarChunk* chunks[kMaxChunks];
     const uint32_t limit_mc = (mc <= kMaxChunks) ? mc : kMaxChunks;
+    VarChunk* chunks[kMaxChunks];
     for (uint32_t ci = 0; ci < limit_mc; ++ci) {
         chunks[ci] = tbl->chunks[ci].load(std::memory_order_acquire);
     }
@@ -3326,28 +3584,7 @@ bool TryFastWriteMembersFromFlat(FlatTable* tbl, void* cv, uint64_t writer_u) {
     char* const end = tl_buf + kBufSize - 1;
     uint64_t vars_written = 0;
 
-    AcquireSRWLockShared(&g_sorted_var_lock);
-    AcquireSRWLockShared(&g_intern_lock);
-    // Verify no new variable ID was interned between EnsureSortedVarIds() and lock acquisition.
-    uint32_t cur_next = g_next_var_id.load(std::memory_order_acquire);
-    if (cur_next > 1 && g_sorted_var_gen != cur_next) {
-        ReleaseSRWLockShared(&g_intern_lock);
-        ReleaseSRWLockShared(&g_sorted_var_lock);
-        ReleaseSRWLockShared(&tbl->flush_lock);
-        return false;
-    }
-    const size_t n_sorted = g_sorted_var_ids.size();
-    const uint16_t* sorted_ids = g_sorted_var_ids.data();
-    for (size_t i = 0; i < n_sorted; ++i) {
-        uint16_t id = sorted_ids[i];
-        uint32_t ci = id >> kChunkShift;
-        if (ci >= limit_mc) continue;
-        VarChunk* c = chunks[ci];
-        if (!c) continue;
-        uint32_t slot = id & kChunkMask;
-        if ((c->present[slot >> 6].load(std::memory_order_relaxed) & (1ULL << (slot & 63))) == 0) {
-            continue;
-        }
+    auto emit_var_line = [&](uint16_t id, int32_t val) {
         const std::string& name = g_id_to_str[id].storage;
         const size_t need = static_cast<size_t>(indent) + name.size() + 24;
         if (need >= kBufSize) {
@@ -3357,7 +3594,7 @@ bool TryFastWriteMembersFromFlat(FlatTable* tbl, void* cv, uint64_t writer_u) {
                 cur = tl_buf;
             }
             char num_buf[24];
-            char* num_end = AppendFixedPointFast(num_buf, c->val[slot]);
+            char* num_end = AppendFixedPointFast(num_buf, val);
             std::string big_line;
             big_line.reserve(need);
             if (indent > 0) big_line.append(static_cast<size_t>(indent), '\t');
@@ -3367,7 +3604,7 @@ bool TryFastWriteMembersFromFlat(FlatTable* tbl, void* cv, uint64_t writer_u) {
             big_line.push_back('\n');
             fn_write_cstr(stream, big_line.c_str());
             ++vars_written;
-            continue;
+            return;
         }
         if (static_cast<size_t>(end - cur) < need) {
             *cur = '\0';
@@ -3381,11 +3618,75 @@ bool TryFastWriteMembersFromFlat(FlatTable* tbl, void* cv, uint64_t writer_u) {
         memcpy(cur, name.data(), name.size());
         cur += name.size();
         *cur++ = '=';
-        cur = AppendFixedPointFast(cur, c->val[slot]);
+        cur = AppendFixedPointFast(cur, val);
         *cur++ = '\n';
         ++vars_written;
+    };
+
+    AcquireSRWLockShared(&g_sorted_var_lock);
+    uint32_t cur_next = g_next_var_id.load(std::memory_order_acquire);
+    if (cur_next > 1 && g_sorted_var_gen != cur_next) {
+        ReleaseSRWLockShared(&g_sorted_var_lock);
+        ReleaseSRWLockShared(&tbl->flush_lock);
+        return false;
     }
-    ReleaseSRWLockShared(&g_intern_lock);
+
+    // Fast O(ActiveVars) tzcnt extraction + stack sort (instead of O(AllGlobalVars) scan!)
+    struct ActiveVar { uint16_t rank; uint16_t id; int32_t val; };
+    constexpr uint32_t kStackCap = 1024u;
+    ActiveVar active[kStackCap];
+    uint32_t active_cnt = 0;
+    bool overflowed = false;
+
+    if (g_var_sort_rank) {
+        for (uint32_t ci = 0; ci < limit_mc && !overflowed; ++ci) {
+            VarChunk* c = chunks[ci];
+            if (!c) continue;
+            for (uint32_t w = 0; w < kChunkWords; ++w) {
+                uint64_t mask = c->present[w];
+                while (mask) {
+                    unsigned long bit = 0;
+                    _BitScanForward64(&bit, mask);
+                    mask &= (mask - 1);
+                    uint32_t slot = (w << 6) | static_cast<uint32_t>(bit);
+                    uint16_t id = static_cast<uint16_t>((ci << kChunkShift) | slot);
+                    if (id == 0 || id >= cur_next) continue;
+                    if (active_cnt >= kStackCap) {
+                        overflowed = true;
+                        break;
+                    }
+                    active[active_cnt++] = {g_var_sort_rank[id], id, c->val[slot]};
+                }
+            }
+        }
+    } else {
+        overflowed = true;
+    }
+
+    if (!overflowed) {
+        if (active_cnt > 1) {
+            std::sort(active, active + active_cnt, [](const ActiveVar& a, const ActiveVar& b) {
+                return a.rank < b.rank;
+            });
+        }
+        for (uint32_t i = 0; i < active_cnt; ++i) {
+            emit_var_line(active[i].id, active[i].val);
+        }
+    } else {
+        const size_t n_sorted = g_sorted_var_ids.size();
+        const uint16_t* sorted_ids = g_sorted_var_ids.data();
+        for (size_t i = 0; i < n_sorted; ++i) {
+            uint16_t id = sorted_ids[i];
+            uint32_t ci = id >> kChunkShift;
+            if (ci >= limit_mc) continue;
+            VarChunk* c = chunks[ci];
+            if (!c) continue;
+            uint32_t slot = id & kChunkMask;
+            if ((c->present[slot >> 6] & (1ULL << (slot & 63))) == 0) continue;
+            emit_var_line(id, c->val[slot]);
+        }
+    }
+
     ReleaseSRWLockShared(&g_sorted_var_lock);
     ReleaseSRWLockShared(&tbl->flush_lock);
 
@@ -3501,6 +3802,7 @@ uint64_t __fastcall DetourProvReset(uint64_t prov, uint64_t a2, uint64_t a3, uin
         if (tbl) InvalidateTable(tbl);
     }
     mt_custom::InvalidateFlagIndex();
+    g_global_flag_epoch.fetch_add(1, std::memory_order_release);
     eu4_rk::InvalidateStaticMap();
     return r;
 }
@@ -3522,32 +3824,47 @@ uint64_t __fastcall DetourFlagsSet(uint64_t flags_u, uint64_t flag_id_u, uint64_
     uint64_t r = g_orig_flags_set(flags_u, flag_id_u, date_u, a4);
     uint16_t fid = static_cast<uint16_t>(flag_id_u);
     int32_t pid = ResolveProvIdFromFlagsPtr(static_cast<uintptr_t>(flags_u));
-    if (pid > 0 && fid != 0xFFFFu) mt_custom::NotifyProvFlagSet(pid, fid);
+    if (pid > 0 && fid != 0xFFFFu) {
+        mt_custom::NotifyProvFlagSet(pid, fid);
+    } else {
+        // Non-province (global/country) flag mutated: bump Salsa global-flag epoch!
+        g_global_flag_epoch.fetch_add(1, std::memory_order_release);
+    }
     return r;
 }
 
 uint64_t __fastcall DetourFlagsClear(uint64_t flags_u, uint64_t flag_id_u, uint64_t a3, uint64_t a4) {
     uint64_t r = g_orig_flags_clear(flags_u, flag_id_u, a3, a4);
     int32_t pid = ResolveProvIdFromFlagsPtr(static_cast<uintptr_t>(flags_u));
-    if (pid > 0) mt_custom::NotifyProvFlagClear(pid, static_cast<uint16_t>(flag_id_u));
+    if (pid > 0) {
+        mt_custom::NotifyProvFlagClear(pid, static_cast<uint16_t>(flag_id_u));
+    } else {
+        g_global_flag_epoch.fetch_add(1, std::memory_order_release);
+    }
     return r;
 }
 
 uint64_t __fastcall DetourFlagsClearAll(uint64_t flags_u, uint64_t a2, uint64_t a3, uint64_t a4) {
     uint64_t r = g_orig_flags_clear_all(flags_u, a2, a3, a4);
     int32_t pid = ResolveProvIdFromFlagsPtr(static_cast<uintptr_t>(flags_u));
-    if (pid > 0) mt_custom::InvalidateFlagIndex();
+    if (pid > 0) {
+        mt_custom::InvalidateFlagIndex();
+    } else {
+        g_global_flag_epoch.fetch_add(1, std::memory_order_release);
+    }
     return r;
 }
 
 uint64_t __fastcall DetourFlagsReadMember(uint64_t flags_u, uint64_t reader_u, uint64_t a3, uint64_t a4) {
     uint64_t r = g_orig_flags_read_member(flags_u, reader_u, a3, a4);
     mt_custom::InvalidateFlagIndex();
+    g_global_flag_epoch.fetch_add(1, std::memory_order_release);
     return r;
 }
 
 uint64_t __fastcall DetourDailySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    eu4_rk::MarkWorldReligDirty();
+    // v2.0: ProvSetReligion1/2/3 + ProvSetOwner1/2/3 are all hooked in rk_accel.cpp;
+    // no blanket MarkWorldReligDirty() needed every tick!
     LARGE_INTEGER q0{}, q1{};
     QueryPerformanceCounter(&q0);
     uint64_t r = g_orig_daily_sub(a1, a2, a3, a4);
@@ -3557,7 +3874,6 @@ uint64_t __fastcall DetourDailySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, ui
 }
 
 uint64_t __fastcall DetourMonthlySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    eu4_rk::MarkWorldReligDirty();
     LARGE_INTEGER q0{}, q1{};
     QueryPerformanceCounter(&q0);
     uint64_t r = g_orig_monthly_sub(a1, a2, a3, a4);
@@ -3970,15 +4286,19 @@ bool __fastcall DetourHasCtryModTrig(void* trig_void, void* scope, uint64_t a3, 
     bool fast_r = false;
     const uint8_t* n1 = *reinterpret_cast<const uint8_t* const*>(country + 0x1F0);
     while (n1) {
+        const uint8_t* next = *reinterpret_cast<const uint8_t* const*>(n1 + 0x10);
+        if (next) _mm_prefetch(reinterpret_cast<const char*>(next), _MM_HINT_T0);
         const uint8_t* entry = *reinterpret_cast<const uint8_t* const*>(n1);
         if (entry && *reinterpret_cast<void* const*>(entry + 0x30) == mod_def) { fast_r = true; break; }
-        n1 = *reinterpret_cast<const uint8_t* const*>(n1 + 0x10);
+        n1 = next;
     }
     if (!fast_r) {
         const uint8_t* n2 = *reinterpret_cast<const uint8_t* const*>(country + 0x220);
         while (n2) {
+            const uint8_t* next = *reinterpret_cast<const uint8_t* const*>(n2 + 0x10);
+            if (next) _mm_prefetch(reinterpret_cast<const char*>(next), _MM_HINT_T0);
             if (*reinterpret_cast<void* const*>(n2) == mod_def) { fast_r = true; break; }
-            n2 = *reinterpret_cast<const uint8_t* const*>(n2 + 0x10);
+            n2 = next;
         }
     }
     if (g_cfg.verify_rk && t_in_trig_verify == 0) {
@@ -4164,7 +4484,7 @@ void WriteAccelSummary() {
 
     auto hs = perf_hook::GetHookStats();
     fprintf(f, "================================================================================\n");
-    fprintf(f, "  EU4 1.37.5.0 v1.0.3 (%s) Benchmark Summary\n",
+    fprintf(f, "  EU4 1.37.5.0 v2.0.0-dev (%s) Benchmark Summary\n",
             g_cfg.verify_mode ? "DUAL-TRACK VERIFY" : "UNIVERSAL NATIVE ALGO + MIMALLOC + MOD-BATCH + O(K) BITSET + TIERED JIT");
     fprintf(f, "================================================================================\n");
     fprintf(f, "Total Days          : %llu\n", static_cast<unsigned long long>(g_bench.days));
@@ -4294,9 +4614,10 @@ void WriteAccelSummary() {
             static_cast<unsigned long long>(g_trigs_compiled.load()),
             static_cast<unsigned long long>(g_trigs_fused_executed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_trig_jit_calls.load(std::memory_order_relaxed)));
-    fprintf(f, "  Event/Trig Accel     : events=%llu (dlc/const_skips=%llu) | fast_if_false=%llu | fast_nat_trigs=%llu (wrap_flat=%llu, dlc_fold=%llu, scope_sw=%llu)\n",
+    fprintf(f, "  Event/Trig Accel     : events=%llu (dlc/const_skips=%llu, kswi_t0_skips=%llu) | fast_if_false=%llu | fast_nat_trigs=%llu (wrap_flat=%llu, dlc_fold=%llu, scope_sw=%llu)\n",
             static_cast<unsigned long long>(g_fast_event_can_trig.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_fast_event_dlc_skips.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_kswi_tier0_skips.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_fast_if_early_false),
             static_cast<unsigned long long>(g_fast_native_trig_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_and_wrap_flattened.load(std::memory_order_relaxed)),
@@ -4407,6 +4728,8 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
     static bool s_startup_done_notified = false;
     if (!s_startup_done_notified) {
         s_startup_done_notified = true;
+        eu4_log::StartBackgroundDrainThread();
+        eu4_ostune::SteerSimThreadToPerfCores();
         eu4_parser::OnStartupPhaseDone();
     }
     if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("daily_pre", 0);
@@ -4656,8 +4979,9 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
         g_country_ptr_map = new CountryPtrSlot[kCountryMapSize]();
         g_block_cache     = new BlockCacheSlot[kBlockCacheSize]();
         g_var_arith_cache = new VarArithSlot[kVarArithCacheSz]();
+        g_intern_table    = new InternHashSlot[kInternHashSize]();
         g_id_to_str       = new InternedString[kMaxVarIds]();
-        g_str_to_id.reserve(16384);
+        g_var_sort_rank   = new uint16_t[kMaxVarIds]();
     }
     if (cfg.bytecode_triggers || cfg.fast_event_triggers || cfg.bytecode_effects || cfg.verify_mode) {
         g_trig_cache      = new TrigCacheSlot[kTrigCacheSize]();
@@ -4665,7 +4989,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     }
 
     char hdr[440];
-    sprintf_s(hdr, "=== eu4_perf_accel v1.0.3 Universal Engine Accelerator (%s, vars=%d, rk=%d(v=%d), truce=%d, relnoop=%d, aipv=%d, parser=%d, mimalloc=%d, evt=%d, ir=%d, jit=%d) ===",
+    sprintf_s(hdr, "=== eu4_perf_accel v2.0.0-dev Next-Gen Engine Accelerator (%s, vars=%d, rk=%d(v=%d), truce=%d, relnoop=%d, aipv=%d, parser=%d, mimalloc=%d, evt=%d, ir=%d, jit=%d) ===",
               cfg.verify_mode ? "VERIFY" : "ACCEL", cfg.fast_variables ? 1 : 0,
               cfg.fast_refresh_knowledge ? 1 : 0, cfg.verify_rk ? 1 : 0,
               cfg.fast_truce_check ? 1 : 0, cfg.fast_rel_noop ? 1 : 0, cfg.fast_ai_prov_val ? 1 : 0,
@@ -4754,9 +5078,12 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
         ok &= InstallNear5Typed(eu4::kHookChangeTags, &DetourChangeTags, &g_orig_change_tags);
     }
     if (need_flag_hooks) {
-        ok &= InstallNear5Typed(eu4::kHookFlagsSet, &DetourFlagsSet, &g_orig_flags_set);
-        ok &= InstallNear5Typed(eu4::kHookFlagsClear, &DetourFlagsClear, &g_orig_flags_clear);
-        ok &= InstallNear5Typed(eu4::kHookFlagsClearAll, &DetourFlagsClearAll, &g_orig_flags_clear_all);
+        bool fh = true;
+        fh &= InstallNear5Typed(eu4::kHookFlagsSet, &DetourFlagsSet, &g_orig_flags_set);
+        fh &= InstallNear5Typed(eu4::kHookFlagsClear, &DetourFlagsClear, &g_orig_flags_clear);
+        fh &= InstallNear5Typed(eu4::kHookFlagsClearAll, &DetourFlagsClearAll, &g_orig_flags_clear_all);
+        g_flag_hooks_installed = fh;
+        ok &= fh;
     }
     if (cfg.bytecode_triggers) {
         ok &= InstallNear5Typed(eu4::kHookAndTrig, &DetourLogicTrigger<0>, &g_orig_and_trig);
@@ -4864,8 +5191,8 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
 
     auto hs = perf_hook::GetHookStats();
     char sbuf[256];
-    sprintf_s(sbuf, "Layer 0+1 Ready (v1.0.3): %zu Pure VTable hooks (0B .text) + %zu 5B Near hooks (%zu total .text bytes)!",
-              hs.vtable_hooks, hs.inline_near5_hooks, hs.total_text_bytes_patched);
+    sprintf_s(sbuf, "Layer 0+1 Ready (v2.0.0-dev): %zu Pure VTable hooks (0B .text) + %zu 5B Near hooks (%zu total .text bytes, W^X_pool=%d)!",
+              hs.vtable_hooks, hs.inline_near5_hooks, hs.total_text_bytes_patched, hs.pool_is_wx_sealed ? 1 : 0);
     LogLine(g_cfg.log_path, sbuf);
     return ok;
 }

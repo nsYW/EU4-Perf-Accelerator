@@ -18,7 +18,7 @@ constexpr uint64_t kMinSeBytesThreshold   = 12ULL * 1024 * 1024;
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
     if (n <= 0) {
         n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
         if (n <= 0) return {};
@@ -27,7 +27,7 @@ std::wstring Utf8ToWide(const std::string& s) {
         return out;
     }
     std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &out[0], n);
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), static_cast<int>(s.size()), &out[0], n);
     return out;
 }
 
@@ -53,7 +53,7 @@ std::wstring NormalizeSlashes(std::wstring p) {
     for (auto& ch : p) {
         if (ch == L'/') ch = L'\\';
     }
-    while (!p.empty() && (p.back() == L'\\' || p.back() == L' ' || p.back() == L'\r' || p.back() == L'\n')) {
+    while (!p.empty() && (p.back() == L'\\' || p.back() == L' ' || p.back() == L'\t' || p.back() == L'\r' || p.back() == L'\n')) {
         p.pop_back();
     }
     return p;
@@ -76,6 +76,31 @@ bool ContainsAsciiICase(const std::string& hay, const char* needle) {
     return false;
 }
 
+bool StartsWithICaseAscii(const char* s, size_t slen, const char* prefix) {
+    size_t plen = strlen(prefix);
+    if (slen < plen) return false;
+    for (size_t i = 0; i < plen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EndsWithICaseAscii(const char* s, size_t slen, const char* suffix) {
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) return false;
+    const char* p = s + (slen - suflen);
+    for (size_t i = 0; i < suflen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(p[i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool StartsWithICaseW(const wchar_t* s, const wchar_t* prefix) {
     while (*prefix) {
         wchar_t a = *s++;
@@ -87,48 +112,54 @@ bool StartsWithICaseW(const wchar_t* s, const wchar_t* prefix) {
     return true;
 }
 
-std::wstring GetEu4UserDir(const char* eu4_exe_dir) {
-
-    if (eu4_exe_dir && eu4_exe_dir[0]) {
-        std::wstring ud_file = Utf8ToWide(std::string(eu4_exe_dir) + "userdir.txt");
-        std::string txt = ReadSmallFileUtf8(ud_file.c_str(), 4096);
-        while (!txt.empty() && (txt.back() == '\r' || txt.back() == '\n' || txt.back() == ' ')) txt.pop_back();
-        if (!txt.empty()) {
-            return NormalizeSlashes(Utf8ToWide(txt));
-        }
-    }
-
-    wchar_t docs[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docs))) {
-        std::wstring res = NormalizeSlashes(docs);
-        res += L"\\Paradox Interactive\\Europa Universalis IV";
-        return res;
-    }
-    return {};
+bool IsAbsolutePathW(const std::wstring& p) {
+    return (p.size() >= 2 && p[1] == L':') || (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\');
 }
 
+// Proper quote-aware JSON string array parser for "enabled_mods": [ ... ].
+// Handles ']' inside mod paths/names and JSON escape sequences (\", \\, \/, etc.).
 void ParseDlcLoadJson(const std::string& json, std::vector<std::string>& out_mods) {
     size_t key = json.find("\"enabled_mods\"");
     if (key == std::string::npos) return;
-    size_t lb = json.find('[', key);
+    size_t lb = json.find('[', key + 14);
     if (lb == std::string::npos) return;
-    size_t rb = json.find(']', lb);
-    if (rb == std::string::npos) return;
 
     size_t i = lb + 1;
-    while (i < rb) {
-        size_t q1 = json.find('"', i);
-        if (q1 == std::string::npos || q1 >= rb) break;
-        std::string item;
-        size_t p = q1 + 1;
-        while (p < rb && json[p] != '"') {
-            if (json[p] == '\\' && p + 1 < rb) {
-                ++p;
-            }
-            item.push_back(json[p++]);
+    const size_t n = json.size();
+    while (i < n) {
+        // Skip whitespace / commas
+        while (i < n && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n' || json[i] == ',')) {
+            ++i;
         }
-        if (!item.empty()) out_mods.push_back(item);
-        i = (p < rb) ? (p + 1) : rb;
+        if (i >= n || json[i] == ']') break;
+        if (json[i] != '"') {
+            // Skip unexpected token until next comma, quote, or closing bracket
+            ++i;
+            continue;
+        }
+        ++i; // past opening '"'
+        std::string item;
+        while (i < n && json[i] != '"') {
+            if (json[i] == '\\' && i + 1 < n) {
+                ++i;
+                char esc = json[i++];
+                switch (esc) {
+                    case '"':  item.push_back('"');  break;
+                    case '\\': item.push_back('\\'); break;
+                    case '/':  item.push_back('/');  break;
+                    case 'b':  item.push_back('\b'); break;
+                    case 'f':  item.push_back('\f'); break;
+                    case 'n':  item.push_back('\n'); break;
+                    case 'r':  item.push_back('\r'); break;
+                    case 't':  item.push_back('\t'); break;
+                    default:   item.push_back(esc);  break;
+                }
+            } else {
+                item.push_back(json[i++]);
+            }
+        }
+        if (i < n && json[i] == '"') ++i;
+        if (!item.empty()) out_mods.push_back(std::move(item));
     }
 }
 
@@ -216,8 +247,132 @@ ModDescriptorInfo ParseModDescriptor(const std::string& content) {
     return info;
 }
 
-bool IsAbsolutePathW(const std::wstring& p) {
-    return (p.size() >= 2 && p[1] == L':') || (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\');
+uint16_t ReadLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t ReadLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// Zero-dependency ZIP End-Of-Central-Directory (EOCD) + Central Directory reader.
+// Reads only the EOCD tail (<=65.5 KB) and the Central Directory (no decompression!).
+// Accurately inspects common/scripted_effects/*.txt even for Chinese/non-MEIOU ZIP mods.
+bool InspectZipArchive(const wchar_t* zip_path, uint32_t& out_se_files, uint32_t& out_sys_files, uint64_t& out_se_bytes) {
+    out_se_files = 0;
+    out_sys_files = 0;
+    out_se_bytes = 0;
+
+    HANDLE h = CreateFileW(zip_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 22) {
+        CloseHandle(h);
+        return false;
+    }
+
+    const uint64_t file_size = static_cast<uint64_t>(fsz.QuadPart);
+    const uint32_t tail_len  = static_cast<uint32_t>((file_size > 65557ULL) ? 65557ULL : file_size);
+    LARGE_INTEGER seek_pos{};
+    seek_pos.QuadPart = static_cast<LONGLONG>(file_size - tail_len);
+    if (!SetFilePointerEx(h, seek_pos, nullptr, FILE_BEGIN)) {
+        CloseHandle(h);
+        return false;
+    }
+
+    std::vector<uint8_t> tail(tail_len);
+    DWORD rd = 0;
+    if (!ReadFile(h, tail.data(), tail_len, &rd, nullptr) || rd < 22) {
+        CloseHandle(h);
+        return false;
+    }
+
+    // Locate EOCD signature 0x06054B50 from the end backwards
+    int64_t eocd_off = -1;
+    for (int64_t i = static_cast<int64_t>(rd) - 22; i >= 0; --i) {
+        if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+            uint16_t comment_len = ReadLe16(tail.data() + i + 20);
+            if (static_cast<uint32_t>(i) + 22u + comment_len <= rd) {
+                eocd_off = i;
+                break;
+            }
+        }
+    }
+    if (eocd_off < 0) {
+        CloseHandle(h);
+        return false;
+    }
+
+    uint32_t cd_size   = ReadLe32(tail.data() + eocd_off + 12);
+    uint32_t cd_offset = ReadLe32(tail.data() + eocd_off + 16);
+    if (cd_size == 0 || cd_size > 32u * 1024u * 1024u || static_cast<uint64_t>(cd_offset) + cd_size > file_size) {
+        CloseHandle(h);
+        return false;
+    }
+
+    seek_pos.QuadPart = static_cast<LONGLONG>(cd_offset);
+    if (!SetFilePointerEx(h, seek_pos, nullptr, FILE_BEGIN)) {
+        CloseHandle(h);
+        return false;
+    }
+
+    std::vector<uint8_t> cd(cd_size);
+    DWORD cd_rd = 0;
+    if (!ReadFile(h, cd.data(), cd_size, &cd_rd, nullptr) || cd_rd < cd_size) {
+        CloseHandle(h);
+        return false;
+    }
+    CloseHandle(h);
+
+    size_t pos = 0;
+    while (pos + 46 <= cd.size()) {
+        if (ReadLe32(cd.data() + pos) != 0x02014B50u) break;
+        uint32_t uncomp_sz = ReadLe32(cd.data() + pos + 24);
+        uint16_t name_len  = ReadLe16(cd.data() + pos + 28);
+        uint16_t extra_len = ReadLe16(cd.data() + pos + 30);
+        uint16_t comm_len  = ReadLe16(cd.data() + pos + 32);
+        size_t next_pos = pos + 46u + name_len + extra_len + comm_len;
+        if (next_pos > cd.size()) break;
+
+        const char* ename = reinterpret_cast<const char*>(cd.data() + pos + 46);
+        // Normalize check: look for "common/scripted_effects/" prefix (with / or \) and ".txt" suffix
+        constexpr const char* kSePrefix = "common/scripted_effects/";
+        constexpr size_t kSePrefixLen   = 24;
+        if (name_len > kSePrefixLen + 4 && EndsWithICaseAscii(ename, name_len, ".txt")) {
+            bool match_dir = true;
+            for (size_t k = 0; k < kSePrefixLen; ++k) {
+                char c = ename[k];
+                if (c == '\\') c = '/';
+                if (std::tolower(static_cast<unsigned char>(c)) != kSePrefix[k]) {
+                    match_dir = false;
+                    break;
+                }
+            }
+            if (match_dir) {
+                const char* fname = ename + kSePrefixLen;
+                size_t flen = name_len - kSePrefixLen;
+                // Only direct children inside common/scripted_effects/
+                bool has_slash = false;
+                for (size_t k = 0; k < flen; ++k) {
+                    if (fname[k] == '/' || fname[k] == '\\') { has_slash = true; break; }
+                }
+                if (!has_slash) {
+                    ++out_se_files;
+                    out_se_bytes += uncomp_sz;
+                    if (StartsWithICaseAscii(fname, flen, "SYS-") || StartsWithICaseAscii(fname, flen, "00_MEIOU")) {
+                        ++out_sys_files;
+                    }
+                }
+            }
+        }
+        pos = next_pos;
+    }
+    return true;
 }
 
 void InspectSingleMod(const wchar_t* mod_file_path, const wchar_t* eu4_user_dir, ModDetectResult& out) {
@@ -265,19 +420,71 @@ void InspectSingleMod(const wchar_t* mod_file_path, const wchar_t* eu4_user_dir,
         }
     }
 
-    if (!out.is_heavy_script && !desc.archive.empty() && desc.replaces_scripted_effects &&
-        (ContainsAsciiICase(desc.name, "MEIOU") || ContainsAsciiICase(desc.name, "M&T"))) {
-        out.is_heavy_script = true;
-        strncpy_s(out.matched_mod_name, desc.name.c_str(), _TRUNCATE);
-        strncpy_s(out.reason, "zip archive with MEIOU signature + scripted_effects overhaul", _TRUNCATE);
+    if (!desc.archive.empty()) {
+        std::wstring zip_path = NormalizeSlashes(Utf8ToWide(desc.archive));
+        if (!IsAbsolutePathW(zip_path) && eu4_user_dir && eu4_user_dir[0]) {
+            zip_path = std::wstring(eu4_user_dir) + L"\\" + zip_path;
+        }
+        uint32_t z_se_files = 0, z_sys_files = 0;
+        uint64_t z_se_bytes = 0;
+        if (InspectZipArchive(zip_path.c_str(), z_se_files, z_sys_files, z_se_bytes)) {
+            if (z_se_bytes > out.max_se_bytes) out.max_se_bytes = z_se_bytes;
+            if (z_sys_files > out.matched_sys_files) out.matched_sys_files = z_sys_files;
+            if (!out.is_heavy_script && (z_sys_files >= kMinSysFilesThreshold || z_se_bytes >= kMinSeBytesThreshold)) {
+                out.is_heavy_script = true;
+                out.matched_se_files = z_se_files;
+                out.matched_sys_files = z_sys_files;
+                strncpy_s(out.matched_mod_name, desc.name.empty() ? "(unnamed zip mod)" : desc.name.c_str(), _TRUNCATE);
+                sprintf_s(out.reason, "zip scripted_effects=%u files (%.1f MB), SYS-*=%u",
+                          z_se_files, static_cast<double>(z_se_bytes) / (1024.0 * 1024.0), z_sys_files);
+                return;
+            }
+        } else if (!out.is_heavy_script && desc.replaces_scripted_effects &&
+                   (ContainsAsciiICase(desc.name, "MEIOU") || ContainsAsciiICase(desc.name, "M&T"))) {
+            out.is_heavy_script = true;
+            strncpy_s(out.matched_mod_name, desc.name.c_str(), _TRUNCATE);
+            strncpy_s(out.reason, "zip archive with MEIOU signature + scripted_effects overhaul", _TRUNCATE);
+        }
     }
 }
 
+} // namespace
+
+std::wstring ResolveEu4UserDir(const char* eu4_exe_dir) {
+    if (eu4_exe_dir && eu4_exe_dir[0]) {
+        std::wstring exe_w = NormalizeSlashes(Utf8ToWide(eu4_exe_dir));
+        std::wstring ud_file = exe_w + L"\\userdir.txt";
+        std::string txt = ReadSmallFileUtf8(ud_file.c_str(), 4096);
+        if (txt.size() >= 3 && static_cast<unsigned char>(txt[0]) == 0xEF &&
+            static_cast<unsigned char>(txt[1]) == 0xBB && static_cast<unsigned char>(txt[2]) == 0xBF) {
+            txt.erase(0, 3);
+        }
+        // Take first non-empty line
+        size_t nl = txt.find_first_of("\r\n");
+        if (nl != std::string::npos) txt.resize(nl);
+        while (!txt.empty() && (txt.front() == ' ' || txt.front() == '\t' || txt.front() == '"')) txt.erase(0, 1);
+        while (!txt.empty() && (txt.back() == ' ' || txt.back() == '\t' || txt.back() == '"')) txt.pop_back();
+        if (!txt.empty()) {
+            std::wstring p = NormalizeSlashes(Utf8ToWide(txt));
+            if (!IsAbsolutePathW(p)) {
+                p = exe_w + L"\\" + p;
+            }
+            return p;
+        }
+    }
+
+    wchar_t docs[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docs))) {
+        std::wstring res = NormalizeSlashes(docs);
+        res += L"\\Paradox Interactive\\Europa Universalis IV";
+        return res;
+    }
+    return {};
 }
 
 ModDetectResult DetectActiveModProfile(const char* eu4_exe_dir) {
     ModDetectResult res{};
-    std::wstring user_dir = GetEu4UserDir(eu4_exe_dir);
+    std::wstring user_dir  = ResolveEu4UserDir(eu4_exe_dir);
     std::wstring exe_dir_w = eu4_exe_dir ? NormalizeSlashes(Utf8ToWide(eu4_exe_dir)) : std::wstring();
 
     std::vector<std::string> mod_entries;
@@ -311,7 +518,6 @@ ModDetectResult DetectActiveModProfile(const char* eu4_exe_dir) {
             }
         }
         InspectSingleMod(full.c_str(), user_dir.c_str(), res);
-        if (res.is_heavy_script) break;
     }
 
     if (!res.is_heavy_script) {
@@ -327,6 +533,14 @@ ModDetectResult InspectSingleModDescriptorForTest(const wchar_t* mod_file_path, 
     res.enabled_mod_count = 1;
     InspectSingleMod(mod_file_path, eu4_user_dir, res);
     return res;
+}
+
+void ParseDlcLoadJsonForTest(const std::string& json, std::vector<std::string>& out_mods) {
+    ParseDlcLoadJson(json, out_mods);
+}
+
+bool InspectZipArchiveForTest(const wchar_t* zip_path, uint32_t& out_se_files, uint32_t& out_sys_files, uint64_t& out_se_bytes) {
+    return InspectZipArchive(zip_path, out_se_files, out_sys_files, out_se_bytes);
 }
 
 }

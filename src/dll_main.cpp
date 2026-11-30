@@ -4,6 +4,9 @@
 #include "var_accel.h"
 #include "mt_custom.h"
 #include "mod_detect.h"
+#include "async_log.h"
+#include "compat_shield.h"
+#include "os_tune.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +44,10 @@ void InitPlugin(HMODULE hMod) {
 
     uintptr_t eu4_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     if (!eu4_base) return;
+
+    eu4_log::InitAsyncLogger();
+    eu4_ostune::InitOsTune();
+    auto pe_id = eu4_compat::InitCompatShield(eu4_base, reinterpret_cast<uintptr_t>(hMod));
 
     if (_stricmp(mode_str, "profile") == 0) {
         g_run_mode = RunMode::Profile;
@@ -152,7 +159,11 @@ void InitPlugin(HMODULE hMod) {
         sprintf_s(acfg.startup_xray_path, "%seu4_perf_startup_xray.txt", dir);
 
         {
-            char pbuf[400];
+            char pbuf[512];
+            sprintf_s(pbuf, "[v2.0] [OSTune] %s", eu4_ostune::GetTopologyInfo().summary);
+            eu4_log::AppendLinePath(acfg.log_path, pbuf);
+            sprintf_s(pbuf, "[v2.0] [CompatShield] %s", pe_id.summary);
+            eu4_log::AppendLinePath(acfg.log_path, pbuf);
             if (det.matched_mod_name[0]) {
                 sprintf_s(pbuf, "[Profile] %s | matched=\"%s\" (%s)", chosen_label, det.matched_mod_name, det.reason);
             } else if (det.reason[0]) {
@@ -160,14 +171,7 @@ void InitPlugin(HMODULE hMod) {
             } else {
                 sprintf_s(pbuf, "[Profile] %s", chosen_label);
             }
-            HANDLE hf = CreateFileA(acfg.log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                    nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hf != INVALID_HANDLE_VALUE) {
-                DWORD w = 0;
-                WriteFile(hf, pbuf, static_cast<DWORD>(strlen(pbuf)), &w, nullptr);
-                WriteFile(hf, "\r\n", 2, &w, nullptr);
-                CloseHandle(hf);
-            }
+            eu4_log::AppendLinePath(acfg.log_path, pbuf);
         }
 
         if (eu4_accel::InitVarAccel(eu4_base, acfg) && !is_verify) {
@@ -200,6 +204,8 @@ void ShutdownPlugin(bool process_terminating) {
         if (g_run_mode == RunMode::Accel) mt_custom::ShutdownMtCustom();
         eu4_accel::ShutdownVarAccel(process_terminating);
     }
+    eu4_compat::ShutdownCompatShield(process_terminating);
+    eu4_log::ShutdownAsyncLogger(process_terminating);
     g_initialized = false;
 }
 

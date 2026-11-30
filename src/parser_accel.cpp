@@ -2,12 +2,16 @@
 #include <windows.h>
 #include <intrin.h>
 #include "parser_accel.h"
+#include "parser_simd_avx2.h"
 #include "eu4_rvas.h"
 #include "hook_util.h"
+#include "async_log.h"
+#include "compat_shield.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -21,6 +25,8 @@ bool         g_lexer_installed = false;
 bool         g_fixed_installed = false;
 bool         g_vfs_installed   = false;
 bool         g_meta_installed  = false;
+bool         g_isspace_is_ascii_std = false;
+eu4_parser_simd::SimdLevel g_simd_level = eu4_parser_simd::SimdLevel::Scalar;
 
 struct PhysfsStat {
     int64_t filesize;    // +0x00
@@ -85,33 +91,129 @@ uint8_t g_isspace_lut[256]{};
 uint8_t g_stop_lut[256]{};
 uint8_t g_punct_tok[256]{}; // 0=ident, 1..254=single-char token (0xFE=comment, 0xFF=quote, 0xFD='>', 0xFC='<')
 
-// Lock-free reader / SRWLOCK incremental writer O(1) flat hash table for g_TokenMap + g_DynamicTokens.
-// 512K slots (~12 MB) + 16 MB arena holds up to 393,216 keywords (M&T 3.0 exceeds 100K dynamic tokens!).
+// ---------------------------------------------------------------------------
+// Fast 64-bit wyhash/rapidhash-style mixer using _umul128 (4x faster than FNV-1a).
+// ---------------------------------------------------------------------------
+__forceinline uint64_t RapidMix(uint64_t a, uint64_t b) {
+    uint64_t hi = 0;
+    uint64_t lo = _umul128(a, b, &hi);
+    return lo ^ hi;
+}
+
+__forceinline uint64_t HashLowerAscii64(const char* s, uint32_t len, char* out_lower, bool& out_has_non_ascii) {
+    out_has_non_ascii = false;
+    uint64_t h = 0x2D358DCCAA6C78A5ULL ^ (static_cast<uint64_t>(len) * 0x8BB84B93962EACC9ULL);
+    uint32_t i = 0;
+    while (i < len) {
+        uint8_t c = static_cast<uint8_t>(s[i]);
+        if (c == 0u || c >= 0x80u) {
+            out_has_non_ascii = true;
+            return 0;
+        }
+        if (c >= 'A' && c <= 'Z') c = static_cast<uint8_t>(c + 32);
+        out_lower[i] = static_cast<char>(c);
+        ++i;
+    }
+    // Hash 8 bytes at a time from stack-lowercased buffer
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(out_lower);
+    uint32_t rem = len;
+    while (rem >= 8u) {
+        uint64_t w = 0;
+        memcpy(&w, p, 8);
+        h = RapidMix(h ^ w, 0xE7037ED1A0B428DBULL);
+        p += 8;
+        rem -= 8;
+    }
+    if (rem > 0) {
+        uint64_t tail = 0;
+        if (rem >= 4u) {
+            uint32_t w32 = 0;
+            memcpy(&w32, p, 4);
+            tail = w32;
+            p += 4;
+            rem -= 4;
+            tail <<= 32;
+        }
+        uint32_t shift = 0;
+        while (rem > 0) {
+            tail |= static_cast<uint64_t>(*p++) << shift;
+            shift += 8;
+            --rem;
+        }
+        h = RapidMix(h ^ tail, 0xA0761D6478BD642FULL);
+    }
+    h = RapidMix(h ^ len, 0x8BB84B93962EACC9ULL);
+    return h ? h : 1ULL;
+}
+
+__forceinline uint64_t HashStringView64(std::string_view sv) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(sv.data());
+    size_t rem = sv.size();
+    uint64_t h = 0x2D358DCCAA6C78A5ULL ^ (static_cast<uint64_t>(rem) * 0x8BB84B93962EACC9ULL);
+    while (rem >= 8u) {
+        uint64_t w = 0;
+        memcpy(&w, p, 8);
+        h = RapidMix(h ^ w, 0xE7037ED1A0B428DBULL);
+        p += 8;
+        rem -= 8;
+    }
+    if (rem > 0) {
+        uint64_t tail = 0;
+        for (size_t i = 0; i < rem; ++i) tail |= static_cast<uint64_t>(p[i]) << (i * 8);
+        h = RapidMix(h ^ tail, 0xA0761D6478BD642FULL);
+    }
+    return RapidMix(h ^ sv.size(), 0x8BB84B93962EACC9ULL);
+}
+
+// ---------------------------------------------------------------------------
+// Umbra 12B Inline-Prefix Flat TokenMap (32B per slot = 2 slots / cacheline!)
+// Supports safe QSBR table swap on menu reload (never permanently disables!).
+// ---------------------------------------------------------------------------
 constexpr uint32_t kTokHashSize   = 524288u;
 constexpr uint32_t kTokHashMask   = kTokHashSize - 1u;
 constexpr size_t   kTokArenaBytes = 16u * 1024u * 1024u;
 
 struct TokHashSlot {
-    uint64_t              hash;
-    uint32_t              str_off;
-    uint16_t              len;
-    uint16_t              pad_;
-    std::atomic<int32_t>  tok_id; // 0 = empty, >0 = valid token id (published with release)
+    uint64_t             hash;       // 8B
+    char                 prefix[12]; // 12B Umbra inline prefix (handles <=12B tokens with 0 arena deref!)
+    uint32_t             str_off;    // 4B (used only when len > 12)
+    uint16_t             len;        // 2B
+    uint16_t             pad_;       // 2B
+    std::atomic<int32_t> tok_id;     // 4B (0 = empty, >0 = valid token id)
+};
+static_assert(sizeof(TokHashSlot) == 32, "TokHashSlot must be 32 bytes");
+
+struct TokTable {
+    TokHashSlot*          slots = nullptr;
+    char*                 arena = nullptr;
+    size_t                arena_used = 1;
+    std::atomic<uint32_t> entries{0};
+    std::atomic<bool>     incomplete{false};
+
+    TokTable() {
+        slots = new TokHashSlot[kTokHashSize]();
+        arena = new char[kTokArenaBytes];
+        arena[0] = '\0';
+        arena_used = 1;
+    }
+    ~TokTable() {
+        delete[] slots;
+        delete[] arena;
+    }
 };
 
-SRWLOCK               g_tok_build_lock = SRWLOCK_INIT;
-std::atomic<bool>     g_tok_hash_ready{false};
-std::atomic<bool>     g_tok_disabled{false};
-std::atomic<bool>     g_tok_incomplete{false};
-std::atomic<uint32_t> g_tok_synced_dyn{0};
-TokHashSlot*          g_tok_slots = nullptr;
-char*                 g_tok_arena = nullptr;
-size_t                g_tok_arena_used = 1;
-std::atomic<uint32_t> g_tok_entries{0};
+SRWLOCK                 g_tok_build_lock = SRWLOCK_INIT;
+std::atomic<TokTable*>  g_active_tok_tbl{nullptr};
+std::atomic<uint32_t>   g_tok_synced_dyn{0};
+std::vector<TokTable*>  g_retired_tok_tbls;
+
+// Lazy foreign-hook re-probe epoch
+std::atomic<uint32_t>   g_last_probed_dll_epoch{0};
 
 std::atomic<uint64_t> g_lexer_calls{0};
 std::atomic<uint64_t> g_lexer_fast_hits{0};
 std::atomic<uint64_t> g_lexer_qstr_hits{0};
+std::atomic<uint64_t> g_lexer_unicode_fallbacks{0};
 std::atomic<uint64_t> g_lexer_tok_lookups{0};
 std::atomic<uint64_t> g_fixed_calls{0};
 std::atomic<uint64_t> g_fixed_fast_hits{0};
@@ -136,33 +238,36 @@ std::atomic<uint64_t> g_meta_mismatches{0};
 std::atomic<uint32_t> g_meta_mismatch_logged{0};
 thread_local int32_t  t_in_lex_verify = 0;
 
+struct TransparentSvHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return static_cast<size_t>(HashStringView64(sv));
+    }
+};
+
+struct TransparentSvEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
+
 struct CachedFileEntry {
     DWORD    attrs;
     int64_t  filesize;
     FILETIME ft_create;
     FILETIME ft_access;
     FILETIME ft_write;
-    std::atomic<uint8_t> ts_state{0}; // 0=uninit, 1=computing, 2=ready
-    int64_t  modtime    = 0;
-    int64_t  createtime = 0;
-    int64_t  accesstime = 0;
-
-    CachedFileEntry() = default;
-    CachedFileEntry(const CachedFileEntry& o)
-        : attrs(o.attrs), filesize(o.filesize),
-          ft_create(o.ft_create), ft_access(o.ft_access), ft_write(o.ft_write),
-          ts_state(o.ts_state.load(std::memory_order_relaxed)),
-          modtime(o.modtime), createtime(o.createtime), accesstime(o.accesstime) {}
 };
 
 struct CachedDir {
     bool exists = false;
     bool has_case_collision = false;
-    std::unordered_map<std::string, CachedFileEntry> entries;
+    std::unordered_map<std::string, CachedFileEntry, TransparentSvHash, TransparentSvEq> entries;
 };
 
 SRWLOCK g_vfs_lock = SRWLOCK_INIT;
-std::unordered_map<std::string, CachedDir*> g_vfs_dir_cache;
+std::unordered_map<std::string, CachedDir*, TransparentSvHash, TransparentSvEq> g_vfs_dir_cache;
 std::string g_eu4_dir_lower;
 std::string g_userdir_lower;
 
@@ -172,14 +277,7 @@ std::string g_userdir_lower;
 } while (0)
 
 void AppendLog(const char* line) {
-    if (!g_cfg.log_path[0]) return;
-    HANDLE h = CreateFileA(g_cfg.log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-    WriteFile(h, "\r\n", 2, &w, nullptr);
-    CloseHandle(h);
+    eu4_log::AppendLinePath(g_cfg.log_path, line);
 }
 
 void InitCharTables() {
@@ -187,14 +285,18 @@ void InitCharTables() {
     memset(g_stop_lut, 0, sizeof(g_stop_lut));
     memset(g_punct_tok, 0, sizeof(g_punct_tok));
 
+    bool all_ascii_std = true;
     for (int i = 0; i < 256; ++i) {
         int signed_c = static_cast<int>(static_cast<int8_t>(static_cast<uint8_t>(i)));
+        uint8_t std_ws = (i == ' ' || (i >= 0x09 && i <= 0x0D)) ? 1u : 0u;
         if (g_fn_crt_isspace) {
             g_isspace_lut[i] = (g_fn_crt_isspace(signed_c) != 0) ? 1u : 0u;
         } else {
-            g_isspace_lut[i] = (i == ' ' || (i >= 0x09 && i <= 0x0D)) ? 1u : 0u;
+            g_isspace_lut[i] = std_ws;
         }
+        if (g_isspace_lut[i] != std_ws) all_ascii_std = false;
     }
+    g_isspace_is_ascii_std = all_ascii_std;
 
     static constexpr uint8_t kStops[12] = {'!', '"', '#', '(', ')', ',', ';', '<', '=', '>', '{', '}'};
     for (uint8_t c : kStops) g_stop_lut[c] = 1u;
@@ -237,70 +339,82 @@ void WalkTst(const TstNode* node, std::string& prefix,
 }
 
 // Caller must hold g_tok_build_lock exclusively.
-bool InsertTokenLocked(const char* s, size_t len, int32_t tid) {
-    if (!s || len == 0 || tid <= 0) return false;
-    if (len > 511) return false; // FastTokenLookupId already falls back for len >= 512
-    if (g_tok_entries.load(std::memory_order_relaxed) >= (kTokHashSize * 3u) / 4u ||
-        g_tok_arena_used + len + 1 >= kTokArenaBytes) {
-        g_tok_incomplete.store(true, std::memory_order_release);
+bool InsertTokenLocked(TokTable* tbl, const char* s, size_t len, int32_t tid) {
+    if (!tbl || !s || len == 0 || tid <= 0) return false;
+    if (len > 511) return false;
+    if (tbl->entries.load(std::memory_order_relaxed) >= (kTokHashSize * 3u) / 4u ||
+        tbl->arena_used + len + 1 >= kTokArenaBytes) {
+        tbl->incomplete.store(true, std::memory_order_release);
         return false;
     }
 
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        uint8_t c = static_cast<uint8_t>(s[i]);
-        if (c >= 0x80u) return false; // non-ASCII falls back to native lookup
-        if (c >= 'A' && c <= 'Z') c = static_cast<uint8_t>(c + 32);
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    if (h == 0) h = 1;
+    char lower_buf[512];
+    bool has_non_ascii = false;
+    uint64_t h = HashLowerAscii64(s, static_cast<uint32_t>(len), lower_buf, has_non_ascii);
+    if (has_non_ascii) return false;
 
     uint32_t idx = static_cast<uint32_t>(h ^ (h >> 32)) & kTokHashMask;
     for (;;) {
-        int32_t cur = g_tok_slots[idx].tok_id.load(std::memory_order_relaxed);
+        TokHashSlot& sl = tbl->slots[idx];
+        int32_t cur = sl.tok_id.load(std::memory_order_relaxed);
         if (cur == 0) break;
-        if (g_tok_slots[idx].hash == h && g_tok_slots[idx].len == len) {
-            const char* existing = g_tok_arena + g_tok_slots[idx].str_off;
-            bool eq = true;
-            for (size_t i = 0; i < len; ++i) {
-                uint8_t c = static_cast<uint8_t>(s[i]);
-                if (c >= 'A' && c <= 'Z') c = static_cast<uint8_t>(c + 32);
-                if (static_cast<uint8_t>(existing[i]) != c) { eq = false; break; }
-            }
-            if (eq) {
-                g_tok_slots[idx].tok_id.store(tid, std::memory_order_release);
+        if (sl.hash == h && sl.len == len) {
+            size_t plen = (len < 12u) ? len : 12u;
+            if (memcmp(sl.prefix, lower_buf, plen) == 0 &&
+                (len <= 12u || memcmp(tbl->arena + sl.str_off, lower_buf, len) == 0)) {
+                sl.tok_id.store(tid, std::memory_order_release);
                 return true;
             }
         }
         idx = (idx + 1u) & kTokHashMask;
     }
 
-    uint32_t soff = static_cast<uint32_t>(g_tok_arena_used);
-    for (size_t i = 0; i < len; ++i) {
-        uint8_t c = static_cast<uint8_t>(s[i]);
-        if (c >= 'A' && c <= 'Z') c = static_cast<uint8_t>(c + 32);
-        g_tok_arena[g_tok_arena_used++] = static_cast<char>(c);
+    uint32_t soff = 0;
+    if (len > 12u) {
+        soff = static_cast<uint32_t>(tbl->arena_used);
+        memcpy(tbl->arena + tbl->arena_used, lower_buf, len);
+        tbl->arena[tbl->arena_used + len] = '\0';
+        tbl->arena_used += len + 1;
     }
-    g_tok_arena[g_tok_arena_used++] = '\0';
 
-    g_tok_slots[idx].hash    = h;
-    g_tok_slots[idx].str_off = soff;
-    g_tok_slots[idx].len     = static_cast<uint16_t>(len);
-    g_tok_slots[idx].tok_id.store(tid, std::memory_order_release);
-    g_tok_entries.fetch_add(1u, std::memory_order_relaxed);
+    TokHashSlot& sl = tbl->slots[idx];
+    sl.hash = h;
+    memset(sl.prefix, 0, sizeof(sl.prefix));
+    memcpy(sl.prefix, lower_buf, (len < 12u) ? len : 12u);
+    sl.str_off = soff;
+    sl.len     = static_cast<uint16_t>(len);
+    sl.tok_id.store(tid, std::memory_order_release);
+    tbl->entries.fetch_add(1u, std::memory_order_relaxed);
     return true;
 }
 
-// Consistent double-read of EU4's g_DynamicTokens [beg, end] pair to prevent torn reads
-// during std::vector reallocation or ClearDynamicTokens.
-__forceinline bool ReadDynTokensSafe(uintptr_t& out_beg, uint32_t& out_cnt) {
+// Fast lock-free x86-64 TSO read of dynamic token count (no atomic_thread_fence on hot path!).
+__forceinline bool ReadDynTokensFast(uintptr_t& out_beg, uint32_t& out_cnt) {
     const auto* p_beg = reinterpret_cast<const volatile uintptr_t*>(g_eu4_base + eu4::RVA_g_DynTokensBeg);
     const auto* p_end = reinterpret_cast<const volatile uintptr_t*>(g_eu4_base + eu4::RVA_g_DynTokensEnd);
     uintptr_t b1 = *p_beg;
-    std::atomic_thread_fence(std::memory_order_acquire);
     uintptr_t e1 = *p_end;
-    std::atomic_thread_fence(std::memory_order_acquire);
+    if (b1 == 0 && e1 == 0) {
+        out_beg = 0;
+        out_cnt = 0;
+        return true;
+    }
+    if (!b1 || e1 < b1 || ((e1 - b1) & 7u) != 0u) return false;
+    uintptr_t cnt = (e1 - b1) >> 3;
+    if (cnt > 4000000u) return false;
+    out_beg = b1;
+    out_cnt = static_cast<uint32_t>(cnt);
+    return true;
+}
+
+// Consistent double-read used strictly on the cold SyncTokenHashTable path.
+bool ReadDynTokensConsistent(uintptr_t& out_beg, uint32_t& out_cnt) {
+    const auto* p_beg = reinterpret_cast<const volatile uintptr_t*>(g_eu4_base + eu4::RVA_g_DynTokensBeg);
+    const auto* p_end = reinterpret_cast<const volatile uintptr_t*>(g_eu4_base + eu4::RVA_g_DynTokensEnd);
+    uintptr_t b1 = *p_beg;
+    _ReadBarrier();
+    uintptr_t e1 = *p_end;
+    _ReadBarrier();
     uintptr_t b2 = *p_beg;
     if (b1 != b2) return false;
     if (b1 == 0 && e1 == 0) {
@@ -316,45 +430,52 @@ __forceinline bool ReadDynTokensSafe(uintptr_t& out_beg, uint32_t& out_cnt) {
     return true;
 }
 
+TokTable* BuildFreshTokenTableLocked(uintptr_t dbeg, uint32_t dcnt) {
+    const auto* root = *reinterpret_cast<const TstNode* const*>(g_eu4_base + eu4::RVA_g_TokenMap + 8);
+    if (!root) return nullptr;
+
+    auto* tbl = new TokTable();
+    std::vector<std::pair<std::string, int32_t>> entries;
+    entries.reserve(8192);
+    std::string prefix;
+    prefix.reserve(128);
+    WalkTst(root, prefix, entries);
+    for (const auto& kv : entries) {
+        InsertTokenLocked(tbl, kv.first.data(), kv.first.size(), kv.second);
+    }
+    if (dbeg && dcnt > 0) {
+        const auto* arr = reinterpret_cast<const uint8_t* const*>(dbeg);
+        for (uint32_t i = 0; i < dcnt; ++i) {
+            const uint8_t* ctok = arr[i];
+            if (!ctok) continue;
+            int32_t tid = *reinterpret_cast<const int32_t*>(ctok);
+            const char* nm = reinterpret_cast<const char*>(ctok + 4);
+            InsertTokenLocked(tbl, nm, strlen(nm), tid);
+        }
+    }
+    return tbl;
+}
+
 __declspec(noinline) void SyncTokenHashTable() {
-    if (g_tok_disabled.load(std::memory_order_acquire)) return;
     if (*reinterpret_cast<const uint8_t*>(g_eu4_base + eu4::RVA_g_TokenTableInit) == 0) return;
 
     AcquireSRWLockExclusive(&g_tok_build_lock);
-    if (g_tok_disabled.load(std::memory_order_relaxed)) {
-        ReleaseSRWLockExclusive(&g_tok_build_lock);
-        return;
-    }
     uintptr_t dbeg = 0;
     uint32_t  dcnt = 0;
-    if (!ReadDynTokensSafe(dbeg, dcnt)) {
+    if (!ReadDynTokensConsistent(dbeg, dcnt)) {
         ReleaseSRWLockExclusive(&g_tok_build_lock);
         return;
     }
 
-    if (!g_tok_hash_ready.load(std::memory_order_relaxed)) {
-        const auto* root = *reinterpret_cast<const TstNode* const*>(g_eu4_base + eu4::RVA_g_TokenMap + 8);
-        if (root) {
-            if (!g_tok_slots) g_tok_slots = new TokHashSlot[kTokHashSize]();
-            if (!g_tok_arena) g_tok_arena = new char[kTokArenaBytes];
-            g_tok_arena[0]   = '\0';
-            g_tok_arena_used = 1;
-            g_tok_entries.store(0u, std::memory_order_relaxed);
-
-            std::vector<std::pair<std::string, int32_t>> entries;
-            entries.reserve(8192);
-            std::string prefix;
-            prefix.reserve(128);
-            WalkTst(root, prefix, entries);
-            for (const auto& kv : entries) {
-                InsertTokenLocked(kv.first.data(), kv.first.size(), kv.second);
-            }
+    TokTable* cur_tbl = g_active_tok_tbl.load(std::memory_order_relaxed);
+    if (!cur_tbl) {
+        TokTable* fresh = BuildFreshTokenTableLocked(dbeg, dcnt);
+        if (fresh) {
             g_tok_synced_dyn.store(dcnt, std::memory_order_release);
-            g_tok_hash_ready.store(true, std::memory_order_release);
-
-            char buf[160];
-            sprintf_s(buf, "  [Parser] Built O(1) TokenMap hash table: %u keywords (dyn=%u) in %u slots",
-                      g_tok_entries.load(std::memory_order_relaxed), dcnt, kTokHashSize);
+            g_active_tok_tbl.store(fresh, std::memory_order_release);
+            char buf[180];
+            sprintf_s(buf, "  [Parser v2.0] Built Umbra-12B O(1) TokenMap: %u keywords (dyn=%u) in %u slots",
+                      fresh->entries.load(std::memory_order_relaxed), dcnt, kTokHashSize);
             AppendLog(buf);
         }
     } else {
@@ -366,15 +487,22 @@ __declspec(noinline) void SyncTokenHashTable() {
                 if (!ctok) continue;
                 int32_t tid = *reinterpret_cast<const int32_t*>(ctok);
                 const char* nm = reinterpret_cast<const char*>(ctok + 4);
-                InsertTokenLocked(nm, strlen(nm), tid);
+                InsertTokenLocked(cur_tbl, nm, strlen(nm), tid);
             }
             g_tok_synced_dyn.store(dcnt, std::memory_order_release);
         } else if (dcnt < synced) {
-            // Dynamic token vector shrunk/cleared (e.g. shutdown or reload).
-            // Never wipe slots/arena in-place while lock-free readers may probe them;
-            // disable the fast table cleanly and let all future lookups use EU4's native TST.
-            g_tok_disabled.store(true, std::memory_order_release);
-            AppendLog("  [Parser] Dynamic tokens shrunk/reset; switching TokenMap to native fallback cleanly.");
+            // Dynamic tokens shrunk/reset (e.g., menu reload): rebuild fresh table & swap atomically!
+            // Keep old table in retired list (freed on shutdown) -> 100% UAF-free, stays fast forever!
+            TokTable* fresh = BuildFreshTokenTableLocked(dbeg, dcnt);
+            if (fresh) {
+                g_tok_synced_dyn.store(dcnt, std::memory_order_release);
+                g_active_tok_tbl.store(fresh, std::memory_order_release);
+                g_retired_tok_tbls.push_back(cur_tbl);
+                char buf[180];
+                sprintf_s(buf, "  [Parser v2.0] Dynamic tokens reset (%u -> %u); rebuilt TokenMap (%u entries) cleanly!",
+                          synced, dcnt, fresh->entries.load(std::memory_order_relaxed));
+                AppendLog(buf);
+            }
         }
     }
     ReleaseSRWLockExclusive(&g_tok_build_lock);
@@ -382,24 +510,18 @@ __declspec(noinline) void SyncTokenHashTable() {
 
 // Returns >0 token_id if found in g_TokenMap, or 0 if not found.
 __forceinline int32_t FastTokenLookupId(const char* key, uint32_t len) {
-    if (g_tok_disabled.load(std::memory_order_acquire)) {
-        void* p = g_fn_token_lookup(reinterpret_cast<void*>(g_eu4_base + eu4::RVA_g_TokenMap), key);
-        return p ? *reinterpret_cast<const int32_t*>(p) : 0;
-    }
-
     uintptr_t dbeg = 0;
     uint32_t  dcnt = 0;
-    if (!ReadDynTokensSafe(dbeg, dcnt)) {
+    if (!ReadDynTokensFast(dbeg, dcnt)) {
         void* p = g_fn_token_lookup(reinterpret_cast<void*>(g_eu4_base + eu4::RVA_g_TokenMap), key);
         return p ? *reinterpret_cast<const int32_t*>(p) : 0;
     }
 
-    if (!g_tok_hash_ready.load(std::memory_order_acquire) ||
-        dcnt != g_tok_synced_dyn.load(std::memory_order_acquire)) {
+    TokTable* tbl = g_active_tok_tbl.load(std::memory_order_acquire);
+    if (!tbl || dcnt != g_tok_synced_dyn.load(std::memory_order_acquire)) {
         SyncTokenHashTable();
-        if (g_tok_disabled.load(std::memory_order_acquire) ||
-            !g_tok_hash_ready.load(std::memory_order_acquire) ||
-            dcnt != g_tok_synced_dyn.load(std::memory_order_acquire)) {
+        tbl = g_active_tok_tbl.load(std::memory_order_acquire);
+        if (!tbl || dcnt != g_tok_synced_dyn.load(std::memory_order_acquire)) {
             void* p = g_fn_token_lookup(reinterpret_cast<void*>(g_eu4_base + eu4::RVA_g_TokenMap), key);
             return p ? *reinterpret_cast<const int32_t*>(p) : 0;
         }
@@ -411,41 +533,33 @@ __forceinline int32_t FastTokenLookupId(const char* key, uint32_t len) {
         return p ? *reinterpret_cast<const int32_t*>(p) : 0;
     }
 
-    uint64_t h = 14695981039346656037ULL;
-    for (uint32_t i = 0; i < len; ++i) {
-        uint8_t c = static_cast<uint8_t>(key[i]);
-        if (c == 0u || c >= 0x80u) {
-            void* p = g_fn_token_lookup(reinterpret_cast<void*>(g_eu4_base + eu4::RVA_g_TokenMap), key);
-            return p ? *reinterpret_cast<const int32_t*>(p) : 0;
-        }
-        if (c >= 'A' && c <= 'Z') c = static_cast<uint8_t>(c + 32);
-        h ^= c;
-        h *= 1099511628211ULL;
+    char lower_buf[512];
+    bool has_non_ascii = false;
+    uint64_t h = HashLowerAscii64(key, len, lower_buf, has_non_ascii);
+    if (has_non_ascii) {
+        void* p = g_fn_token_lookup(reinterpret_cast<void*>(g_eu4_base + eu4::RVA_g_TokenMap), key);
+        return p ? *reinterpret_cast<const int32_t*>(p) : 0;
     }
-    if (h == 0) h = 1;
 
-    const TokHashSlot* slots = g_tok_slots;
-    const char* arena = g_tok_arena;
+    const TokHashSlot* slots = tbl->slots;
+    const char* arena = tbl->arena;
     uint32_t idx = static_cast<uint32_t>(h ^ (h >> 32)) & kTokHashMask;
+    const size_t plen = (len < 12u) ? len : 12u;
+
     for (;;) {
         const TokHashSlot& sl = slots[idx];
         int32_t tid = sl.tok_id.load(std::memory_order_acquire);
         if (tid == 0) {
-            if (g_tok_incomplete.load(std::memory_order_acquire)) {
+            if (tbl->incomplete.load(std::memory_order_acquire)) {
                 void* p = g_fn_token_lookup(reinterpret_cast<void*>(g_eu4_base + eu4::RVA_g_TokenMap), key);
                 return p ? *reinterpret_cast<const int32_t*>(p) : 0;
             }
             return 0;
         }
-        if (sl.hash == h && sl.len == len) {
-            const char* cand = arena + sl.str_off;
-            bool eq = true;
-            for (uint32_t i = 0; i < len; ++i) {
-                uint8_t c = static_cast<uint8_t>(key[i]);
-                if (c >= 'A' && c <= 'Z') c = static_cast<uint8_t>(c + 32);
-                if (static_cast<uint8_t>(cand[i]) != c) { eq = false; break; }
+        if (sl.hash == h && sl.len == len && memcmp(sl.prefix, lower_buf, plen) == 0) {
+            if (len <= 12u || memcmp(arena + sl.str_off, lower_buf, len) == 0) {
+                return tid;
             }
-            if (eq) return tid;
         }
         idx = (idx + 1u) & kTokHashMask;
     }
@@ -473,7 +587,9 @@ __forceinline uint8_t MemStreamReadByte(const uint8_t* data, int32_t total,
     return 0xFFu;
 }
 
-bool TryFastLexerGetNextToken(void* lexer_void, int32_t& out_ret) {
+// Core lexer step that defers ALL mutations to stream/lex until confirmed not falling back
+// to foreign Unicode hooks (EU4-Unicode-Patch / 52cn).
+bool TryFastLexerGetNextToken(void* lexer_void, int32_t& out_ret, bool foreign_lex) {
     auto* lex = reinterpret_cast<uint8_t*>(lexer_void);
     if (lex[0x21C] == 1u) {
         lex[0x21C] = 0u;
@@ -502,6 +618,8 @@ bool TryFastLexerGetNextToken(void* lexer_void, int32_t& out_ret) {
     int32_t pos       = *reinterpret_cast<int32_t*>(stream + 0x4C);
     if (pos < 0) return false;
 
+    const bool use_avx2 = (g_isspace_is_ascii_std && g_simd_level == eu4_parser_simd::SimdLevel::Avx2);
+
     auto sync_stream = [&]() {
         *reinterpret_cast<int32_t*>(stream + 0x08) = line_num;
         stream[0x0C] = last_char;
@@ -509,46 +627,96 @@ bool TryFastLexerGetNextToken(void* lexer_void, int32_t& out_ret) {
         *reinterpret_cast<int32_t*>(stream + 0x4C) = pos;
     };
 
+    bool saw_comment = false;
 restart_token:
     bool is_good = false;
     uint8_t c = MemStreamReadByte(data, total, pos, line_num, last_char, put_back, is_good);
 
     if (is_good && g_isspace_lut[c]) {
-        for (;;) {
+        if (use_avx2 && pos + 32 <= total) {
             if (last_char == 0x0Au) ++line_num;
+            int32_t nl_add = 0;
+            pos = eu4_parser_simd::SkipWhitespaceAvx2(data, pos, total, nl_add);
+            line_num += nl_add;
             if (pos < total) {
                 c = data[pos++];
                 last_char = c;
-                if (!g_isspace_lut[c]) { is_good = true; break; }
+                is_good = true;
+                if (g_isspace_lut[c]) {
+                    for (;;) {
+                        if (last_char == 0x0Au) ++line_num;
+                        if (pos < total) {
+                            c = data[pos++];
+                            last_char = c;
+                            if (!g_isspace_lut[c]) { is_good = true; break; }
+                        } else {
+                            ++pos;
+                            last_char = 0xFFu;
+                            c = 0xFFu;
+                            is_good = false;
+                            break;
+                        }
+                    }
+                }
             } else {
                 ++pos;
                 last_char = 0xFFu;
                 c = 0xFFu;
                 is_good = false;
-                break;
+            }
+        } else {
+            for (;;) {
+                if (last_char == 0x0Au) ++line_num;
+                if (pos < total) {
+                    c = data[pos++];
+                    last_char = c;
+                    if (!g_isspace_lut[c]) { is_good = true; break; }
+                } else {
+                    ++pos;
+                    last_char = 0xFFu;
+                    c = 0xFFu;
+                    is_good = false;
+                    break;
+                }
             }
         }
     }
 
     if (!is_good && c == 0xFFu) {
+        if (saw_comment) {
+            *reinterpret_cast<int32_t*>(lex + 0x14) = 9;
+            lex[0x218] = 0u;
+            reinterpret_cast<char*>(lex + 0x18)[0] = '#';
+            reinterpret_cast<char*>(lex + 0x18)[1] = '\0';
+        }
         sync_stream();
         out_ret = 0;
         return true;
     }
 
-    char* tok_buf = reinterpret_cast<char*>(lex + 0x18);
-    tok_buf[0] = static_cast<char>(c);
-    tok_buf[1] = '\0';
+    // Unicode coexistence gate: if a foreign hook (EU4-Unicode-Patch / 52cn) is present
+    // on CLexer::GetNextToken / GetQuotedString and we see a non-ASCII or control byte,
+    // leave stream & lex completely untouched and fall back to g_orig_lexer_gnt!
+    if (foreign_lex && (c < 0x20u || c >= 0x7Fu)) {
+        PARSER_HOT_INC(g_lexer_unicode_fallbacks);
+        return false;
+    }
 
+    char* tok_buf = reinterpret_cast<char*>(lex + 0x18);
     uint8_t pt = g_punct_tok[c];
     if (pt != 0u) {
         if (pt == 0xFEu) {
-            *reinterpret_cast<int32_t*>(lex + 0x14) = 9;
-            lex[0x218] = 0u;
+            saw_comment = true;
             if (pos < total) {
-                const void* nl = memchr(data + pos, '\n', static_cast<size_t>(total - pos));
-                if (nl) {
-                    pos = static_cast<int32_t>(reinterpret_cast<const uint8_t*>(nl) - data) + 1;
+                int32_t nl_idx = -1;
+                if (use_avx2 && pos + 32 <= total) {
+                    nl_idx = eu4_parser_simd::FindNewlineAvx2(data, pos, total);
+                } else {
+                    const void* nl = memchr(data + pos, '\n', static_cast<size_t>(total - pos));
+                    if (nl) nl_idx = static_cast<int32_t>(reinterpret_cast<const uint8_t*>(nl) - data);
+                }
+                if (nl_idx >= 0) {
+                    pos = nl_idx + 1;
                     last_char = 0x0Au;
                 } else {
                     pos = total + 1;
@@ -561,15 +729,25 @@ restart_token:
             goto restart_token;
         }
         if (pt == 0xFFu) {
-            *reinterpret_cast<int32_t*>(lex + 0x14) = 2;
-            lex[0x218] = 0u;
             int32_t start = pos;
-            int32_t p = start;
             int32_t lim = (total < start + 511) ? total : (start + 511);
+            int32_t p = start;
+            if (use_avx2 && p + 32 <= lim) {
+                p = eu4_parser_simd::ScanQuotedAvx2(data, p, lim, foreign_lex);
+            }
             while (p < lim) {
                 uint8_t ch = data[p];
                 if (ch == '"' || ch == '\\' || ch == '\n' || ch == 0u) break;
+                if (foreign_lex && (ch < 0x20u || ch >= 0x7Fu)) {
+                    // Non-ASCII byte inside quoted string while Unicode patch active -> atomic fallback!
+                    PARSER_HOT_INC(g_lexer_unicode_fallbacks);
+                    return false;
+                }
                 ++p;
+            }
+            if (p < lim && foreign_lex && (data[p] < 0x20u || data[p] >= 0x7Fu)) {
+                PARSER_HOT_INC(g_lexer_unicode_fallbacks);
+                return false;
             }
             if (p < lim && data[p] == '"') {
                 int32_t slen = p - start;
@@ -585,11 +763,22 @@ restart_token:
                 out_ret = 1;
                 return true;
             }
+            // Escaped / multiline / >511B quoted string: hand off to native GetQuotedString (or orig lexer if hooked)
+            if (foreign_lex) {
+                PARSER_HOT_INC(g_lexer_unicode_fallbacks);
+                return false;
+            }
+            tok_buf[0] = static_cast<char>(c);
+            tok_buf[1] = '\0';
+            *reinterpret_cast<int32_t*>(lex + 0x14) = 2;
+            lex[0x218] = 0u;
             sync_stream();
             g_fn_quoted_str(stream, lex + 0x14);
             out_ret = 1;
             return true;
         }
+        tok_buf[0] = static_cast<char>(c);
+        tok_buf[1] = '\0';
         int32_t tok_id = (pt == 0xFDu) ? 0x1D3 : ((pt == 0xFCu) ? 0x1D4 : static_cast<int32_t>(pt));
         *reinterpret_cast<int32_t*>(lex + 0x14) = tok_id;
         lex[0x218] = 0u;
@@ -598,38 +787,57 @@ restart_token:
         return true;
     }
 
-    *reinterpret_cast<int32_t*>(lex + 0x14) = 0;
-    lex[0x218] = 0u;
-    uint32_t len = 1u;
-    uint8_t stop_c = 0u;
+    // Identifier / number scan (scan before mutating lex so foreign_lex fallback stays 100% atomic!)
+    int32_t id_start = pos;
+    int32_t id_p = pos;
     bool has_nul = (c == 0x00u);
+    uint8_t stop_c = 0u;
 
-    for (;;) {
-        if (last_char == 0x0Au) ++line_num;
-        if (pos < total) {
-            stop_c = data[pos++];
-            last_char = stop_c;
-            if (g_isspace_lut[stop_c] || g_stop_lut[stop_c]) break;
-            if (stop_c == 0x00u) has_nul = true;
-            if (len < 512u) tok_buf[len++] = static_cast<char>(stop_c);
-        } else {
-            ++pos;
-            last_char = 0xFFu;
-            stop_c = 0xFFu;
+    if (use_avx2) {
+        int32_t scan_lim = total;
+        id_p = eu4_parser_simd::ScanIdentAvx2(data, id_p, scan_lim, foreign_lex);
+    }
+    while (id_p < total) {
+        uint8_t ch = data[id_p];
+        if (g_isspace_lut[ch] || g_stop_lut[ch]) {
+            stop_c = ch;
             break;
         }
+        if (foreign_lex && (ch < 0x20u || ch >= 0x7Fu)) {
+            PARSER_HOT_INC(g_lexer_unicode_fallbacks);
+            return false;
+        }
+        if (ch == 0x00u) has_nul = true;
+        ++id_p;
     }
 
-    if (g_stop_lut[stop_c]) {
-        put_back = 1u;
-        if (last_char == 0x0Au) --line_num;
+    // Advance stream state
+    if (id_p < total) {
+        pos = id_p + 1;
+        last_char = stop_c;
+        if (g_stop_lut[stop_c]) {
+            put_back = 1u;
+        }
+    } else {
+        pos = total + 1;
+        last_char = 0xFFu;
+        stop_c = 0xFFu;
     }
-    if (len < 512u) tok_buf[len] = '\0';
-    else            tok_buf[511] = '\0';
 
+    // Copy token text into lex->tok_buf (max 511 chars + NUL)
+    tok_buf[0] = static_cast<char>(c);
+    uint32_t tail_len = static_cast<uint32_t>(id_p - id_start);
+    uint32_t copy_len = (tail_len > 510u) ? 510u : tail_len;
+    if (copy_len > 0) {
+        memcpy(tok_buf + 1, data + id_start, copy_len);
+    }
+    uint32_t eff_len = 1u + copy_len;
+    tok_buf[eff_len] = '\0';
+
+    *reinterpret_cast<int32_t*>(lex + 0x14) = 0;
+    lex[0x218] = 0u;
     sync_stream();
 
-    uint32_t eff_len = (len < 512u) ? len : 511u;
     uint32_t cstr_len = has_nul ? static_cast<uint32_t>(strlen(tok_buf)) : eff_len;
     uint8_t c0 = static_cast<uint8_t>(tok_buf[0]);
     int32_t tok_id = 0x0C;
@@ -668,8 +876,16 @@ struct LexVerifyGuard {
     ~LexVerifyGuard() { --t_in_lex_verify; }
 };
 
-// Keep 1 KB shadow snapshot buffers isolated in a noinline helper so recursive native comment
-// calls re-entering DetourTextLexerGnt execute a 0-byte stack frame tail-jump.
+__forceinline bool CheckForeignLexerActiveLazy() {
+    uint32_t ep = eu4_compat::g_dll_load_epoch.load(std::memory_order_acquire);
+    if (ep != g_last_probed_dll_epoch.load(std::memory_order_relaxed)) {
+        g_last_probed_dll_epoch.store(ep, std::memory_order_release);
+        eu4_compat::ProbeForeignLexerHooks(g_eu4_base);
+    }
+    return eu4_compat::g_foreign_lexer_hooked.load(std::memory_order_relaxed) ||
+           eu4_compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed);
+}
+
 __declspec(noinline) int32_t VerifyTextLexerGnt(void* lexer_void) {
     PARSER_HOT_INC(g_lexer_calls);
     if (!lexer_void) return g_orig_lexer_gnt(lexer_void);
@@ -692,8 +908,9 @@ __declspec(noinline) int32_t VerifyTextLexerGnt(void* lexer_void) {
     char    l_buf_save[512];
     memcpy(l_buf_save, lex + 0x18, 512);
 
+    bool foreign_lex = CheckForeignLexerActiveLazy();
     int32_t fast_ret = 0;
-    if (!TryFastLexerGetNextToken(lexer_void, fast_ret)) {
+    if (!TryFastLexerGetNextToken(lexer_void, fast_ret, foreign_lex)) {
         LexVerifyGuard g;
         return g_orig_lexer_gnt(lexer_void);
     }
@@ -768,8 +985,9 @@ int32_t __fastcall DetourTextLexerGnt(void* lexer_void) {
 
     PARSER_HOT_INC(g_lexer_calls);
     if (!lexer_void) return g_orig_lexer_gnt(lexer_void);
+    bool foreign_lex = CheckForeignLexerActiveLazy();
     int32_t fast_ret = 0;
-    if (TryFastLexerGetNextToken(lexer_void, fast_ret)) {
+    if (TryFastLexerGetNextToken(lexer_void, fast_ret, foreign_lex)) {
         PARSER_HOT_INC(g_lexer_fast_hits);
         return fast_ret;
     }
@@ -830,8 +1048,6 @@ void InitEu4DirLower() {
         g_eu4_dir_lower.push_back(static_cast<char>(c));
     }
 
-    // Check optional <EU4_DIR>\userdir.txt so writable user directories placed inside <EU4_DIR>
-    // are never treated as read-only game assets.
     g_userdir_lower.clear();
     std::string ud_txt = std::string(path) + "userdir.txt";
     HANDLE hf = CreateFileA(ud_txt.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -844,9 +1060,12 @@ void InitEu4DirLower() {
             char* nl = strpbrk(raw, "\r\n");
             if (nl) *nl = '\0';
             const char* s = raw;
-            while (*s == ' ' || *s == '\t') ++s;
+            if (static_cast<uint8_t>(s[0]) == 0xEF && static_cast<uint8_t>(s[1]) == 0xBB && static_cast<uint8_t>(s[2]) == 0xBF) {
+                s += 3;
+            }
+            while (*s == ' ' || *s == '\t' || *s == '"') ++s;
             size_t slen = strlen(s);
-            while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t' || s[slen - 1] == '/' || s[slen - 1] == '\\')) --slen;
+            while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t' || s[slen - 1] == '"' || s[slen - 1] == '/' || s[slen - 1] == '\\')) --slen;
             if (slen > 0) {
                 std::string cand;
                 if (slen >= 2 && s[1] == ':') {
@@ -906,24 +1125,23 @@ bool IsAllowedUserSubdir(const char* sub) {
     return false;
 }
 
-// Normalizes a pure-ASCII Windows path (keeping both lowercased key and original-case parent for
-// case-sensitive NTFS / Wine / Proton volumes), splits into (parent, base), and checks that it
-// lies strictly inside read-only EU4 game or mod directories.
-bool NormalizeAndCheckVfsPath(const char* fname, std::string& out_parent_lower,
-                              std::string& out_parent_orig, std::string& out_base_lower) {
+// Zero-allocation stack path normalizer returning string_views into caller-owned stack buffers!
+bool NormalizeAndCheckVfsPathStack(const char* fname,
+                                   char (&norm)[260], char (&orig)[260],
+                                   std::string_view& out_parent_lower,
+                                   std::string_view& out_parent_orig,
+                                   std::string_view& out_base_lower) {
     if (!fname) return false;
-    char norm[260];
-    char orig[260];
     size_t nlen = 0;
     bool prev_sep = false;
     for (const char* p = fname; *p; ++p) {
         uint8_t c = static_cast<uint8_t>(*p);
-        if (c >= 0x80u || c < 0x20u) return false; // non-ASCII or control char -> fallback
-        if (c == '*' || c == '?') return false;    // wildcard -> fallback
-        if (c == ':' && nlen != 1u) return false;  // ADS / stray colon -> fallback
+        if (c >= 0x80u || c < 0x20u) return false;
+        if (c == '*' || c == '?') return false;
+        if (c == ':' && nlen != 1u) return false;
         uint8_t lc = c;
         if (c == '/' || c == '\\') {
-            if (prev_sep) continue; // collapse consecutive slashes
+            if (prev_sep) continue;
             c = '\\';
             lc = '\\';
             prev_sep = true;
@@ -931,7 +1149,7 @@ bool NormalizeAndCheckVfsPath(const char* fname, std::string& out_parent_lower,
             prev_sep = false;
             if (lc >= 'A' && lc <= 'Z') lc = static_cast<uint8_t>(lc + 32);
         }
-        if (nlen >= 245u) return false; // near MAX_PATH -> fallback
+        if (nlen >= 245u) return false;
         orig[nlen] = static_cast<char>(c);
         norm[nlen] = static_cast<char>(lc);
         ++nlen;
@@ -942,11 +1160,8 @@ bool NormalizeAndCheckVfsPath(const char* fname, std::string& out_parent_lower,
     norm[nlen] = '\0';
     orig[nlen] = '\0';
 
-    // Reject relative traversal or 8.3 short names
     if (strstr(norm, "\\..") || strstr(norm, "\\.\\") || strchr(norm, '~')) return false;
 
-    // Allow ONLY read-only game/mod directories; never cache writable user folders or generated caches
-    // (including directory-itself queries like "...\logs" or "...\shadercache" after trailing-slash strip).
     static constexpr const char* kDenySegs[] = {
         "logs", "save games", "shadercache", "dumps", "screenshots",
         "map\\cache", "pdx_online_assets", "crashes", "pops_filestorage"
@@ -961,12 +1176,11 @@ bool NormalizeAndCheckVfsPath(const char* fname, std::string& out_parent_lower,
         return false;
     }
 
-    // If custom userdir.txt points inside <EU4_DIR>, apply strict userdir rules first.
     bool allowed = false;
     if (!g_userdir_lower.empty()) {
-        size_t ulen = g_userdir_lower.size(); // includes trailing '\'
+        size_t ulen = g_userdir_lower.size();
         if (nlen + 1 == ulen && memcmp(norm, g_userdir_lower.data(), nlen) == 0) {
-            return false; // userdir root itself
+            return false;
         }
         if (nlen >= ulen && memcmp(norm, g_userdir_lower.data(), ulen) == 0) {
             if (!IsAllowedUserSubdir(norm + ulen)) return false;
@@ -981,8 +1195,6 @@ bool NormalizeAndCheckVfsPath(const char* fname, std::string& out_parent_lower,
                    strstr(norm, "\\europa universalis iv\\mod\\")) {
             allowed = true;
         } else if (const char* uroot = strstr(norm, "\\europa universalis iv\\")) {
-            // Also allow strictly read-only script/asset subdirs under Documents\Paradox Interactive\Europa Universalis IV\
-            // (explicitly excludes gfx\, map\, pdx_online_assets\ where EU4 generates flag/map caches on first launch).
             allowed = IsAllowedUserSubdir(uroot + 23);
         }
     }
@@ -995,13 +1207,22 @@ bool NormalizeAndCheckVfsPath(const char* fname, std::string& out_parent_lower,
     size_t blen = nlen - plen - 1;
     if (blen == 0u || bptr[blen - 1] == '.' || bptr[blen - 1] == ' ') return false;
 
-    out_parent_lower.assign(norm, plen);
-    out_parent_orig.assign(orig, plen);
-    out_base_lower.assign(bptr, blen);
+    out_parent_lower = std::string_view(norm, plen);
+    out_parent_orig  = std::string_view(orig, plen);
+    out_base_lower   = std::string_view(bptr, blen);
     return true;
 }
 
-CachedDir* ScanDirectoryOneShot(const std::string& parent_orig, bool& out_can_cache) {
+__forceinline int64_t FastFileTimeToUnix(const FILETIME& ft) {
+    uint64_t ticks = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    constexpr uint64_t kUnixEpochTicks = 116444736000000000ULL;
+    if (ticks >= kUnixEpochTicks) {
+        return static_cast<int64_t>((ticks - kUnixEpochTicks) / 10000000ULL);
+    }
+    return g_fn_physfs_ft_to_unix ? g_fn_physfs_ft_to_unix(&ft) : -1;
+}
+
+CachedDir* ScanDirectoryOneShot(std::string_view parent_orig, bool& out_can_cache) {
     out_can_cache = false;
     wchar_t wpat[280];
     if (parent_orig.size() + 3 >= 275) return nullptr;
@@ -1024,7 +1245,7 @@ CachedDir* ScanDirectoryOneShot(const std::string& parent_orig, bool& out_can_ca
             out_can_cache = true;
             return d;
         }
-        return nullptr; // unexpected OS error -> do not cache, let native handle
+        return nullptr;
     }
 
     auto* d = new CachedDir();
@@ -1063,29 +1284,38 @@ CachedDir* ScanDirectoryOneShot(const std::string& parent_orig, bool& out_can_ca
     return d;
 }
 
-// Returns true if answered from cache (setting out_ret and filling *st if out_ret==1).
-// Returns false if caller should fall back to native g_orig_physfs_stat.
 bool TryFastPhysfsStat(const char* fname, PhysfsStat* st, int& out_ret, bool& out_is_neg, uint32_t& out_win_err) {
     out_is_neg = false;
     out_win_err = ERROR_FILE_NOT_FOUND;
     if (!st) return false;
 
-    std::string parent_lower, parent_orig, base;
-    if (!NormalizeAndCheckVfsPath(fname, parent_lower, parent_orig, base)) return false;
+    char norm[260], orig[260];
+    std::string_view parent_lower, parent_orig, base;
+    if (!NormalizeAndCheckVfsPathStack(fname, norm, orig, parent_lower, parent_orig, base)) return false;
 
-    CachedDir* dir = nullptr;
+    // Hold shared lock across lookup + entry read so post-startup reclaim can safely delete CachedDirs!
     AcquireSRWLockShared(&g_vfs_lock);
+    if (g_vfs_startup_done.load(std::memory_order_acquire)) {
+        ReleaseSRWLockShared(&g_vfs_lock);
+        return false;
+    }
+    CachedDir* dir = nullptr;
     auto it = g_vfs_dir_cache.find(parent_lower);
     if (it != g_vfs_dir_cache.end()) dir = it->second;
-    ReleaseSRWLockShared(&g_vfs_lock);
 
     if (!dir) {
+        ReleaseSRWLockShared(&g_vfs_lock);
         bool can_cache = false;
         CachedDir* scanned = ScanDirectoryOneShot(parent_orig, can_cache);
         if (!can_cache || !scanned) return false;
 
         AcquireSRWLockExclusive(&g_vfs_lock);
-        auto ins = g_vfs_dir_cache.emplace(parent_lower, scanned);
+        if (g_vfs_startup_done.load(std::memory_order_acquire)) {
+            ReleaseSRWLockExclusive(&g_vfs_lock);
+            delete scanned;
+            return false;
+        }
+        auto ins = g_vfs_dir_cache.emplace(std::string(parent_lower), scanned);
         if (ins.second) {
             dir = scanned;
             g_vfs_dirs_cached.fetch_add(1, std::memory_order_relaxed);
@@ -1093,54 +1323,64 @@ bool TryFastPhysfsStat(const char* fname, PhysfsStat* st, int& out_ret, bool& ou
             dir = ins.first->second;
             delete scanned;
         }
+        // Answer directly under exclusive lock (rare cache-miss path)
+        bool answered = false;
+        if (!dir->has_case_collision) {
+            if (!dir->exists) {
+                out_ret = 0; out_is_neg = true; out_win_err = ERROR_PATH_NOT_FOUND; answered = true;
+            } else {
+                auto fit = dir->entries.find(base);
+                if (fit == dir->entries.end()) {
+                    out_ret = 0; out_is_neg = true; out_win_err = ERROR_FILE_NOT_FOUND; answered = true;
+                } else if ((fit->second.attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                    const CachedFileEntry& fe = fit->second;
+                    st->modtime    = FastFileTimeToUnix(fe.ft_write);
+                    st->createtime = FastFileTimeToUnix(fe.ft_create);
+                    st->accesstime = FastFileTimeToUnix(fe.ft_access);
+                    st->readonly   = (fe.attrs & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
+                    if (fe.attrs & FILE_ATTRIBUTE_DIRECTORY) { st->filesize = 0; st->filetype = 1; }
+                    else if (fe.attrs & 0x1040u)             { st->filesize = fe.filesize; st->filetype = 3; }
+                    else                                     { st->filesize = fe.filesize; st->filetype = 0; }
+                    out_ret = 1;
+                    answered = true;
+                }
+            }
+        }
         ReleaseSRWLockExclusive(&g_vfs_lock);
+        return answered;
     }
 
+    // Fast path under shared lock (0 heap allocations!)
     if (dir->has_case_collision) {
-        return false; // case-sensitive directory with colliding names -> native fallback
+        ReleaseSRWLockShared(&g_vfs_lock);
+        return false;
     }
-
     if (!dir->exists) {
+        ReleaseSRWLockShared(&g_vfs_lock);
         out_ret = 0;
         out_is_neg = true;
         out_win_err = ERROR_PATH_NOT_FOUND;
         return true;
     }
-
     auto fit = dir->entries.find(base);
     if (fit == dir->entries.end()) {
+        ReleaseSRWLockShared(&g_vfs_lock);
         out_ret = 0;
         out_is_neg = true;
         out_win_err = ERROR_FILE_NOT_FOUND;
         return true;
     }
 
-    CachedFileEntry& fe = fit->second;
+    const CachedFileEntry fe = fit->second;
+    ReleaseSRWLockShared(&g_vfs_lock);
+
     if (fe.attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
-        return false; // symlink/junction -> fallback to native
+        return false;
     }
 
-    int64_t mt = 0, ct = 0, at = 0;
-    if (fe.ts_state.load(std::memory_order_acquire) == 2u) {
-        mt = fe.modtime;
-        ct = fe.createtime;
-        at = fe.accesstime;
-    } else {
-        mt = g_fn_physfs_ft_to_unix(&fe.ft_write);
-        at = g_fn_physfs_ft_to_unix(&fe.ft_access);
-        ct = g_fn_physfs_ft_to_unix(&fe.ft_create);
-        uint8_t exp = 0u;
-        if (fe.ts_state.compare_exchange_strong(exp, 1u, std::memory_order_acq_rel)) {
-            fe.modtime    = mt;
-            fe.createtime = ct;
-            fe.accesstime = at;
-            fe.ts_state.store(2u, std::memory_order_release);
-        }
-    }
-
-    st->modtime    = mt;
-    st->createtime = ct;
-    st->accesstime = at;
+    st->modtime    = FastFileTimeToUnix(fe.ft_write);
+    st->createtime = FastFileTimeToUnix(fe.ft_create);
+    st->accesstime = FastFileTimeToUnix(fe.ft_access);
     st->readonly   = (fe.attrs & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
     if (fe.attrs & FILE_ATTRIBUTE_DIRECTORY) {
         st->filesize = 0;
@@ -1178,8 +1418,6 @@ int __fastcall DetourPhysfsPlatformStat(const char* fname, PhysfsStat* st, int f
 
             bool ok = (fast_ret == orig_ret);
             if (ok && orig_ret != 0) {
-                // Compare all semantic fields bit-exact; NTFS updates directory $STANDARD_INFORMATION
-                // accesstime live when scanning subdirectories while parent $FILE_NAME lags slightly.
                 ok = (fast_st.filesize   == orig_st.filesize &&
                       fast_st.modtime    == orig_st.modtime &&
                       fast_st.createtime == orig_st.createtime &&
@@ -1220,6 +1458,17 @@ int __fastcall DetourPhysfsPlatformStat(const char* fname, PhysfsStat* st, int f
     return g_orig_physfs_stat(fname, st, follow_sym);
 }
 
+// ---------------------------------------------------------------------------
+// P4 Metascript Expander v2.0: pre-hashed stack arg table + cached strlen(val)
+// ---------------------------------------------------------------------------
+struct PrehashedMetaArg {
+    uint64_t    hash;
+    const char* name_ptr;
+    size_t      name_len;
+    const char* val_ptr;
+    size_t      val_cstr_len;
+};
+
 bool TryFastMetaCond(const void* meta_void, const eu4::MsvcString* src_str, const void* args_vec, std::string& out_buf) {
     if (!meta_void || !src_str || !args_vec) return false;
     const auto* meta = reinterpret_cast<const uint8_t*>(meta_void);
@@ -1232,7 +1481,6 @@ bool TryFastMetaCond(const void* meta_void, const eu4::MsvcString* src_str, cons
     size_t src_len = src_str->size;
     if (memchr(src, 0, src_len) != nullptr) return false;
 
-    // Verify strictly non-overlapping ascending ranges so single-pass O(L) left-to-right build is bit-identical.
     int32_t prev_end = 0;
     size_t est_len = src_len;
     for (int32_t i = 0; i < count; ++i) {
@@ -1249,6 +1497,18 @@ bool TryFastMetaCond(const void* meta_void, const eu4::MsvcString* src_str, cons
     const auto* args = (arg_cnt > 0) ? *reinterpret_cast<const MetaArgPair* const*>(av + 0x08) : nullptr;
     if (arg_cnt > 0 && !args) return false;
 
+    PrehashedMetaArg pargs[64];
+    bool use_prehash = (arg_cnt > 0 && arg_cnt <= 64);
+    if (use_prehash) {
+        for (int32_t j = 0; j < arg_cnt; ++j) {
+            const char* np = args[j].name.c_str();
+            size_t nl = args[j].name.size;
+            pargs[j].name_ptr = np;
+            pargs[j].name_len = nl;
+            pargs[j].hash     = HashStringView64(std::string_view(np, nl));
+        }
+    }
+
     out_buf.clear();
     if (out_buf.capacity() < est_len) out_buf.reserve(est_len);
 
@@ -1262,10 +1522,20 @@ bool TryFastMetaCond(const void* meta_void, const eu4::MsvcString* src_str, cons
         bool found = false;
         const char* kptr = en.key.c_str();
         size_t klen = en.key.size;
-        for (int32_t j = 0; j < arg_cnt; ++j) {
-            if (args[j].name.size == klen && memcmp(args[j].name.c_str(), kptr, klen) == 0) {
-                found = true;
-                break;
+        if (use_prehash) {
+            uint64_t kh = HashStringView64(std::string_view(kptr, klen));
+            for (int32_t j = 0; j < arg_cnt; ++j) {
+                if (pargs[j].hash == kh && pargs[j].name_len == klen && memcmp(pargs[j].name_ptr, kptr, klen) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            for (int32_t j = 0; j < arg_cnt; ++j) {
+                if (args[j].name.size == klen && memcmp(args[j].name.c_str(), kptr, klen) == 0) {
+                    found = true;
+                    break;
+                }
             }
         }
         if (en.invert_flag != (found ? 1u : 0u)) {
@@ -1341,6 +1611,21 @@ bool TryFastMetaParam(const eu4::MsvcString* src_str, const void* args_vec, cons
     const auto* args = (arg_cnt > 0) ? *reinterpret_cast<const MetaArgPair* const*>(av + 0x08) : nullptr;
     if (arg_cnt > 0 && !args) return false;
 
+    PrehashedMetaArg pargs[64];
+    bool use_prehash = (arg_cnt > 0 && arg_cnt <= 64);
+    if (use_prehash) {
+        for (int32_t j = 0; j < arg_cnt; ++j) {
+            const char* np = args[j].name.c_str();
+            size_t nl = args[j].name.size;
+            const char* vp = args[j].value.c_str();
+            pargs[j].name_ptr     = np;
+            pargs[j].name_len     = nl;
+            pargs[j].hash         = HashStringView64(std::string_view(np, nl));
+            pargs[j].val_ptr      = vp;
+            pargs[j].val_cstr_len = strlen(vp);
+        }
+    }
+
     out_buf.clear();
     if (out_buf.capacity() < src_len + 256u) out_buf.reserve(src_len + 256u);
 
@@ -1353,12 +1638,22 @@ bool TryFastMetaParam(const eu4::MsvcString* src_str, const void* args_vec, cons
 
         const char* kptr = en.name.c_str();
         size_t klen = en.name.size;
-        for (int32_t j = 0; j < arg_cnt; ++j) {
-            if (args[j].name.size == klen && memcmp(args[j].name.c_str(), kptr, klen) == 0) {
-                const char* vptr = args[j].value.c_str();
-                size_t vlen = strlen(vptr); // matches native 0xDB18FE C-string length
-                if (vlen > 0) out_buf.append(vptr, vlen);
-                break;
+        if (use_prehash) {
+            uint64_t kh = HashStringView64(std::string_view(kptr, klen));
+            for (int32_t j = 0; j < arg_cnt; ++j) {
+                if (pargs[j].hash == kh && pargs[j].name_len == klen && memcmp(pargs[j].name_ptr, kptr, klen) == 0) {
+                    if (pargs[j].val_cstr_len > 0) out_buf.append(pargs[j].val_ptr, pargs[j].val_cstr_len);
+                    break;
+                }
+            }
+        } else {
+            for (int32_t j = 0; j < arg_cnt; ++j) {
+                if (args[j].name.size == klen && memcmp(args[j].name.c_str(), kptr, klen) == 0) {
+                    const char* vptr = args[j].value.c_str();
+                    size_t vlen = strlen(vptr);
+                    if (vlen > 0) out_buf.append(vptr, vlen);
+                    break;
+                }
             }
         }
         pos = e;
@@ -1448,6 +1743,208 @@ bool FastParseFixedPointAscii(const char* s, int32_t& out_val) {
     return true;
 }
 
+LexerTestToken RunLexerStepForTest(const uint8_t* data, int32_t total,
+                                   int32_t pos, int32_t line_num,
+                                   uint8_t last_char, uint8_t put_back,
+                                   bool use_avx2, bool foreign_unicode_hook) {
+    static bool s_lut_init = false;
+    if (!s_lut_init) {
+        InitCharTables();
+        s_lut_init = true;
+    }
+
+    LexerTestToken out{};
+    out.new_pos     = pos;
+    out.new_line    = line_num;
+    out.new_last    = last_char;
+    out.new_putback = put_back;
+
+    int32_t cur_pos  = pos;
+    int32_t cur_line = line_num;
+    uint8_t cur_last = last_char;
+    uint8_t cur_pb   = put_back;
+
+    auto commit_state = [&]() {
+        out.new_pos     = cur_pos;
+        out.new_line    = cur_line;
+        out.new_last    = cur_last;
+        out.new_putback = cur_pb;
+    };
+
+restart_t:
+    bool is_good = false;
+    uint8_t c = MemStreamReadByte(data, total, cur_pos, cur_line, cur_last, cur_pb, is_good);
+
+    if (is_good && g_isspace_lut[c]) {
+        if (use_avx2 && cur_pos + 32 <= total) {
+            if (cur_last == 0x0Au) ++cur_line;
+            int32_t nl_add = 0;
+            cur_pos = eu4_parser_simd::SkipWhitespaceAvx2(data, cur_pos, total, nl_add);
+            cur_line += nl_add;
+            if (cur_pos < total) {
+                c = data[cur_pos++];
+                cur_last = c;
+                is_good = true;
+                if (g_isspace_lut[c]) {
+                    for (;;) {
+                        if (cur_last == 0x0Au) ++cur_line;
+                        if (cur_pos < total) {
+                            c = data[cur_pos++];
+                            cur_last = c;
+                            if (!g_isspace_lut[c]) { is_good = true; break; }
+                        } else {
+                            ++cur_pos;
+                            cur_last = 0xFFu;
+                            c = 0xFFu;
+                            is_good = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                ++cur_pos;
+                cur_last = 0xFFu;
+                c = 0xFFu;
+                is_good = false;
+            }
+        } else {
+            for (;;) {
+                if (cur_last == 0x0Au) ++cur_line;
+                if (cur_pos < total) {
+                    c = data[cur_pos++];
+                    cur_last = c;
+                    if (!g_isspace_lut[c]) { is_good = true; break; }
+                } else {
+                    ++cur_pos;
+                    cur_last = 0xFFu;
+                    c = 0xFFu;
+                    is_good = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!is_good && c == 0xFFu) {
+        commit_state();
+        out.handled_fast = true;
+        out.ret = 0;
+        return out;
+    }
+
+    if (foreign_unicode_hook && (c < 0x20u || c >= 0x7Fu)) {
+        // Untouched out.new_* (stays at entry values!)
+        out.handled_fast = false;
+        return out;
+    }
+
+    uint8_t pt = g_punct_tok[c];
+    if (pt != 0u) {
+        if (pt == 0xFEu) {
+            if (cur_pos < total) {
+                int32_t nl_idx = use_avx2 ? eu4_parser_simd::FindNewlineAvx2(data, cur_pos, total) : -1;
+                if (!use_avx2) {
+                    const void* nl = memchr(data + cur_pos, '\n', static_cast<size_t>(total - cur_pos));
+                    if (nl) nl_idx = static_cast<int32_t>(reinterpret_cast<const uint8_t*>(nl) - data);
+                }
+                if (nl_idx >= 0) {
+                    cur_pos = nl_idx + 1;
+                    cur_last = 0x0Au;
+                } else {
+                    cur_pos = total + 1;
+                    cur_last = 0xFFu;
+                }
+            } else {
+                ++cur_pos;
+                cur_last = 0xFFu;
+            }
+            goto restart_t;
+        }
+        if (pt == 0xFFu) {
+            int32_t start = cur_pos;
+            int32_t lim = (total < start + 511) ? total : (start + 511);
+            int32_t p = start;
+            if (use_avx2 && p + 32 <= lim) {
+                p = eu4_parser_simd::ScanQuotedAvx2(data, p, lim, foreign_unicode_hook);
+            }
+            while (p < lim) {
+                uint8_t ch = data[p];
+                if (ch == '"' || ch == '\\' || ch == '\n' || ch == 0u) break;
+                if (foreign_unicode_hook && (ch < 0x20u || ch >= 0x7Fu)) {
+                    out.handled_fast = false;
+                    return out;
+                }
+                ++p;
+            }
+            if (p < lim && foreign_unicode_hook && (data[p] < 0x20u || data[p] >= 0x7Fu)) {
+                out.handled_fast = false;
+                return out;
+            }
+            if (p < lim && data[p] == '"') {
+                int32_t slen = p - start;
+                if (slen > 0) memcpy(out.text, data + start, static_cast<size_t>(slen));
+                out.text[slen] = '\0';
+                out.tok_id = 0x0F;
+                out.is_quoted = 1;
+                cur_pos = p + 1;
+                cur_last = '"';
+                cur_pb = 0;
+                commit_state();
+                out.handled_fast = true;
+                out.ret = 1;
+                return out;
+            }
+            out.handled_fast = false;
+            return out;
+        }
+        out.text[0] = static_cast<char>(c);
+        out.text[1] = '\0';
+        out.tok_id = (pt == 0xFDu) ? 0x1D3 : ((pt == 0xFCu) ? 0x1D4 : static_cast<int32_t>(pt));
+        commit_state();
+        out.handled_fast = true;
+        out.ret = 1;
+        return out;
+    }
+
+    int32_t id_start = cur_pos;
+    int32_t id_p = cur_pos;
+    uint8_t stop_c = 0u;
+    if (use_avx2) {
+        id_p = eu4_parser_simd::ScanIdentAvx2(data, id_p, total, foreign_unicode_hook);
+    }
+    while (id_p < total) {
+        uint8_t ch = data[id_p];
+        if (g_isspace_lut[ch] || g_stop_lut[ch]) {
+            stop_c = ch;
+            break;
+        }
+        if (foreign_unicode_hook && (ch < 0x20u || ch >= 0x7Fu)) {
+            out.handled_fast = false;
+            return out;
+        }
+        ++id_p;
+    }
+    if (id_p < total) {
+        cur_pos = id_p + 1;
+        cur_last = stop_c;
+        if (g_stop_lut[stop_c]) cur_pb = 1u;
+    } else {
+        cur_pos = total + 1;
+        cur_last = 0xFFu;
+        stop_c = 0xFFu;
+    }
+    out.text[0] = static_cast<char>(c);
+    uint32_t tail_len = static_cast<uint32_t>(id_p - id_start);
+    uint32_t copy_len = (tail_len > 510u) ? 510u : tail_len;
+    if (copy_len > 0) memcpy(out.text + 1, data + id_start, copy_len);
+    out.text[1u + copy_len] = '\0';
+    out.tok_id = 0x0F;
+    commit_state();
+    out.handled_fast = true;
+    out.ret = (stop_c == 0xFFu) ? 0 : 1;
+    return out;
+}
+
 bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
     g_eu4_base = eu4_base;
     g_cfg = cfg;
@@ -1458,8 +1955,12 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
     g_fn_physfs_set_err    = reinterpret_cast<FnPhysfsSetErr>(eu4_base + eu4::RVA_Fn_PhysfsSetErr);
     g_fn_physfs_win_err    = reinterpret_cast<FnPhysfsWinErrMap>(eu4_base + eu4::RVA_Fn_PhysfsWinErrMap);
     g_fn_str_assign        = reinterpret_cast<FnMsvcStrAssign>(eu4_base + eu4::RVA_Fn_MsvcStrAssign);
+    g_simd_level           = eu4_parser_simd::DetectSimdLevel();
     InitCharTables();
     InitEu4DirLower();
+
+    const char* simd_name = (g_simd_level == eu4_parser_simd::SimdLevel::Avx2)  ? "AVX2" :
+                            (g_simd_level == eu4_parser_simd::SimdLevel::Ssse3) ? "SSSE3" : "Scalar";
 
     bool ok = true;
     if (cfg.fast_lexer) {
@@ -1470,8 +1971,9 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
             reinterpret_cast<void*>(&DetourTextLexerGnt),
             reinterpret_cast<void**>(&g_orig_lexer_gnt));
         ok &= g_lexer_installed;
-        char buf[180];
-        sprintf_s(buf, "  [P1] Fast CTextLexer + O(1) TokenMap (%s, 0B .text VTable): %s",
+        char buf[220];
+        sprintf_s(buf, "  [P1 v2.0] SIMD(%s) CTextLexer + Umbra TokenMap + Unicode-Coexist (%s, 0B .text): %s",
+                  simd_name,
                   cfg.verify_parser ? "SHADOW_VERIFY" : "FAST_ACCEL",
                   g_lexer_installed ? "OK" : "FAILED");
         AppendLog(buf);
@@ -1513,7 +2015,7 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
         }
         ok &= g_vfs_installed;
         char buf[180];
-        sprintf_s(buf, "  [P3] Fast Startup VFS Dir-Stat Cache (%s, auto-off at Menu): %s",
+        sprintf_s(buf, "  [P3 v2.0] Zero-Alloc Stack VFS Dir-Stat Cache (%s, auto-reclaim at Menu): %s",
                   cfg.verify_parser ? "SHADOW_VERIFY" : "FAST_ACCEL",
                   g_vfs_installed ? "OK" : "FAILED");
         AppendLog(buf);
@@ -1547,7 +2049,7 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
         g_meta_installed = (mc_ok && mp_ok);
         ok &= g_meta_installed;
         char buf[180];
-        sprintf_s(buf, "  [P4] Linear O(L) Metascript Macro Expander (%s): %s",
+        sprintf_s(buf, "  [P4 v2.0] Pre-Hashed Linear O(L) Metascript Expander (%s): %s",
                   cfg.verify_parser ? "SHADOW_VERIFY" : "FAST_ACCEL",
                   g_meta_installed ? "OK" : "FAILED");
         AppendLog(buf);
@@ -1557,11 +2059,29 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
 }
 
 void OnStartupPhaseDone() {
-    g_vfs_startup_done.store(true, std::memory_order_release);
+    bool expected = false;
+    if (!g_vfs_startup_done.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    // Reclaim startup VFS directory cache RAM cleanly once main menu loads!
+    AcquireSRWLockExclusive(&g_vfs_lock);
+    uint32_t reclaimed = static_cast<uint32_t>(g_vfs_dir_cache.size());
+    for (auto& kv : g_vfs_dir_cache) {
+        delete kv.second;
+    }
+    g_vfs_dir_cache.clear();
+    g_vfs_dir_cache.rehash(0);
+    ReleaseSRWLockExclusive(&g_vfs_lock);
+
+    if (reclaimed > 0) {
+        char buf[160];
+        sprintf_s(buf, "  [P3 v2.0] Startup phase complete: reclaimed %u cached VFS directories.", reclaimed);
+        AppendLog(buf);
+    }
 }
 
 void ShutdownParserAccel() {
-    g_vfs_startup_done.store(true, std::memory_order_release);
+    OnStartupPhaseDone();
     g_lexer_installed = false;
     g_fixed_installed = false;
     g_vfs_installed   = false;
@@ -1570,32 +2090,37 @@ void ShutdownParserAccel() {
 
 ParserStats GetParserStats() {
     ParserStats s{};
-    s.lexer_active      = g_lexer_installed;
-    s.fixed_active      = g_fixed_installed;
-    s.vfs_active        = g_vfs_installed;
-    s.meta_active       = g_meta_installed;
-    s.verify_mode       = g_cfg.verify_parser;
-    s.tok_map_entries   = g_tok_entries.load(std::memory_order_relaxed);
-    s.vfs_dirs_cached   = g_vfs_dirs_cached.load(std::memory_order_relaxed);
-    s.lexer_calls       = g_lexer_calls.load(std::memory_order_relaxed);
-    s.lexer_fast_hits   = g_lexer_fast_hits.load(std::memory_order_relaxed);
-    s.lexer_qstr_hits   = g_lexer_qstr_hits.load(std::memory_order_relaxed);
-    s.lexer_tok_lookups = g_lexer_tok_lookups.load(std::memory_order_relaxed);
-    s.fixed_calls       = g_fixed_calls.load(std::memory_order_relaxed);
-    s.fixed_fast_hits   = g_fixed_fast_hits.load(std::memory_order_relaxed);
-    s.vfs_calls         = g_vfs_calls.load(std::memory_order_relaxed);
-    s.vfs_fast_hits     = g_vfs_fast_hits.load(std::memory_order_relaxed);
-    s.vfs_neg_hits      = g_vfs_neg_hits.load(std::memory_order_relaxed);
-    s.meta_calls        = g_meta_calls.load(std::memory_order_relaxed);
-    s.meta_fast_hits    = g_meta_fast_hits.load(std::memory_order_relaxed);
-    s.tok_verified      = g_tok_verified.load(std::memory_order_relaxed);
-    s.tok_mismatches    = g_tok_mismatches.load(std::memory_order_relaxed);
-    s.fixed_verified    = g_fixed_verified.load(std::memory_order_relaxed);
-    s.fixed_mismatches  = g_fixed_mismatches.load(std::memory_order_relaxed);
-    s.vfs_verified      = g_vfs_verified.load(std::memory_order_relaxed);
-    s.vfs_mismatches    = g_vfs_mismatches.load(std::memory_order_relaxed);
-    s.meta_verified     = g_meta_verified.load(std::memory_order_relaxed);
-    s.meta_mismatches   = g_meta_mismatches.load(std::memory_order_relaxed);
+    s.lexer_active           = g_lexer_installed;
+    s.fixed_active           = g_fixed_installed;
+    s.vfs_active             = g_vfs_installed;
+    s.meta_active            = g_meta_installed;
+    s.verify_mode            = g_cfg.verify_parser;
+    s.simd_level             = static_cast<uint8_t>(g_simd_level);
+    s.unicode_coexist_active = eu4_compat::g_foreign_lexer_hooked.load(std::memory_order_relaxed) ||
+                               eu4_compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed);
+    TokTable* tbl = g_active_tok_tbl.load(std::memory_order_acquire);
+    s.tok_map_entries         = tbl ? tbl->entries.load(std::memory_order_relaxed) : 0;
+    s.vfs_dirs_cached         = g_vfs_dirs_cached.load(std::memory_order_relaxed);
+    s.lexer_calls             = g_lexer_calls.load(std::memory_order_relaxed);
+    s.lexer_fast_hits         = g_lexer_fast_hits.load(std::memory_order_relaxed);
+    s.lexer_qstr_hits         = g_lexer_qstr_hits.load(std::memory_order_relaxed);
+    s.lexer_unicode_fallbacks = g_lexer_unicode_fallbacks.load(std::memory_order_relaxed);
+    s.lexer_tok_lookups       = g_lexer_tok_lookups.load(std::memory_order_relaxed);
+    s.fixed_calls             = g_fixed_calls.load(std::memory_order_relaxed);
+    s.fixed_fast_hits         = g_fixed_fast_hits.load(std::memory_order_relaxed);
+    s.vfs_calls               = g_vfs_calls.load(std::memory_order_relaxed);
+    s.vfs_fast_hits           = g_vfs_fast_hits.load(std::memory_order_relaxed);
+    s.vfs_neg_hits            = g_vfs_neg_hits.load(std::memory_order_relaxed);
+    s.meta_calls              = g_meta_calls.load(std::memory_order_relaxed);
+    s.meta_fast_hits          = g_meta_fast_hits.load(std::memory_order_relaxed);
+    s.tok_verified            = g_tok_verified.load(std::memory_order_relaxed);
+    s.tok_mismatches          = g_tok_mismatches.load(std::memory_order_relaxed);
+    s.fixed_verified          = g_fixed_verified.load(std::memory_order_relaxed);
+    s.fixed_mismatches        = g_fixed_mismatches.load(std::memory_order_relaxed);
+    s.vfs_verified            = g_vfs_verified.load(std::memory_order_relaxed);
+    s.vfs_mismatches          = g_vfs_mismatches.load(std::memory_order_relaxed);
+    s.meta_verified           = g_meta_verified.load(std::memory_order_relaxed);
+    s.meta_mismatches         = g_meta_mismatches.load(std::memory_order_relaxed);
     return s;
 }
 

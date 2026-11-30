@@ -25,11 +25,21 @@ struct HookStats {
     size_t inline_near5_hooks;
     size_t inline_abs14_hooks;
     size_t total_text_bytes_patched;
+    bool   pool_is_wx_sealed;
 };
 
 bool InitNearPool(uintptr_t anchor_addr);
 
+// Allocates space in the ±2 GB near pool (temporarily ensures RW protection so caller can write stub bytes).
+// Caller MUST call SealNearPool() (or InstallRawNear5Jump, which seals automatically) before executing the stub.
 void* AllocNearStub(size_t bytes);
+
+// Enforces W^X: seals the near trampoline/stub pool to PAGE_EXECUTE_READ + FlushInstructionCache.
+bool SealNearPool();
+
+// Optional single-freeze transaction for batching multiple inline hooks.
+void BeginHookBatch();
+void EndHookBatch();
 
 bool InstallRawNear5Jump(const char* name,
                          uintptr_t target_addr,
@@ -72,5 +82,8 @@ bool InstallHook(const char* name,
 void UninstallAllHooks();
 
 HookStats GetHookStats();
+
+// Test helper: queries current Win32 page protection of the near pool (expects PAGE_EXECUTE_READ after seal).
+uint32_t GetNearPoolProtectionForTest();
 
 }

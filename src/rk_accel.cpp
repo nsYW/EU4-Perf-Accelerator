@@ -6,6 +6,7 @@
 #include "parser_accel.h"
 #include "eu4_rvas.h"
 #include "hook_util.h"
+#include "async_log.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -201,14 +202,7 @@ std::vector<ColonialRegionBucket> g_col_buckets;
 uint32_t g_total_col_provs = 0;
 
 void AppendLog(const char* line) {
-    if (!g_cfg.log_path[0]) return;
-    HANDLE h = CreateFileA(g_cfg.log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-    WriteFile(h, "\r\n", 2, &w, nullptr);
-    CloseHandle(h);
+    eu4_log::AppendLinePath(g_cfg.log_path, line);
 }
 
 int32_t GetReligGroupIdx(uintptr_t rg_ptr) {
@@ -1611,6 +1605,9 @@ void* EmitRelLoop2FastStub(uintptr_t eu4_base) {
 
     size_t loop_top = e.n;
 
+    // Software prefetch 4 relations ahead (4 * 72B = 288B = 0x120): prefetcht0 [rcx + 0x120]
+    e.b(0x0F); e.b(0x18); e.b(0x89); e.u32(0x120);
+
     // Check 1 (UpdateTruce 0xA675B0)
     e.b(0xF6); e.b(0x41); e.b(0x45); e.b(0x01);
     slow_patches.push_back(e.jcc_rel32_placeholder(0x85));
@@ -1999,6 +1996,20 @@ bool RefreshN5Marks(uintptr_t r8, int32_t& out_cnt_a, uint64_t& out_cnt_b) {
     return true;
 }
 
+// N5 v2.0: Once-per-month 16B CompactActive SoA cache (16 KB for 1000 countries -> 100% L1d resident!)
+// Eliminates ~1M scattered country/capital pointer chases per monthly tick.
+struct N5CompactEntry {
+    int32_t         ocid;
+    uint32_t        flags;     // bit 0 = other_dead, bit 1 = has_cap_disc_flag
+    const uint32_t* disc_bits; // ocap + 0x5E0 pointer (valid only when bit 1 set)
+};
+static_assert(sizeof(N5CompactEntry) == 16, "N5CompactEntry must be 16 bytes");
+
+std::vector<N5CompactEntry> g_n5_compact;
+int32_t                     g_n5_compact_date = static_cast<int32_t>(0x80000000u);
+const uintptr_t*            g_n5_compact_beg  = nullptr;
+const uintptr_t*            g_n5_compact_end  = nullptr;
+
 void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, const uintptr_t* active_end) {
     if (!self_c || !active_beg || active_end <= active_beg) return;
     ++g_n5_calls;
@@ -2011,9 +2022,43 @@ void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, co
     const uint32_t disc_word = static_cast<uint32_t>(self_cid) >> 5;
     const uint32_t disc_mask = 1u << (static_cast<uint32_t>(self_cid) & 31u);
 
-    const int32_t excl0 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl0);
-    const int32_t excl1 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl1);
-    const int32_t excl2 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl2);
+    uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
+    int32_t cur_date = gs ? *reinterpret_cast<const int32_t*>(gs + eu4::OFF_GameState_Date) : 0;
+
+    // Rebuild 16B CompactActive SoA once per monthly tick (or if array bounds / owner dirty flag changed)
+    if (cur_date != g_n5_compact_date || active_beg != g_n5_compact_beg ||
+        active_end != g_n5_compact_end || g_relig_dirty.load(std::memory_order_relaxed)) {
+        const int32_t excl0 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl0);
+        const int32_t excl1 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl1);
+        const int32_t excl2 = *reinterpret_cast<const int32_t*>(g_eu4_base + eu4::RVA_g_TagExcl2);
+
+        g_n5_compact.clear();
+        size_t total = static_cast<size_t>(active_end - active_beg);
+        if (g_n5_compact.capacity() < total) g_n5_compact.reserve(total);
+
+        for (const uintptr_t* it = active_beg; it < active_end; ++it) {
+            uintptr_t other = *it;
+            if (!other) continue;
+            uint64_t otag = *reinterpret_cast<const uint64_t*>(other + 0x20);
+            if (((otag >> 56) & 0xFF) == 0) continue;
+            uint8_t otype = static_cast<uint8_t>((otag >> 48) & 0xFF);
+            if (otype == 7) continue;
+            int32_t ocid = static_cast<int32_t>(static_cast<int16_t>(otag >> 32));
+            if (ocid == excl0 || ocid == excl1 || ocid == excl2) continue;
+
+            uint32_t fl = (*reinterpret_cast<const int32_t*>(other + 0x1344) == 0) ? 1u : 0u;
+            const uint32_t* bits = nullptr;
+            uintptr_t ocap = *reinterpret_cast<const uintptr_t*>(other + 0x14B0);
+            if (ocap && ((*reinterpret_cast<const uint8_t*>(ocap + 0x959)) & 0x10) != 0) {
+                fl |= 2u;
+                bits = *reinterpret_cast<const uint32_t* const*>(ocap + 0x5E0);
+            }
+            g_n5_compact.push_back({ocid, fl, bits});
+        }
+        g_n5_compact_date = cur_date;
+        g_n5_compact_beg  = active_beg;
+        g_n5_compact_end  = active_end;
+    }
 
     const uintptr_t rel_base = *reinterpret_cast<const uintptr_t*>(self_c + 0x1510);
     const uintptr_t r8_exp   = self_c + 0x14F8;
@@ -2023,15 +2068,12 @@ void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, co
     uint32_t my_ep_a = g_n5_cur_epoch_a;
     uint32_t my_ep_b = g_n5_cur_epoch_b;
 
-    for (const uintptr_t* it = active_beg; it < active_end; ++it) {
-        uintptr_t other = *it;
-        if (!other) continue;
-        uint64_t otag = *reinterpret_cast<const uint64_t*>(other + 0x20);
-        if (((otag >> 56) & 0xFF) == 0) continue;
-        uint8_t otype = static_cast<uint8_t>((otag >> 48) & 0xFF);
-        if (otype == 7) continue;
-        int32_t ocid = static_cast<int32_t>(static_cast<int16_t>(otag >> 32));
-        if (ocid == excl0 || ocid == excl1 || ocid == excl2) continue;
+    const size_t n_comp = g_n5_compact.size();
+    const N5CompactEntry* comp = g_n5_compact.data();
+
+    for (size_t idx = 0; idx < n_comp; ++idx) {
+        const N5CompactEntry& ce = comp[idx];
+        const int32_t ocid = ce.ocid;
         if (ocid == self_cid) continue;
 
         uintptr_t rel = rel_base ? (rel_base + static_cast<int64_t>(ocid) * 72LL) : 0;
@@ -2042,7 +2084,7 @@ void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, co
                               (*reinterpret_cast<const int16_t*>(rel + 0x14) == ocid);
         const bool has_a = !r8_match || (g_n5_epoch_a[ocid] == my_ep_a);
         const bool has_b = !r8_match || (g_n5_epoch_b[ocid] == my_ep_b);
-        const bool other_dead = (*reinterpret_cast<const int32_t*>(other + 0x1344) == 0);
+        const bool other_dead = (ce.flags & 1u) != 0;
 
         // Fast-skip #1: dead target absent from both r8+0x98 and r8+0x338 is a no-op on both branches.
         if (other_dead && !has_a && !has_b) {
@@ -2051,10 +2093,8 @@ void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, co
                 continue;
             }
             bool undisc_v = false;
-            uintptr_t ocap_v = *reinterpret_cast<const uintptr_t*>(other + 0x14B0);
-            if (check_disc && ocap_v && ((*reinterpret_cast<const uint8_t*>(ocap_v + 0x959)) & 0x10) != 0) {
-                const uint32_t* bits = *reinterpret_cast<const uint32_t* const*>(ocap_v + 0x5E0);
-                if (!bits || (bits[disc_word] & disc_mask) == 0) undisc_v = true;
+            if (check_disc && (ce.flags & 2u) != 0) {
+                if (!ce.disc_bits || (ce.disc_bits[disc_word] & disc_mask) == 0) undisc_v = true;
             }
             uint8_t snap[72];
             memcpy(snap, reinterpret_cast<const void*>(rel), 72);
@@ -2080,10 +2120,8 @@ void __fastcall RelLoop1FastCb(uintptr_t self_c, const uintptr_t* active_beg, co
         }
 
         bool undisc = false;
-        uintptr_t ocap = *reinterpret_cast<const uintptr_t*>(other + 0x14B0);
-        if (check_disc && ocap && ((*reinterpret_cast<const uint8_t*>(ocap + 0x959)) & 0x10) != 0) {
-            const uint32_t* bits = *reinterpret_cast<const uint32_t* const*>(ocap + 0x5E0);
-            if (!bits || (bits[disc_word] & disc_mask) == 0) undisc = true;
+        if (check_disc && (ce.flags & 2u) != 0) {
+            if (!ce.disc_bits || (ce.disc_bits[disc_word] & disc_mask) == 0) undisc = true;
         }
 
         if (undisc) {
@@ -2218,7 +2256,7 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
     bool dirty_hooks_ok = true;
 
     if (need_dirty_hooks) {
-        // Hook verified runtime owner/religion + core/claim mutators.
+        // Hook ALL verified runtime owner/religion (including ProvSetReligion2/3!) + core/claim mutators.
         bool dpre = perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner.rva,
                                              eu4::kHookProvSetOwner.prologue, eu4::kHookProvSetOwner.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetOwner2.rva,
@@ -2227,6 +2265,10 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                                              eu4::kHookProvSetOwner3.prologue, eu4::kHookProvSetOwner3.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetReligion.rva,
                                              eu4::kHookProvSetReligion.prologue, eu4::kHookProvSetReligion.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetReligion2.rva,
+                                             eu4::kHookProvSetReligion2.prologue, eu4::kHookProvSetReligion2.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookProvSetReligion3.rva,
+                                             eu4::kHookProvSetReligion3.prologue, eu4::kHookProvSetReligion3.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvAddCore.rva,
                                              eu4::kHookProvAddCore.prologue, eu4::kHookProvAddCore.len) &&
                     perf_hook::CheckPrologue(eu4_base + eu4::kHookProvRemCore.rva,
@@ -2242,6 +2284,8 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner2) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner3) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion2) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion3) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddCore, &g_cc_dirty) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemCore, &g_cc_dirty) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvXferClaim, &g_cc_dirty) &&
@@ -2469,6 +2513,7 @@ void InvalidateStaticMap() {
     g_harm_world_overflow = false;
     g_num_relig_groups = 0;
     g_relig_overflow = false;
+    g_n5_compact_date = static_cast<int32_t>(0x80000000u);
     g_relig_dirty.store(true, std::memory_order_release);
     g_cc_dirty.store(true, std::memory_order_release);
 }

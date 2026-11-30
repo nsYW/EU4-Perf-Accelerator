@@ -4,6 +4,7 @@
 #include "profiler.h"
 #include "eu4_rvas.h"
 #include "hook_util.h"
+#include "async_log.h"
 #include <cstdio>
 #include <cstring>
 
@@ -118,14 +119,7 @@ Fn4 g_orig_country_calc_mod = nullptr;
 Fn4 g_orig_add_temp_mod_eff = nullptr;
 
 void LogLine(const char* path, const char* line) {
-    if (!path || !path[0]) return;
-    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-    WriteFile(h, "\r\n", 2, &w, nullptr);
-    CloseHandle(h);
+    eu4_log::AppendLinePath(path, line);
 }
 
 void WriteSummaryFile() {
@@ -191,22 +185,16 @@ bool SafeReadCurrentDate(uintptr_t gs_ptr, eu4::DecodedDate& out) {
     }
 }
 
-void CalibrateTsc() {
-    LARGE_INTEGER freq{}, q0{}, q1{};
-    QueryPerformanceFrequency(&freq);
-    g_qpc_to_ms = 1000.0 / static_cast<double>(freq.QuadPart);
+bool g_tsc_calibrated = false;
 
-    QueryPerformanceCounter(&q0);
-    uint64_t t0 = __rdtsc();
-    Sleep(25);
-    uint64_t t1 = __rdtsc();
-    QueryPerformanceCounter(&q1);
-    double elapsed_ms = static_cast<double>(q1.QuadPart - q0.QuadPart) * g_qpc_to_ms;
-    if (t1 > t0 && elapsed_ms > 1.0) {
-        g_tsc_to_ms = elapsed_ms / static_cast<double>(t1 - t0);
-    } else {
-        g_tsc_to_ms = 1.0 / 3000000.0;
-    }
+void CalibrateTsc() {
+    // Loader-lock safe: never Sleep() inside DllMain!
+    // Use nominal 3.0 GHz initial estimate; auto-calibrate on first DailyUpdate using QPC/RDTSC ratio.
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    g_qpc_to_ms = freq.QuadPart ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    g_tsc_to_ms = 1.0 / 3000000.0;
+    g_tsc_calibrated = false;
 }
 
 template <int B, Fn4* OrigPtr>
@@ -243,6 +231,7 @@ uint64_t __fastcall HookVar(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) 
 }
 
 uint64_t __fastcall HookDailyUpdate(uint64_t gs, uint64_t a2, uint64_t a3, uint64_t a4) {
+    eu4_log::StartBackgroundDrainThread();
     memset(&g_day, 0, sizeof(g_day));
     t_var_depth = 0;
     g_in_daily_update = true;
@@ -259,9 +248,14 @@ uint64_t __fastcall HookDailyUpdate(uint64_t gs, uint64_t a2, uint64_t a3, uint6
 
     double day_ms = static_cast<double>(q1.QuadPart - q0.QuadPart) * g_qpc_to_ms;
 
-    if (day_ms >= 20.0 && tsc1 > tsc0) {
-        double instant = day_ms / static_cast<double>(tsc1 - tsc0);
-        g_tsc_to_ms = g_tsc_to_ms * 0.7 + instant * 0.3;
+    if (tsc1 > tsc0) {
+        if (!g_tsc_calibrated && day_ms >= 2.0) {
+            g_tsc_to_ms = day_ms / static_cast<double>(tsc1 - tsc0);
+            g_tsc_calibrated = true;
+        } else if (day_ms >= 20.0) {
+            double instant = day_ms / static_cast<double>(tsc1 - tsc0);
+            g_tsc_to_ms = g_tsc_to_ms * 0.7 + instant * 0.3;
+        }
     }
 
     eu4::DecodedDate dt{0, 0, 0};
