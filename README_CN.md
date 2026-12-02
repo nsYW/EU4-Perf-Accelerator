@@ -73,23 +73,15 @@ v3.0 默认启用 `profile = auto`（实现见 [`src/core/mod_detect.cpp`](src/c
 
 每项优化均遵循 **Paradox Bug → 修复方式** 的严格等价重构原则，保证 100% 比特精确。
 
-### `v2.0 → v3.0.0` 全部新功能一句话总览（Paradox 局限 → 修复方案）
+### `v2.0 → v3.0.0` 核心新增特性
 
-| 新功能模块 | Paradox 引擎局限 → `v3.0.0` 修复方案 |
-|---|---|
-| **通用动态特征引擎 & 双平台适配** | **局限**：Steam `1.37.5.0` 与 GOG `1.37.5.2` 因编译重排导致函数地址与结构偏移大面积漂移，硬编码偏移跨平台即失效 → **修复**：通过 CTFI 反射 + `.pdata` 锚点 + 调用图反查与 `X64LenDecoder` 自动解析全部 `687` 个符号与 `11` 处 `CInGameIdler` 偏移（冷扫 `~30ms` / 缓存 `~0.2ms`），并按能力位安全降级。 |
-| **主线程小核亲和力缺陷修复** | **局限**：`CApplication::Run` 硬编码 `SetThreadAffinityMask(1 << (M/2))`，在现代 Intel 大小核与 AMD X3D 双 CCD CPU 上常将主模拟线程锁死在单颗低频小核（E-Core） → **修复**：NOP 解除该单核锁，按硬件拓扑将主线程与工作池定向绑定至高性能大核 / X3D 缓存 CCD 并关闭 Windows EcoQoS 节能降频。 |
-| **确定性无锁 P-Core `ParallelFor`** | **局限**：内置 TBB `ParallelFor` 每次细粒度并行任务都频繁堆分配并触发内核调度/伪共享，同步开销吞噬多核收益 → **修复**：用零堆分配、确定性动态分块、基于 `WaitOnAddress` 的无锁 P-Core/X3D 线程池完整替换 `ParallelFor` 与等待点，并将脚本池升级为 LPT 工作窃取（`1.25 亿+` 迭代零回退）。 |
-| **5 速前台自适应渲染与四大 HUD 解耦** | **局限**：5 速推演时引擎每过 1 天都强行全量重绘 D3D9 3D 地图并刷新顶部栏/警报栏/神罗条/Outliner，浪费近半主线程时间 → **修复**：默认开启 ~15 FPS 自适应渲染与四大 HUD 跳过（实测跳帧 `46%–61%`），配键鼠 `0ms` 瞬时唤醒、D3D9/铁人存档/弹窗/大厅/控制台 6 重守卫及 D3D9 状态去重。 |
-| **8 线程并行压缩存档与极速读档** | **局限**：原版压缩存读档仅用老旧单线程 `zlib L6`（`~145 MB/s`），大型 Mod 存一次档就要卡死 `1.6s+` → **修复**：用 8 线程并行 `zlib-ng v2.2.4` 接管 Deflate（`850–1,392 MB/s`，快 **`5.9×–9.6×`**）与 `libdeflate v1.23` 接管 Inflate（`600–898 MB/s`），100% CRC32 兼容原版与铁人存档。 |
-| **日结并行与省份热路径重构** | **局限**：`DailyTbb1`、`DailyProvTbb1/2` 与 `ProvCalc36` 每日反复重算未变省份的发展度/叛乱度/贸易权重/奇观修正并做无效字符串扩容与堆分配 → **修复**：构建 `Prov_GetDev/Unrest/TradePower` 指纹缓存、`ProvCalc36`（`S12/S15/S21/S22`）32 槽顺序锁缓存、修复 `CopyStaticModAssign` 扩容缺陷，并对日结并行循环实施零分配上下文延迟与保序省份 MTTH K-SWI。 |
-| **月结 $O(N^2)$ 死国修复与 `N6/N7` 快跳** | **局限**：`MonthlySub (0x75DD80)` 等月结循环每次过月对全局含大量灭亡国家（如风云 3,500+ 死国）执行 $O(N^2)$ 冗余全扫 → **修复**：根除 `0x75DD80` 的 $O(N^2)$ 死国扫描，叠加 `N6/N7` 空循环快跳与 `RefreshKnowledge` 增量宗教/核心宣称索引，全版本每月 1 日过月耗时直降 `28%–66%`。 |
-| **多维 K-SWI 位图倒排索引（13D/20D/24D）** | **局限**：引擎每天/每月逐条暴力求值数百个雇佣兵团、触发修正、阶层特权（`UpdateEstates`）、政体名称、灾难与 MTTH 事件 → **修复**：构建 Z3 形式化证明零假阴性的 AVX2 256-bit 多维 K-SWI 位图索引 + `UpdateEstates` 通用零分配快路径，单指令批量剪枝 `90%+` 不可能触发条目。 |
-| **Clausewitz Semi-Join 下推 & `O(1)` Switch** | **局限**：脚本嵌套 `any_owned_province / every_country` 与多分支 `trigger_switch` 只能做全表线性扫与逐分支虚函数试错 → **修复**：自动将外层静态谓词以关系代数 Semi-Join 下推至位图索引，并将 17 类 `TriggerSwitch` 转为原生 `O(1)` 哈希/数组分发（命中率 `97.42%`）。 |
-| **SimCache 9 大无锁缓存 + 120 槽 CalcMod** | **局限**：`GetRelativeStrength`、`HasMilitaryAccess`、`FortLevel`、`Winter`、`UpdateBorderDist`、`ProvCalcMod` 与 `CalcMod_Pass2` 单日重复算几十上百次且狂建临时 `CModifier` → **修复**：构建 9 大带嵌套安全版本号的无锁缓存、原地复用 `CModifier`（`ProvCalcMod` 快 **5.44×**），并以 120 槽统一调度器内联批处理十大热点槽位。 |
-| **外交 AI 引擎（`AI_ForeignMinister`）加速** | **局限**：AI 外交部长每天对全局国家对反复重算 `DiploActionCond` 与 `NewDiplo`（`IsVisible`/`IsAllowed`/`AIWillDo`）且重复求值 `ROOT` 不变量 → **修复**：实现外交条件 100% 命中快路径与版本号保护的 `ROOT` 不变量记忆化，单模块削减 `AI_FM` CPU 耗时 **`-29.8%`**。 |
-| **x64 JIT v3.0 整循环与 AVX2 向量化** | **局限**：重度脚本 `while` 循环、定点数算术与 `FixedSqrt` 频繁跨解释器/C++ 边界产生海量分支误预测与查表开销 → **修复**：升级 x64 JIT 支持 Whole-Loop 整循环本地码、KnownNodeAspects 折叠、`FixedSqrt` 快速迭代与运行时派发 AVX2 变量批处理，全程 W^X 双映射与 32 位饱和比特精确。 |
-| **全平台老机子兼容护盾与低内存自适配** | **局限**：无 AVX2 老 CPU、Win7/Proton、`<=8 GB` 内存设备及中文双字节汉化补丁易因指令集/导入表/内存/字节拦截崩溃或乱码 → **修复**：Baseline x64 独立隔离 `CPUID + OS_XSAVE/XGETBV` 派发、零 Win8+ 静态导入、`<=8 GB` 自动低内存限流、词法非 ASCII 字节无条件原子回退。 |
+- **通用动态特征引擎 & 双平台原生支持**：新增 CTFI 反射 + `.pdata` 锚点 + 调用图反查 + `X64LenDecoder` 动态解析引擎（冷扫 `~30ms` / 磁盘缓存 `~0.2ms`），开箱支持 **Steam `1.37.5.0` & GOG `1.37.5.2`** 及按模块优雅降级。
+- **主线程大核亲和力调度与无锁 P-Core `ParallelFor`**：新增大小核 / AMD X3D 拓扑识别与大核绑定（关闭 Windows EcoQoS），并新增零堆分配、确定性动态分块、基于 `WaitOnAddress` 的无锁 `ParallelFor` 线程池与 LPT 脚本并发池。
+- **5 速前台自适应渲染与四大 HUD 零延迟解耦**：新增 5 速 ~15 FPS 自适应渲染节拍与 Alert/TopBar/HRE/Outliner 跳帧（实测跳帧率 `46%–61%`），配键鼠 `0ms` 瞬时唤醒、6 重安全守卫与 0 字节 `.text` D3D9 状态去重。
+- **8 线程并行压缩存读档引擎**：集成多线程 `zlib-ng v2.2.4` 压缩存档（提速 **`5.9×–9.6×`**，最高 `1,392 MB/s`）与 `libdeflate v1.23` 极速读档解压（`600–898 MB/s`），100% CRC32 兼容原版与铁人存档。
+- **多维 K-SWI 位图索引（13D/20D/24D）与 Semi-Join 下推**：新增覆盖雇佣兵、触发修正、阶层特权、政体名称、灾难与省份 MTTH 事件的 AVX2 256-bit 位图倒排索引（Z3 证明零假阴性）、通用 Clausewitz 作用域 Semi-Join 下推与 17 类 `O(1)` `TriggerSwitch` 分发。
+- **SimCache 9 大无锁缓存 + 120 槽 `CalcMod_Pass2` + 日/月热点引擎**：新增 `GetRelativeStrength`/`HasMilitaryAccess`/`ProvDev`/`TradePower`/`ProvCalcMod`（**5.44×**）/`ProvCalc36` 顺序锁缓存、120 槽修正调度器、增量 `RefreshKnowledge` 索引、`MonthlySub` 死国剪枝及 `N6/N7` 快跳。
+- **外交 AI 加速、x64 JIT v3.0 整循环与老机子兼容护盾**：新增 `AI_ForeignMinister` `ROOT` 不变量记忆化（**-29.8%**）、JIT 整循环编译 + `FixedSqrt` + 运行时派发 AVX2 变量内核，以及零 Win8+ 导入、`<=8 GB` 低内存自动保护与非 ASCII 原子回退。
 
 ### `v2.0.0` 既有核心底座
 - **第三方插件兼容护盾（[`src/core/compat_shield.cpp`](src/core/compat_shield.cpp)）**：启动期自动检测第三方插件钩子，`P1` 词法采用 **0 字节 `.text` 纯虚表**挂钩并在遇到非 ASCII 字节时原地原子回退，`P3` VFS 缓存自动跳过字体与运行期动态缓存目录。
