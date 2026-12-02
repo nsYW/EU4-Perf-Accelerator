@@ -1,5 +1,6 @@
 # Build artifacts
 src/build/
+dist/
 *.obj
 *.pdb
 *.ilk
@@ -13,6 +14,8 @@ src/build/
 eu4_perf_accel_summary.txt
 eu4_perf_profile*.txt
 eu4_perf_xray*.txt
+eu4_perf_startup_xray.txt
+eu4_perf_deep_probes.txt
 eu4_perf_mt_custom.txt
 
 # IDE / OS junk
@@ -20,5 +23,7 @@ eu4_perf_mt_custom.txt
 .vscode/
 *.user
 *.suo
+*.cache
+__pycache__/
 Thumbs.db
 .DS_Store
