@@ -5,7 +5,7 @@
 [![在线编译状态](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml)
 [![支持版本](https://img.shields.io/badge/EU4-Steam%201.37.5.0%20%7C%20GOG%201.37.5.2-blue)](#安装与使用)
 [![结果精度](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
-[![开源协议](https://img.shields.io/badge/License-GPLv3-blue)](LICENSE)
+[![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
 面向 **《欧陆风云 4》Steam `1.37.5.0` & GOG `1.37.5.2`（Windows x64 / Steam Proton）** 的原生 C++ 性能优化插件。
 
@@ -211,7 +211,7 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
 ## 说明与协议
 
 - 本项目面向单人游戏性能优化；联机场景请事先征得房主及其他玩家同意。
-- 本项目基于 [GNU General Public License v3.0（GPL-3.0）](LICENSE) 开源，底层引用四个同为 GPL-3.0 的核心引擎 SDK 仓（[`algo_core`](https://github.com/nsYW/algo_core)、[`sig_engine`](https://github.com/nsYW/sig_engine)、[`engine_core`](https://github.com/nsYW/engine_core)、[`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)）；内嵌的第三方开源库均兼容 GPL-3.0 并遵循各自原许可协议：
+- 本仓库 EU4 薄层源码基于 [MIT License](LICENSE) 开源；底层链接的四个核心引擎 SDK 仓（[`algo_core`](https://github.com/nsYW/algo_core)、[`sig_engine`](https://github.com/nsYW/sig_engine)、[`engine_core`](https://github.com/nsYW/engine_core)、[`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)）采用 GPL-3.0（与其静态链接分发的编译产物遵循 GPL-3.0），内嵌的第三方开源库遵循各自原许可协议：
   - [Microsoft mimalloc v2.1.9](src/third_party/mimalloc/LICENSE)（MIT License）
   - [zlib-ng v2.2.4](src/third_party/zlib-ng/LICENSE.md)（zlib License）
   - [libdeflate v1.23](src/third_party/libdeflate/COPYING)（MIT License）

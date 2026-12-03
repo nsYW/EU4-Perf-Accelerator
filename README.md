@@ -5,7 +5,7 @@
 [![Build & Test](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml)
 [![EU4 Version](https://img.shields.io/badge/EU4-Steam%201.37.5.0%20%7C%20GOG%201.37.5.2-blue)](#installation)
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
-[![License](https://img.shields.io/badge/License-GPLv3-blue)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
 A native Windows x64 C++ performance plugin for **Europa Universalis IV Steam `1.37.5.0` & GOG `1.37.5.2` (Windows x64 / Steam Proton)**.
 
@@ -211,7 +211,7 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
 ## Disclaimer & License
 
 - Designed for single-player performance; obtain host and lobby agreement before using in multiplayer.
-- Licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE). Built on our four GPL-3.0 core SDK repositories ([`algo_core`](https://github.com/nsYW/algo_core), [`sig_engine`](https://github.com/nsYW/sig_engine), [`engine_core`](https://github.com/nsYW/engine_core), [`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)) and bundles the following GPL-3.0-compatible third-party libraries:
+- The EU4 thin-layer source code in this repository is licensed under the [MIT License](LICENSE). It links our four GPL-3.0 core SDK repositories ([`algo_core`](https://github.com/nsYW/algo_core), [`sig_engine`](https://github.com/nsYW/sig_engine), [`engine_core`](https://github.com/nsYW/engine_core), [`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)) — compiled binaries linked with them are subject to GPL-3.0 — and bundles the following third-party open-source libraries under their respective licenses:
   - [Microsoft mimalloc v2.1.9](src/third_party/mimalloc/LICENSE) (MIT License)
   - [zlib-ng v2.2.4](src/third_party/zlib-ng/LICENSE.md) (zlib License)
   - [libdeflate v1.23](src/third_party/libdeflate/COPYING) (MIT License)
