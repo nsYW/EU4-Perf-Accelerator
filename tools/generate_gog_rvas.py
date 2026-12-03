@@ -15,8 +15,8 @@ import pefile
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RVAS_H    = os.path.join(REPO_ROOT, "src", "core", "eu4_rvas.h")
-OUT_INL   = os.path.join(REPO_ROOT, "src", "core", "eu4_rvas_gog.inl")
+RVAS_H    = os.path.join(REPO_ROOT, "src", "games", "eu4", "abi", "eu4_rvas.h")
+OUT_INL   = os.path.join(REPO_ROOT, "src", "games", "eu4", "abi", "eu4_rvas_gog.inl")
 
 STEAM_EXE = sys.argv[1] if len(sys.argv) > 1 else r"E:\SteamLibrary\steamapps\common\Europa Universalis IV\eu4.exe"
 GOG_EXE   = sys.argv[2] if len(sys.argv) > 2 else r"C:\Users\Nsyw\.gemini\antigravity\brain\ef93bd12-e2b1-46b6-9456-0b2ef96f9230\scratch\gog_eu4\eu4.exe"
@@ -130,8 +130,9 @@ def find_masked(go_buf, pat, msk, approx_off, window=0x40000):
 
 txt = open(RVAS_H, encoding="utf-8").read()
 rvas   = re.findall(r'(?:constexpr|inline)\s+uintptr_t\s+(RVA_\w+)\s*=\s*(0x[0-9A-Fa-f]+)', txt)
-hooks  = re.findall(r'(?:constexpr|inline)\s+HookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(\d+),\s*(\d+),\s*\{([^}]+)\}', txt)
-vhooks = re.findall(r'(?:constexpr|inline)\s+VTableHookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(0x[0-9A-Fa-f]+)\s*\}', txt)
+hooks  = re.findall(r'(?:constexpr|inline)\s+(?:[\w:]+::)?HookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(\d+),\s*(\d+),\s*\{([^}]+)\}', txt)
+vhooks = re.findall(r'(?:constexpr|inline)\s+(?:[\w:]+::)?VTableHookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(0x[0-9A-Fa-f]+)\s*\}', txt)
+assert len(hooks) >= 135 and len(vhooks) >= 47, f"Unexpected counts: hooks={len(hooks)}, vhooks={len(vhooks)}"
 m_comp = re.search(r'kCompoundEffSlots\[8\]\s*=\s*\{([^}]+)\}', txt)
 comp_slots = [int(x, 16) for x in re.findall(r'0x[0-9A-Fa-f]+', m_comp.group(1))]
 
@@ -418,7 +419,7 @@ for var, name, slot_s, fn_s in vhooks:
     if actual_va != 0x140000000 + g_fn:
         print(f"FATAL VTable mismatch {var}: slot=0x{g_slot:X} actual=0x{actual_va:X} expected=0x{0x140000000+g_fn:X}")
         sys.exit(1)
-print(f"[PASS] Verified 45/45 VTableHookSpec slot->fn pointers on GOG!")
+print(f"[PASS] Verified {len(vhooks)}/{len(vhooks)} VTableHookSpec slot->fn pointers on GOG!")
 
 # Verify 8 kCompoundEffSlots point to mapped CCompoundEffect::Execute (0x5ED800)
 g_comp_exec = text_map[0x5ED800]
@@ -548,6 +549,35 @@ for i, s in enumerate(comp_slots):
     lines.append(f"    kCompoundEffSlots[{i}] = 0x{gs:X};")
 gn_arr = ", ".join(f"0x{b:02X}" for b in g_gn_bytes)
 lines.append(f"    {{ const uint8_t p[] = {{{gn_arr}}}; std::memcpy(kGovNameLoopBytes, p, 5); }}")
+# CInGameIdler struct offsets (verified against GOG 1.37.5.2 (86512) & Steam 1.37.5.0)
+GOG_IDLER_OFFS = [
+    ("OFF_Idler_PopupCount",      0x80),
+    ("OFF_Idler_DialogCount",     0x98),
+    ("OFF_Idler_DeltaTime",       0x308),
+    ("OFF_Idler_App",             0x328),
+    ("OFF_Idler_PopupMgr",        0x408),
+    ("OFF_Idler_PendingAutoSave", 0x578),
+    ("OFF_Idler_PendingSaveSync", 0x579),
+    ("OFF_Idler_GfxContext",      0x11B0),
+    ("OFF_Idler_LobbyChat",       0x12D0),
+    ("OFF_Idler_MenuConsole",     0x12E0),
+    ("OFF_Idler_ShownEventsBeg",  0x19E8),
+]
+STEAM_IDLER_OFFS = [
+    ("OFF_Idler_PopupCount",      0x88),
+    ("OFF_Idler_DialogCount",     0xA0),
+    ("OFF_Idler_DeltaTime",       0x310),
+    ("OFF_Idler_App",             0x330),
+    ("OFF_Idler_PopupMgr",        0x418),
+    ("OFF_Idler_PendingAutoSave", 0x588),
+    ("OFF_Idler_PendingSaveSync", 0x589),
+    ("OFF_Idler_GfxContext",      0x11C0),
+    ("OFF_Idler_LobbyChat",       0x12E0),
+    ("OFF_Idler_MenuConsole",     0x12F0),
+    ("OFF_Idler_ShownEventsBeg",  0x19F8),
+]
+for nm, ov in GOG_IDLER_OFFS:
+    lines.append(f"    {nm} = 0x{ov:X};")
 lines.append("}")
 lines.append("")
 lines.append("inline void ApplySteam13750Rvas() {")
@@ -575,6 +605,8 @@ for i, s in enumerate(comp_slots):
     lines.append(f"    kCompoundEffSlots[{i}] = 0x{s:X};")
 s_gn_arr = ", ".join(f"0x{b:02X}" for b in s_gn_bytes)
 lines.append(f"    {{ const uint8_t p[] = {{{s_gn_arr}}}; std::memcpy(kGovNameLoopBytes, p, 5); }}")
+for nm, ov in STEAM_IDLER_OFFS:
+    lines.append(f"    {nm} = 0x{ov:X};")
 lines.append("}")
 lines.append("")
 

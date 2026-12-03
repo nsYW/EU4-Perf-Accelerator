@@ -1,9 +1,0 @@
-#pragma once
-
-#define EU4_PERF_VERSION_MAJOR 3
-#define EU4_PERF_VERSION_MINOR 0
-#define EU4_PERF_VERSION_PATCH 0
-
-#define EU4_PERF_VERSION_STR   "3.0.0"
-#define EU4_PERF_VERSION_TAG   "v3.0.0"
-#define EU4_PERF_LOG_PREFIX    "[v3.0.0]"

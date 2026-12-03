@@ -1,38 +1,38 @@
-# EU4 性能加速插件 `v3.0.0`（Steam `1.37.5.0` / GOG `1.37.5.2` x64）
+# EU4 性能加速插件 `v3.1.0`（Steam `1.37.5.0` / GOG `1.37.5.2` x64）
 
 [English](README.md) | **简体中文**
 
 [![在线编译状态](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml)
 [![支持版本](https://img.shields.io/badge/EU4-Steam%201.37.5.0%20%7C%20GOG%201.37.5.2-blue)](#安装与使用)
 [![结果精度](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
-[![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
+[![开源协议](https://img.shields.io/badge/License-GPLv3-blue)](LICENSE)
 
 面向 **《欧陆风云 4》Steam `1.37.5.0` & GOG `1.37.5.2`（Windows x64 / Steam Proton）** 的原生 C++ 性能优化插件。
 
-本项目针对 Clausewitz 引擎及重度脚本 Mod（如 **MEIOU & Taxes 3.0**、**安本纳尔 / Anbennar**、**风云世纪两千年 / Fengyun 2000**、**伏尔泰的噩梦 / Voltaire's Nightmare** 等）中的核心算法、线程调度、渲染耦合、I/O 与内存分配瓶颈进行底层重写，遵循以下约束：
+本项目针对 Clausewitz 引擎及重度脚本 Mod（如 **MEIOU & Taxes 3.0**、**安本纳尔 / Anbennar**、**风云世纪两千年 / Fengyun 2000**、**伏尔泰的噩梦 / Voltaire's Nightmare** 与 **原版**）中的核心算法、线程调度、脚本解释器、渲染耦合、I/O、内存分配与联机传档瓶颈进行底层重写，并严守以下约束：
 - 不修改任何游戏本体或 Mod 的 `.txt` 脚本文件；
 - 不跳过游戏日计算、不削减 AI 逻辑、不改动存档格式与联机校验码；
-- 保持 100% 确定性计算顺序，实机超过 **11 亿次** 影子比对与双存档审计均为 **0 偏差**。
+- 保持 100% 确定性计算顺序，实机超过 **11 亿次**影子比对，并在 **M&T 3.0（1,115 万省变量）** 与 **安本纳尔（7,038 省）** 完整双存档一致性审计中均为 **0 系统性偏差**。
 
 ---
 
-## 实测性能对比（`v3.0.0`）
+## 实测性能对比（`v3.1.0`）
 
-以下测试均在同一硬件环境、游戏 5 速无干预观战条件下录制，在 `CGameState::DailyUpdate` 入口通过 `QueryPerformanceCounter` 逐日采集纯原版无加速与 `v3.0.0` 加速版耗时（并辅以实测 5 速前台自适应渲染解耦 `fgSkip = 46%–61%` 带来的额外墙钟流畅度提升）：
+以下测试均在同一硬件环境、游戏 5 速无干预观战条件下录制，在 `CGameState::DailyUpdate` 入口通过 `QueryPerformanceCounter` 逐日采集纯原版无加速与 `v3.1.0` 加速版耗时（并辅以实测 5 速前台自适应渲染解耦 `fgSkip = 46%–61%` 带来的额外墙钟流畅度提升）：
 
-| 版本 / Mod | 自动匹配模式 | 10 年总耗时 | 整体提速 | 每月 1 日过月削峰 | 关键节点表现 |
-|---|---|---:|---:|---:|---|
-| **M&T 3.0 (MEIOU & Taxes)** | `mt30` | `577.4s → 249.7s` | **2.31×**（`-56.7%`） | `1,334 → 456 ms`（**2.92×**） | **1 月 2 日均值**：`17.15s → 2.13s`（**8.04×**）<br>**2 月 1 日峰值**：`20.0s → 2.2s`（**8.9×**）<br>**压缩存档**：`234→65 MB` 仅 **`272 ms`**（**5.9×**） |
-| **安本纳尔 (Anbennar)** | `universal` | `320.4s → 249.8s` | **1.28×**（`-22.0%`） | `628 → 422 ms`（**1.49×**） | **冷启动**：`78.7s → 38.1s`（**2.1×**）<br>**压缩存读档**：`104→11 MB` 压缩 **`78 ms`**（**9.1×**，1,324 MB/s） |
-| **EU4 原版 (Vanilla 1.37.5)** | `universal` | `154.1s → 123.4s` | **1.25×**（`-19.9%`） | `312 → 221 ms`（**1.41×**） | **压缩存档**：`40→5 MB` 仅 **`29 ms`**（**9.6×**，1,392 MB/s） |
-| **风云世纪两千年 (v18)** | `universal` | `362.4s → 294.5s` | **1.23×**（`-18.7%`） | `1,396 → 863 ms`（**1.62×**） | 根治 3,500+ 灭亡标签月结 $O(N^2)$ 卡顿；**压缩存档** `187→38 MB` 仅 **`220 ms`**（**5.9×**） |
-| **伏尔泰的噩梦 (Voltaire)** | `universal` | `307.3s → 262.5s` | **1.17×**（`-14.6%`） | `639 → 461 ms`（**1.39×**） | 超多神罗标签阶层/修正/并行池全面降耗；**压缩存档** **`86 ms`**（**8.8×**） |
+| 版本 / Mod | 10 年总耗时 | 整体提速 | 每月 1 日过月削峰 | 关键节点表现 |
+|---|---:|---:|---:|---|
+| **M&T 3.0 (MEIOU & Taxes)** | `577.4s → 209.3s` | **2.76×**（`-63.8%`） | `1,334 → 377 ms`（**3.54×**） | **1 月 2 日均值**：`17.15s → 1.91s`（**8.98×**）<br>**2 月 1 日峰值**：`20.0s → 2.0s`（**10.1×**）<br>**压缩存档**：`234→65 MB` 仅 **`272 ms`**（**5.9×**） |
+| **安本纳尔 (Anbennar)** | `320.4s → 203.8s` | **1.57×**（`-36.4%`） | `628 → 338 ms`（**1.86×**） | **冷启动**：`78.7s → 38.1s`（**2.1×**）<br>**L1 Flag 位图**：`6.12 亿`次查询 `99.99%` 命中<br>**压缩存档**：`104→11 MB` 仅 **`78 ms`**（**9.1×**，1,324 MB/s） |
+| **风云世纪两千年 (v18)** | `362.4s → 240.9s` | **1.50×**（`-33.5%`） | `1,396 → 695 ms`（**2.01×**） | 根治 3,500+ 灭亡标签月结 $O(N^2)$ 卡顿；**压缩存档** `187→38 MB` 仅 **`220 ms`**（**5.9×**） |
+| **EU4 原版 (1.37.5)** | `154.1s → 105.4s` | **1.46×**（`-31.6%`） | `312 → 184 ms`（**1.69×**） | **日均耗时**：`41.6 → 28.4 ms/天`<br>**压缩存档**：`40→5 MB` 仅 **`29 ms`**（**9.6×**，1,392 MB/s） |
+| **伏尔泰的噩梦 (Voltaire)** | `307.3s → 214.1s` | **1.44×**（`-30.3%`） | `639 → 369 ms`（**1.73×**） | 超多神罗标签阶层/修正/并行池全面提速；**压缩存档** **`86 ms`**（**8.8×**） |
 
 <details>
-<summary>测试口径与校准说明</summary>
+<summary>测试口径说明</summary>
 
-- 所有 5 个版本的 10 年纯原版基线（各 `3,660–3,819` 天）与 `v3.0` 10 年对照曲线均在同机完整录制；
-- 在集成最终 `v3.0.0` 四大架构升级（通用动态特征引擎、主线程大核解锁 + 无锁 P-Core `ParallelFor`、5 速前台自适应渲染解耦、11 项日/月热点修复）后，在 **M&T 3.0（同区间 771 天：`128.58s → 55.28s`，`2.326×`，2 月 1 日 `6.59×`，真实墙钟 `148s → 72s` = `2.06×`）** 与 **安本纳尔（同区间 739 天：`59.55s → 46.44s`，`1.282×`，`fgSkip = 453/739`）** 上完成了双端同档复测，并按这两组实测加成比例保守校准了全部 5 个 Mod 的 10 年曲线。
+- 全部 5 个版本的 10 年纯原版基线（各 `3,660–3,819` 天）与 `v3.1.0` 加速对照均在同机 5 速无干预观战下采集（`EU4 1.37.5.0`，零游戏/Mod 文件修改，零崩溃）；
+- 每日模拟耗时由 `CGameState::DailyUpdate` 入口 `QueryPerformanceCounter` 精确记录，并辅以 5 速前台自适应渲染与 HUD 解耦带来的额外墙钟流畅度提升。
 
 </details>
 
@@ -54,100 +54,107 @@
 
 ---
 
-## 自动环境识别（`profile = auto`）
+## 全部核心优化清单（`v3.1.0`）
 
-不同类型 Mod 的性能瓶颈分布差异明显：M&T 3.0 的主要耗时来自海量 Paradox 脚本变量运算、省份遍历循环与修正重算；而原版 EU4、安本纳尔与伏尔泰的噩梦超过 90% 的 CPU 时间消耗在原生 C++ 引擎内部，如果在这类 Mod 上启用脚本变量与触发器钩子，拦截开销反而会抵消收益。
+每项优化均针对实测反汇编确认的 Clausewitz 引擎瓶颈，严格保证 **100% 比特精确**。
 
-v3.0 默认启用 `profile = auto`（实现见 [`src/core/mod_detect.cpp`](src/core/mod_detect.cpp)），在插件初始化阶段（安装任何钩子之前，耗时 `< 2 ms`）自动判断当前播放集：
+### 一、原生 C++ 模拟与引擎热点（全版本通用）
+1. **`CModifier::Add` 与 `CModifier::GetValue`（静态稠密 + 动态稀疏尾）**
+   - **Paradox 局限**：修正累加与查询对 646 个静态槽位及阶层/派系动态尾巴（`id >= 0x287`）采用标量循环与间接查找，年调用达数千万至数亿次。
+   - **改进**：改为零调用内联稠密直写 + AVX2 稀疏尾处理（`0%` 回退），彻底消灭月结修正第一大热点。
+2. **贸易节点下游可达性（`IsTradeNodeDownstream`）**
+   - **Paradox 局限**：遍历静态贸易节点有向图时使用无 `visited` 标记的无记忆递归 DFS，遇到汇流节点产生 $2^k$ 指数级重复搜索。
+   - **改进**：每局开局一次性预计算 ~1 KB 静态可达性位矩阵，将全部查询压为 `O(1)` 单条位测试（10 年 `16.89s → ~0.01s`）。
+3. **国家视野更新（`CCountry::RefreshKnowledge`，每月 2 日尖峰）**
+   - **Paradox 局限**：对每对国家重复扫描对方全部省份（`O(N²·P)`）并线性遍历 12 张外交列表，年执行约 5,000 万次无交互国家对检查。
+   - **改进**：基于静态反向邻接与省份真值核心/宣称 CSR 图以 `O(P_own)` 预计算 4 个省衍生位，并通过外层 Bit-7 快路径直接跳过 `97%+` 无关国家对。
+4. **月度外交双轮矩阵与灭亡国家剪枝（`Monthly_2F36C0`、`CtryPrune`、`TrustSkip`）**
+   - **Paradox 局限**：月度国家结算两次扫遍全图 `N × N` 外交矩阵，且对已灭亡或互相未探索的国家仍反复遍历过期修正与信任衰减。
+   - **改进**：在两轮循环嵌入紧凑汇编快跳并引入顺序锁活跃期剪枝（跳过率 `99.5%–100%`），根治数千灭亡标签引发的 $O(N^2)$ 过月卡顿。
+5. **宗教宽容度零拷贝（`GetToleranceOfReligion`）与政改属性 256-bit 预筛（`GovHasReformAttr`）**
+   - **Paradox 局限**：查询宽容度时每次都值拷贝 208 字节 `CModifier` 并触发 `shared_ptr` 原子锁风暴，政改属性检查则对每个政改反复哈希查询两张 `std::unordered_set`。
+   - **改进**：改为直接透传省份修正指针实现零拷贝求值，并用缓存的 256-bit 属性位图预筛政改集合（快路径命中 `92%–97%`）。
+6. **120 槽 `CalcMod_Pass2` 调度器与国家修正冗余重建守卫**
+   - **Paradox 局限**：`CountryCalcMod` 与 `Pass2` 相隔仅 50 条指令便对同一个 28 KB 国家修正对象连续析构重建两遍（灭亡国每月也白重建），省份 36 槽修正分支开销高昂。
+   - **改进**：以 3 字段精准守卫跳过冗余重建，并用 120 槽内联调度器搭配顺序锁环缓存加速省份修正重算（`ProvCalcMod` 提速 **`5.44×`**）。
+7. **无锁 `SimCache` 十一联缓存体系**
+   - **Paradox 局限**：每日与 AI 逻辑在同一状态期内数千万次重复计算发展度、叛乱度、贸易力量、要塞等级、冬季、边境距离、军通、相对实力、阶层平衡、渴望省份好感与联邦归属。
+   - **改进**：以世代戳顺序锁环与作用域分桶对这 11 类纯查询做无锁记忆化并挂接精确写屏障失效（命中率 `82%–100%`，`0` 偏差）。
+8. **AI 省份打分、外交 AI 记忆化与高频无栈帧叶子快路径**
+   - **Paradox 局限**：`CalcProvinceValue` 对全图 ~7,000 格（`99.9%` 返回 0）盲目派发 TBB 并内嵌 `O(P²)` 和谐宗教扫描，`AI_ForeignMinister` 对每个目标重复求值 `ROOT` 不变量，5 个高频外交/阶层函数在空列表前先建完整栈帧。
+   - **改进**：前置过滤陆地/归属/探索省并改为 `O(1)` 和谐查表（削减 `94.8%` 调用），记忆化 `ROOT` 不变量条件（`-29.8%`），并为 5 个高频空目标入口部署无栈帧纯叶子快路径。
+9. **Clausewitz `MT19937` 随机数内联快路径**
+   - **Paradox 局限**：每次掷骰子都要跨函数调用并间接访存 624 字状态数组，即便 `99.84%` 的调用只做 6 条位运算。
+   - **改进**：将 623/624 常规步的比特精确位运算直接零调用内联，仅在 `0.16%` 的状态翻转步桥接 8 路 AVX2 核。
 
-1. 定位 EU4 用户目录（优先读取游戏目录下的 `userdir.txt`，否则使用系统文档目录），合并解析启动器写入的 `dlc_load.json` 与命令行 `-mod=` 参数。
-2. 对每个已启用的 `.mod` 描述文件，通过 `FindFirstFileW` 仅扫描目录元数据（不读取脚本正文），统计 `<mod>\common\scripted_effects\*.txt` 的文件数与总字节数。
-3. 当检测到 **M&T 核心架构**（`SYS-*.txt` 或 `00_MEIOU*` 脚本数量 `>= 10`）或**重度脚本大改 Mod**（`scripted_effects >= 12 MB`；参考规模：M&T 3.0 为 `159` 个文件 / `18.0 MB` 且含 `97` 个 `SYS-*`，安本纳尔为 `6.9 MB` / `0` 个 `SYS-*`，伏尔泰为 `0.8 MB`）时，自动启用完整三层加速（原生 C++ 层 + 脚本 JIT / 索引层 + `mimalloc` 内存池层）。
-4. 其余情况（原版、安本纳尔、伏尔泰的噩梦等）自动切换为纯净原生 + 启动加速模式（`fast_variables = 0`），**0 脚本变量钩子、0 堆分配钩子、0 JIT 开销**，仅挂载 `1` 个词法虚表槽与 `178` 字节 `.text` 已验证原生修复。
+### 二、脚本引擎、x64 JIT、位图索引与修正（重度脚本 Mod）
+10. **字符串驻留 `FlatTable` 变量存储与存读档直通（`FastSaveLoad`）**
+    - **Paradox 局限**：原生 `CVariables` 将海量变量塞进堆分配的 `std::map<std::string, CFixedPoint>` 红黑树，导致脚本运算与 1,200 万变量存读档充满指针跳转与树平衡开销。
+    - **改进**：将 AST 变量名驻留为 `uint16_t` 索引映射至分块 `O(1)` `FlatTable`，配合零堆栈覆盖层与有序流式写出（`1,200 万` 变量存档仅需 `~185–230 ms`）。
+11. **微字节码 IR 与分层原生 x64 JIT 编译器（W^X）**
+    - **Paradox 局限**：深层嵌套的 `if / while / AND / OR / NOT` 脚本 AST 每次执行都产生密集虚函数分发、重复作用域解析与低效软件定点数除/取整。
+    - **改进**：将热点触发器、效果树与整循环降级为扁平 `MicroOp[]` 字节码并编译至双映射 `PAGE_EXECUTE_READ` x64 机器码，集成 Z3 证明的魔数除法、`FixedSqrt` 与零栈帧原生触发器。
+12. **多维 K-SWI 256-bit 位图倒排索引（13D/20D/24D）与 1-Witness 事件短路**
+    - **Paradox 局限**：引擎每天/每月线性遍历数百个雇佣兵团、触发修正、阶层特权、政体名称、灾难与省份 MTTH 事件，其中绝大多数早被当前静态状态否决。
+    - **改进**：用 Z3 证明零假阴性的 AVX2 256-bit 倒排位图索引（`K-SWI`）与 1-Witness 事件短路预筛候选集，在进入脚本 AST 前直接跳过 `85%–99%` 不可能命中的条目。
+13. **L1 稠密 Flag 位图、`GeoSemiJoin` 下推与 `MsvcStringMapMirror` 地理触发器**
+    - **Paradox 局限**：`every_province / any_province` 为了极少数带旗标或特定地区的省份线性扫遍全图 5,650–7,038 省，地理触发器反复查表且会被 `trigger_switch` 原地覆写键名。
+    - **改进**：实时维护 L1 稠密 Flag 位图（命中 `99.99%`）配合 `_BitScanForward64` 跳跃遍历，将静态地理与 `OR` 并集下推为 `GeoSemiJoin` 候选集，并用按字符串内容查表的无锁 `MsvcStringMapMirror` 加速全部 5 张地图库。
+14. **17 类 `O(1)` `TriggerSwitch` 分发与严屏障修正合并**
+    - **Paradox 局限**：大型 `trigger_switch` 逐分支原地覆写并重算同一个触发器对象，而批量脚本增删修正会级联引爆 `RecalcEstateModifiers` 与 `CountryCalcMod` 风暴。
+    - **改进**：将 17 类高频 `trigger_switch` 编译为 `O(1)` 哈希/查表分发，并在严格读写屏障保护下合并冗余修正与阶层重算。
 
-如需手动指定策略，可在 `eu4_perf_accel.ini` 中将 `profile` 设为 `universal`、`mt30` 或 `custom`。
+### 三、多核调度、内存、启动 I/O、压缩、渲染与联机传档
+15. **大核/X3D 亲和力调度与零 QPC 无锁 `DeterministicPool`（`ParallelFor`）**
+    - **Paradox 局限**：Windows 大小核调度器常在 EcoQoS 下把 EU4 主线程锁死在小核上，而 TBB 与高频 QPC 自旋锁浪费大量 CPU 周期。
+    - **改进**：解除 EcoQoS 并将模拟线程绑定至 P-Core / X3D 大核，以零堆分配、纯 pause 短自旋的 `WaitOnAddress` 确定性并行池接管派发（自旋耗时 `-94.4%`，强制确定性 MXCSR）。
+16. **启动期 VFS 目录缓存（`P3`）、线性宏展开（`P4`）与 AVX2 词法/定点数解析（`P1 + P2`）**
+    - **Paradox 局限**：启动期加锁狂发近 `200 万`次 `GetFileAttributesExW` 系统调用，宏展开每参数拷贝整串 5 次（`O(M·L)`），启动与读档均逐字节虚调加锁词法分析与双 `sscanf` 解析。
+    - **改进**：对只读 Mod 目录单次 `FindFirstFileExW` 建缓存（进主菜单自动回收），以单趟 `O(L)` 展开宏，并用 32B/拍 AVX2 词法、Umbra-12B `TokenMap` 与内联定点数解析直扫内存（安本纳尔启动快 `2.22×`）。
+17. **8 线程并行压缩存读档引擎（`zlib-ng` + `libdeflate`）**
+    - **Paradox 局限**：压缩 `.eu4` 存读档采用单线程原版 `zlib`（约 `145 MB/s`），大型 M&T 存档压缩卡顿超 `1.6` 秒。
+    - **改进**：写入改用 8 线程 `zlib-ng v2.2.4`（提速 **`5.9×–9.6×`**，最高 `1,392 MB/s`）、读取改用 `libdeflate v1.23`（`600–898 MB/s`），100% CRC32 兼容原版与铁人存档。
+18. **原版协议兼容的联机传档与热加入加速（`M1–M5`）**
+    - **Paradox 局限**：联机传档采用停等协议（`W=1`），存档超过 `74 MB` 时触发 `1 MB` 分块丢包悬崖，叠加 Steam/Nakama 延迟刷出、$O(N^2)$ Base64 解码与未压缩 `HotJoinData`。
+    - **改进**：引入带背压退避的有界滑动窗口、传输层自适应分块、零 Nagle 立即刷出、`O(N)` Base64 读取，以及原版客户端原生兼容的 PKZIP 2.0 并行热加入压缩（`_bCompressed=1`）。
+19. **5 速前台自适应渲染解耦、四大 HUD 跳帧与 D3D9 状态去重**
+    - **Paradox 局限**：5 速下主线程每个游戏日都在渲染瞬时过渡帧并反复重建 Alert/TopBar/HRE/Outliner 界面与 D3D9 状态，严重拖慢推演速度。
+    - **改进**：空闲 5 速自适应降至 ~15 FPS 且键鼠 `0ms` 瞬时唤醒，在 6 重铁人/联机/设备守卫下跳过 `46%–61%` 过渡 HUD 重建，并以 0 字节 `.text` 影子状态去重 D3D9 调用。
+20. **无锁微软 `mimalloc v2.1.9` 内存池护盾**
+    - **Paradox 局限**：高频脚本、修正与解析器堆分配在 Windows CRT 全局堆锁上产生严重竞争。
+    - **改进**：通过 IAT 将 `eu4.exe` 的 4 个堆入口无锁路由至微软 `mimalloc v2.1.9`，配 `ntdll!Rtl*Heap` 跨 DLL 释放护盾与 `<=8 GB` 低内存自动保护。
+
+### 四、跨平台特征码、钩子安全与老系统兼容
+21. **动态特征码引擎（`SigEngine`）与 Steam / GOG 双平台原生支持**
+    - **Paradox 局限**：硬编码函数偏移在 Steam 与 GOG 不同构建或小版本更新时立刻失效。
+    - **改进**：结合 CTFI 反射、`.pdata` 锚点、调用图反查与磁盘缓存动态解析全部 650+ 符号（冷扫 `~19 ms` / 热缓存 `0.24 ms`），支持 Steam `1.37.5.0` 与 GOG `1.37.5.2` 按子系统优雅降级。
+22. **分级 W^X 钩子、第三方插件兼容护盾与 Win7 纯净架构**
+    - **Paradox 局限**：粗暴内联钩子易与汉化/第三方插件冲突、在非 ASCII 字符处异常，或因误混 AVX2/Win8+ 导入导致老 CPU 与 Win7 闪退。
+    - **改进**：采用 `.rdata` 原子虚表替换 + 挂起线程 5 字节近跳（全程 `PAGE_EXECUTE_READ`），遇非 ASCII 与第三方钩子原子回退，`/arch:AVX2` 严控在 2 个运行时派发 TU，全库零 Win8+ 静态导入。
 
 ---
 
-## 核心技术实现（`v3.0.0`）
+## 自动环境识别（`profile = auto`）
 
-每项优化均遵循 **Paradox Bug → 修复方式** 的严格等价重构原则，保证 100% 比特精确。
-
-### `v2.0 → v3.0.0` 核心新增特性
-
-- **通用动态特征引擎 & 双平台原生支持**：新增 CTFI 反射 + `.pdata` 锚点 + 调用图反查 + `X64LenDecoder` 动态解析引擎（冷扫 `~30ms` / 磁盘缓存 `~0.2ms`），开箱支持 **Steam `1.37.5.0` & GOG `1.37.5.2`** 及按模块优雅降级。
-- **主线程大核亲和力调度与无锁 P-Core `ParallelFor`**：新增大小核 / AMD X3D 拓扑识别与大核绑定（关闭 Windows EcoQoS），并新增零堆分配、确定性动态分块、基于 `WaitOnAddress` 的无锁 `ParallelFor` 线程池与 LPT 脚本并发池。
-- **5 速前台自适应渲染与四大 HUD 零延迟解耦**：新增 5 速 ~15 FPS 自适应渲染节拍与 Alert/TopBar/HRE/Outliner 跳帧（实测跳帧率 `46%–61%`），配键鼠 `0ms` 瞬时唤醒、6 重安全守卫与 0 字节 `.text` D3D9 状态去重。
-- **8 线程并行压缩存读档引擎**：集成多线程 `zlib-ng v2.2.4` 压缩存档（提速 **`5.9×–9.6×`**，最高 `1,392 MB/s`）与 `libdeflate v1.23` 极速读档解压（`600–898 MB/s`），100% CRC32 兼容原版与铁人存档。
-- **多维 K-SWI 位图索引（13D/20D/24D）与 Semi-Join 下推**：新增覆盖雇佣兵、触发修正、阶层特权、政体名称、灾难与省份 MTTH 事件的 AVX2 256-bit 位图倒排索引（Z3 证明零假阴性）、通用 Clausewitz 作用域 Semi-Join 下推与 17 类 `O(1)` `TriggerSwitch` 分发。
-- **SimCache 9 大无锁缓存 + 120 槽 `CalcMod_Pass2` + 日/月热点引擎**：新增 `GetRelativeStrength`/`HasMilitaryAccess`/`ProvDev`/`TradePower`/`ProvCalcMod`（**5.44×**）/`ProvCalc36` 顺序锁缓存、120 槽修正调度器、增量 `RefreshKnowledge` 索引、`MonthlySub` 死国剪枝及 `N6/N7` 快跳。
-- **外交 AI 加速、x64 JIT v3.0 整循环与老机子兼容护盾**：新增 `AI_ForeignMinister` `ROOT` 不变量记忆化（**-29.8%**）、JIT 整循环编译 + `FixedSqrt` + 运行时派发 AVX2 变量内核，以及零 Win8+ 导入、`<=8 GB` 低内存自动保护与非 ASCII 原子回退。
-
-### `v2.0.0` 既有核心底座
-- **第三方插件兼容护盾（[`src/core/compat_shield.cpp`](src/core/compat_shield.cpp)）**：启动期自动检测第三方插件钩子，`P1` 词法采用 **0 字节 `.text` 纯虚表**挂钩并在遇到非 ASCII 字节时原地原子回退，`P3` VFS 缓存自动跳过字体与运行期动态缓存目录。
-- **AVX2 词法内核、Umbra-12B `TokenMap` 与自动回收 VFS 缓存（[`src/native/parser_simd_avx2.cpp`](src/native/parser_simd_avx2.cpp)、[`src/native/parser_accel.cpp`](src/native/parser_accel.cpp)）**：运行期动态派发 32 字节/拍 AVX2 扫描，到达主菜单后自动回收启动期 VFS 目录缓存。
-- **x64 JIT v2.0 + 1-Witness 事件短路（[`src/script/jit_x64.cpp`](src/script/jit_x64.cpp)、[`src/script/var_accel_events.inl`](src/script/var_accel_events.inl)）**：W^X 双映射常驻 `PAGE_EXECUTE_READ` + Granlund-Montgomery 魔数除法/取整/取模 + 冷热分离 + Mini-SSA。
-- **基础设施（[`src/core/async_log.cpp`](src/core/async_log.cpp)、[`src/core/os_tune.cpp`](src/core/os_tune.cpp)、[`src/core/mod_detect.cpp`](src/core/mod_detect.cpp)）**：无锁 SPSC 异步日志、混合架构大核优先与关闭 EcoQoS、支持 ZIP 归档的自动 Mod 探测。
-
-### 一、通用原生 C++ 引擎与启动加速层（[`src/native/rk_accel.cpp`](src/native/rk_accel.cpp)、[`src/native/parser_accel.cpp`](src/native/parser_accel.cpp)）
-对 **EU4 原版及所有 Mod** 生效（`profile = auto` / `universal` / `mt30`）：
-
-- **`P1–P4` — 通用启动加载、读档解析、VFS 缓存与宏展开引擎（`0x1A061D0`、`0x170E700`、`0x170F620`、`0xDB1410`、`0xDB1800`）** *（v1.0.3 新增）*
-  - **Paradox Bug**：启动时 PhysFS 在持全局互斥锁（`0x1A05E60`）与 `virtualfile.cpp` 1 字节自旋锁（`0x1581820`）期间，对 Mod/用户目录/本体搜索路径连发近 **200 万次** `GetFileAttributesExW` 内核系统调用，导致所有加载线程在锁外严重拥堵（安本纳尔累计约 `94` 线程秒）；同时无论**游戏启动**还是**读取存档**，`CTextLexer` 每读 1 字节都要发 3 次虚函数/CRT 调用并触发 CRT 区域锁，`ReadFixedPoint` 双次 `sscanf("%i")`，`metascript.cpp` 宏展开每处理 1 个参数竟做 **5 次整段字符串堆拷贝**（`O(M · L)` 平方复杂度）。
-  - **修复方式**：
-    - **`P3` 启动期只读 VFS 目录缓存（`0x1A061D0`）**：对每个游戏本体/Mod/用户只读资源目录仅发 1 次 `FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH)`（`~598` 次扫描替代 `180 万+` 次系统调用），兼容自定义 `userdir.txt` 与大小写敏感卷（NTFS/Proton），严格屏蔽首次生成缓存（如 `flagfiles`）与可写目录，到达主菜单自动原子卸载；
-    - **`P4` 线性 `O(L)` `metascript.cpp` 宏展开（`0xDB1410`、`0xDB1800`）**：用线程局部复用缓冲单趟线性拼装替代 5 次整串拷贝（安本纳尔单点直省 `~10.4s`）；
-    - **`P1 + P2` 高速 `CTextLexer` + 512K 槽 `O(1)` `TokenMap` + 内联 `ReadFixedPoint`**：**同时加速游戏启动脚本加载与大存档（`gamestate`）读取解析**——直扫 `CMemoryStream` 连续内存，无锁 `O(1)` 哈希查词（兼容 M&T 3.0 `28.7 万+` 动态关键字，带双读撕裂防护与非破坏性重置回退）并内联定点数解析；
-    - **实测启动提速**：安本纳尔 **`78.65s → 35.35s`（`2.22×`，`-55.1%`）**；M&T 3.0 **`63.01s → 54.38s`（`mimalloc` 基础上再提速 `1.16×`，`-13.7%`）**。
-- **`A1` — `CCountry::RefreshKnowledge`（`0x93FE30`，每月 2 日卡顿主因）**
-  - **Paradox Bug**：对每对国家重复扫描对方全部省份（`O(N² · P)`），并在外层对约 5,000 万次/年毫无往来的国家对逐一线性遍历 12 张外交列表与 TLS 日期除法。
-  - **修复方式**：用静态反向邻接 CSR 图、宗教位图和直接源自省份真值表（`+0x490/+0x4C0`，免疫 P 社国家反向宣称表失步）的核心/宣称 CSR 索引以 `O(P_own)` 一次性预计算 4 个标志位，再以 Bit-7 外层快路径直接跳过 `97%+` 无关国家对。
-- **`N1` — `CAIStrategy::CalcProvinceValue`（`0x187AD0 → 0x187C00`）**
-  - **Paradox Bug**：每次都通过 TBB 并行对全图约 7,000 个省份（含海洋、荒地、自持、未探索省，其中 `99.91%` 返回 0）调用 `8.8 KB` 的打分函数，和谐宗教分支还会嵌套全图扫描（`O(P²)`）。
-  - **修复方式**：开局缓存陆地省份，先做国家级全零早退与实时归属/探索/殖民前置过滤（削减 `94.8%` 调用，候选 `< 128` 时单线程直跑免 TBB 调度），并将和谐宗教计数替换为 `O(1)` 查表。
-- **`A2 + N2 + Est71E` — 高频无栈帧叶子快路径（`0xA675B0`、`0xA758C0`、`0xA6BCF0`、`0x35A470`、`0x71E000`）** *（v1.0.3 新增 `Est71E`）*
-  - **Paradox Bug**：5 个年调用超 `1.5 亿`次的外交与阶层辅助函数（含 `CEstate::UpdatePrivileges @ 0x71E000`）先建立栈帧、查 TLS、算哈希或走链表，最后才发现目标为空或未激活。
-  - **修复方式**：部署 15~74 字节无栈帧纯叶子快路径，入口直接判定空/非活跃条件并立刻返回，完整保留所有非易失寄存器。
-- **`N3 + N5` — `Monthly_2F36C0` 月度外交一/二轮空转快跳（`0x2F3F58`、`0x2F40E0`）** *（v1.0.3 新增 `N5`）*
-  - **Paradox Bug**：月度国家结算两次遍历全局 `N × N` 外交关系矩阵，即便国家已灭亡或两国互相未探索且三项全为空操作，仍反复调用底层函数（年省约 `3 亿+`次空调用）。
-  - **修复方式**：在第一轮（`0x2F3F58`，令安本纳尔 `MonthlySub` 再降 **`-17.3%`**）与第二轮（`0x2F40E0`）嵌入紧凑汇编扫描桩，数学上确认为空操作的关系直接跳过。
-- **`N4` — `CountryCalcMod` + `Pass2` 国家修正冗余重建跳过（`0x327F7F`、`0x93D146`）**
-  - **Paradox Bug**：每次重算国家修正时引擎先析构+重建 28 KB 的 `CCountryModifiers`，仅 50 条指令后 `Pass2 (0x93D130)` 又对同一干净对象白白再析构+重建一遍，且灭亡国家每月也在反复重建空对象。
-  - **修复方式**：在两处入口执行 3 字段精准守卫（`m_eState == 0`、`m_pCountry` 匹配且 `CModifier._Myfirst == nullptr`），直接跳过重复重建，同时完整保留开局 `CCountry::Reset` 的旧堆释放语义。
-
-### 二、M&T 3.0 重脚本引擎、x64 JIT、位图索引与内存池层（`mt30` 模式）
-仅在检测到 **M&T 3.0 / 重度脚本大改 Mod** 时自动启用：
-
-- **分级钩子引擎（[`src/core/hook_util.cpp`](src/core/hook_util.cpp)）**
-  - **Paradox Bug**：若用传统内联补丁劫持数十个脚本虚函数，不仅 `.text` 改写面大，还易受指令边界与跨线程竞争影响。
-  - **修复方式**：45+ 个 `CEffect`/`CTrigger` 入口全部通过 `.rdata` 原子虚表替换（`0` 字节 `.text` 修改），仅非虚函数在挂起线程并校验 `RIP` 后写入 5 字节 `E9` 近跳中继（全程 W^X `PAGE_EXECUTE_READ` 隔离）。
-- **字符串驻留、`FlatTable` 变量存储与读存档直通（`FastSaveLoad`：`Read` + `FastSaveWrite`）（[`src/script/var_accel.cpp`](src/script/var_accel.cpp)）** *（v1.0.3 升级）*
-  - **Paradox Bug**：原生 `CVariables` 基于堆分配的 `std::map<std::string, CFixedPoint>` 红黑树，海量变量读写、读档反序列化（`ReadMember`）与存档写出（`WriteMembers`）全部退化为堆指针跳转、红黑树平衡与字符串格式化。
-  - **修复方式**：将 AST 变量名一次性驻留为 `uint16_t` 索引并映射到分块 `O(1)` `FlatTable`，为 `variable_arithmetic_trigger` 提供零堆分配栈覆盖层；**读档阶段**免红黑树直入 `FlatTable`（叠加 `P1 + P2` 高速 `gamestate` 词法/定点数解析），**存档阶段（`FastSaveWrite`）**在 `bound_cv + bound_head` 双重校验保护下跳过红黑树刷回直接有序流式写出（M&T 3.0 实测 `1,200 万` 条存档变量仅耗时 **`~185–230 ms`**，免去 `5,796+` 次整树刷回）。
-- **微字节码 IR、原生 x64 JIT 与零栈帧事件触发器（[`src/script/micro_ir.h`](src/script/micro_ir.h)、[`src/script/jit_x64.cpp`](src/script/jit_x64.cpp)）** *（v1.0.3 升级）*
-  - **Paradox Bug**：深层嵌套的 `if / AND / OR / NOT` 脚本 AST 与事件 `can_trigger` 检查每次都要经历密集的虚函数分发、重复 DLC 校验与作用域解析。
-  - **修复方式**：将热点效果/触发器树展平为扁平 `MicroOp[]` 字节码（含德摩根短路、`AndBoolWrap` 展平、`has_dlc` 折叠、11 项事件 DLC 位掩码缓存及 5 个零栈帧原生触发器：`is_year`、`ai`、`is_at_war`、`is_subject`、SSE2 `has_global_flag`）并编译为原生 x64 机器码，严格复现 32 位饱和 `CFixedPoint` 与无分支除零语义。
-- **`O(K)` 自愈稠密位图倒排索引（[`src/script/mt_custom.cpp`](src/script/mt_custom.cpp)）**
-  - **Paradox Bug**：M&T 高频执行 `every_province / any_province`，每次为了筛选极少数带特定旗标的省份都要线性扫遍全图 ~5,650 省。
-  - **修复方式**：通过 `CFlags::Set/Clear` 实时维护 L1 常驻的 2 KB 稠密位图，遍历时用 `_BitScanForward64` 按原版顺序直达命中省，并为单次旗标查询配备 SSE2 SIMD 加速。
-- **严屏障修正合并与微软 `mimalloc v2.1.9`（[`src/script/var_accel.cpp`](src/script/var_accel.cpp)、[`src/core/slab_alloc.cpp`](src/core/slab_alloc.cpp)）**
-  - **Paradox Bug**：批量脚本增删修正会反复触发级联 `RecalcEstateModifiers` / `CountryCalcMod` 重算，同时高频脚本分配严重争抢 Windows CRT 堆锁。
-  - **修复方式**：在严格读写屏障保护下合并冗余修正/阶层重算，并通过 IAT 将 `eu4.exe` 的 4 个堆入口无锁路由至微软 `mimalloc v2.1.9`，配合 `ntdll!Rtl*Heap` 护盾安全隔离跨 DLL 释放。
+启动期（挂载任何钩子前，`< 2 ms`）通过元数据扫描当前启动器播放集（`dlc_load.json`、`-mod=` 与 ZIP 归档）：
+- 检测到 **M&T 3.0** 或重度脚本大改 Mod（如 **安本纳尔**）时，自动启用完整 **三层 `mt30` 模式**（原生引擎 + 解析器 + 脚本 JIT + 位图索引 + `mimalloc`）；
+- 检测到轻脚本环境（如 **EU4 原版**）时，自动切换为 **纯净原生 `universal` 模式**（`fast_variables = 0`），避免无收益的脚本拦截开销；
+- 如需手动指定，可在 `eu4_perf_accel.ini` 中设置 `profile = universal`、`mt30` 或 `custom`。
 
 ---
 
 ## 安装与使用
 
 ### 环境要求
-- **Europa Universalis IV Steam `1.37.5.0 Inca` 或 GOG `1.37.5.2 (86512)`（Windows x64 / Steam Proton）**。若加载于未知小版本，内置通用动态特征引擎（Dynamic SigEngine）会自动尝试无硬编码动态解析并按能力位优雅降级；若核心校验未通过则安全退出、不修改任何内存。
+- **Europa Universalis IV Steam `1.37.5.0 Inca` 或 GOG `1.37.5.2 (86512)`（Windows x64 / Steam Proton）**。加载于未知小版本时，内置动态特征引擎会尝试零硬编码动态解析并按能力位优雅降级；若核心校验未通过则安全退出、不修改任何内存。
 
 ### 部署步骤
 1. 从最新 [GitHub Releases](https://github.com/nsYW/EU4-Perf-Accelerator/releases) 下载 `EU4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
-2. 按你的游戏环境二选一解压至 `<EU4 游戏根目录>`（含 `eu4.exe` 的目录）：
-   - **未装过插件引导器（纯英文原版 / 根目录无 `version.dll`）**：将压缩包内的 `version.dll` 与 `plugins\` 文件夹一起解压到 `<EU4 游戏根目录>`。内置的 `version.dll` 为极简开源透明代理加载器（源码见 [`src/loader/`](src/loader/)），仅将系统 `System32\version.dll` 的 17 个接口无损转发，且仅在宿主为 `eu4.exe` 时加载 `plugins\*.dll`，开箱即用。
-   - **已装双字节汉化补丁或第三方插件引导器（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\eu4_perf_accel.dll` 和 `plugins\eu4_perf_accel.ini` 复制进 `<EU4 游戏根目录>\plugins\` 即可。
+2. 按游戏环境二选一解压至 `<EU4 游戏根目录>`（含 `eu4.exe` 的目录）：
+   - **未装过插件引导器（根目录无 `version.dll`）**：将 `version.dll` 与 `plugins\` 文件夹一起解压到 `<EU4 游戏根目录>`。内置的 `version.dll` 为极简开源透明代理加载器，无损转发系统 `System32\version.dll` 的 17 个导出接口，且仅在宿主为 `eu4.exe` 时加载 `plugins\*.dll`。
+   - **已装双字节汉化补丁或第三方插件引导器（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\eu4_perf_accel.dll` 和 `plugins\eu4_perf_accel.ini` 复制进 `<EU4 游戏根目录>\plugins\`。
 
-   最终目录结构如下：
+   最终目录结构：
    ```text
    <EU4 游戏根目录>/
    ├── eu4.exe
@@ -156,58 +163,55 @@ v3.0 默认启用 `profile = auto`（实现见 [`src/core/mod_detect.cpp`](src/c
        ├── eu4_perf_accel.dll
        └── eu4_perf_accel.ini
    ```
-3. 正常启动游戏。默认 `profile = auto` 会在每次启动时根据当前播放集自动匹配 `universal` 或 `mt30` 模式；运行日志输出在 `plugins\eu4_perf_accel.log`，如需记录每日耗时，将 `eu4_perf_accel.ini` 中的 `log_bench` 改为 `1` 即可。
+3. 正常启动游戏。运行日志输出在 `plugins\eu4_perf_accel.log`，如需记录每日耗时可将 `eu4_perf_accel.ini` 中的 `log_bench` 设为 `1`。
 
 ### Linux / Steam Deck（通过 Steam Proton 运行）
-目前暂无开发原生 Linux `.so` 版本的计划（原生 Linux ELF 二进制采用 System V ABI、libstdc++ 容器内存布局，全部 ~80 个函数/结构偏移、x64 JIT 与中段汇编钩子均需完整重逆向与重写）。推荐 Linux / Steam Deck 玩家直接通过 **Steam Proton** 运行 Windows 版 EU4 使用现有发布包：
-
-1. 在 Steam 中打开 EU4 **属性 → 兼容性**，强制启用 **Proton**（运行 Windows x64 版 `eu4.exe`），按上述 Windows 步骤将 `version.dll` 与 `plugins/` 放入游戏根目录。
+1. 在 Steam 中打开 EU4 **属性 → 兼容性**，强制启用 **Proton**（运行 Windows x64 版 `eu4.exe`），将 `version.dll` 与 `plugins/` 放入游戏根目录。
 2. 在 **属性 → 通用 → 启动选项** 中添加：
    ```bash
    WINEDLLOVERRIDES="version=n,b" %command%
    ```
 3. 启动游戏后查看 `plugins/eu4_perf_accel.log` 确认插件已正常挂载。
-4. **若在 Wine/Proton 下启动闪退**：请将 `plugins/eu4_perf_accel.ini` 中的 `fast_slab_alloc` 设为 `0`（关闭 Windows 专属的 `ntdll` `mimalloc` 堆劫持层），其余脚本 JIT、变量缓存、位图索引与原生算法加速仍会正常生效。如遇 Proton 专属兼容问题，欢迎附带 `eu4_perf_accel.log` 提 Issue 反馈。
+4. **若在 Wine/Proton 下启动闪退**：将 `plugins/eu4_perf_accel.ini` 中的 `fast_slab_alloc` 设为 `0` 关闭 Windows 专属 `ntdll` `mimalloc` 堆护盾，其余全部加速模块照常生效。
 
 ---
 
 ## 从源码编译
 
-需要 Windows x64 环境、**Visual Studio 2019 / 2022 / 2026 C++ 工具链（MSVC x64 + MASM `ml64`）** 与 **CMake**（`build.bat` 自动优先使用 `Ninja`，未安装时自动回退至 `NMake Makefiles`）：
+需要 Windows x64 环境、**Visual Studio 2019 / 2022 / 2026 C++ 工具链（MSVC x64 + MASM `ml64`）** 与 **CMake**（`build.bat` 优先使用 `Ninja`，自动回退至 `NMake Makefiles`）：
 
 ```bat
-cd src
+git clone --recursive https://github.com/nsYW/EU4-Perf-Accelerator.git
+cd EU4-Perf-Accelerator\src
 build.bat
 ```
 
-`build.bat` 通过 `vswhere.exe` 自动定位本机 Visual Studio，编译静态依赖（`mimalloc v2.1.9`、`zlib-ng v2.2.4`、`libdeflate v1.23`），以 Baseline x86-64（仅 2 个运行时 CPUID 门控的 SIMD 内核启用 `/arch:AVX2`）+ `/O2 /W4`（零警告）构建 `src\build\eu4_perf_accel.dll`、`src\build\version.dll` 与离线自测程序 `src\build\test_offline.exe`。
-
 运行离线验证套件：
 ```bat
+src\build\test_engines_standalone.exe
 src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
 ```
-`eu4.exe` 路径参数可选；未提供时（例如 CI 环境中）自动跳过 PE 字节码校验，其余定点数、x64 JIT、16 线程 `mimalloc` 压测、钩子引擎及 `version.dll` 17 导出代理测试照常执行。
 
 ---
 
 ## 正确性与安全性验证
 
-- **实机影子比对（`verify_rk = 1`，累计超 `11 亿` 次实时校验 → `0` 误差）**：
-  - **`v3.0.0` M&T 3.0 跨年全量复验（770 天 + 233.67 MB 存读档）**：单次实机校验 **`>11 亿` 次**（触发器 `6.388 亿`、词法 `3.271 亿`、`N3` `4,860 万`、`RK` `4,630 万`、`N5` `2,230 万`、`SimCache` + `CalcMod` 影子校验全开、`ZipAccel` CRC `0xD1A9049B` 精确一致、`ThreadPoolAccel` `1.043 亿` 迭代零回退）→ **`0` 误差**；
-  - **`P1–P4` / `A1` / `N1–N5` / `CVariables` 全模块历史累计**：词法 `1.19 亿+`、VFS `180 万+`、视野 `6,769 万+`、月结外交 `5.5 亿+`、国家修正全结构体 `76,049` 次与 `1,191 万` 变量 `FastSaveWrite` 核验均 **`0` 误差**。
-- **多年同档双存档全量审计（原版关 vs 加速开）**：在 **M&T 3.0**（覆盖多轮 1月2日/2月1日年度结算，5,657 省份 / 1,324 国家 / 1,203 万条变量，核验 `Class_Total`、`SF_Total`、`Class_Wealth`、`Land_Travel`、通信效率 CE 与产业/基建全指标，且纯原版 EU4 干净加载 `ZipAccel` 压缩档）与 **安本纳尔**（7,038 省份 / 1,869 国家，税产人/阶层/特权与视野传播全核验）上完成完整审计，零隐藏逻辑 Bug。
-- **离线验证与形式化门禁（Steam + GOG 双平台 4 项全绿）**：
-  - `test_offline.exe`（Steam & GOG 双平台全 PASS）：校验全部 **`196`** 个内联入口、**`11`** 处中段补丁、**`61`** 个纯虚表槽位、**`687/687`** 动态特征引擎符号 + **`11/11`** `OFF_Idler` + 故障注入降级（冷扫 `~30ms` / 热缓存 `~0.2ms`）、`108,028` 项 JIT 机器码、AVX2 护栏页与 CRLF 跨块 fuzz、50 万次定点数 fuzz、8 线程 `zlib-ng`/`libdeflate` 往返校验、`version.dll` 17 项导出及 16 线程 `mimalloc` 压测；
-  - `tools/audit_hook_boundaries.py`（Capstone x64 反汇编校验 Steam & GOG 双平台全部 **`199/199`** 钩子边界零截断、零 RIP 相对/分支隐患）；
-  - `tools/verify_formal_z3.py`（Z3 SMT `QF_BV` **8/8 PROVED** 数学形式化证明定点数算术与 256-bit K-SWI 位掩码零假阴性）。
-- **安全退出处理**：`DllMain(DLL_PROCESS_DETACH)` 区分进程终止（`lpvReserved != nullptr`）与动态卸载，在进程退出阶段仅执行日志落盘，不挂起或恢复退出中的线程。
+- **实机影子比对（`verify_rk = 1`，累计超 `11 亿`次实时校验 → `0` 误差）**：覆盖触发器（`6.388 亿`）、词法（`3.271 亿`）、视野（`6,769 万`）、月结外交（`5.5 亿+`）、`SimCache` + `CalcMod` + 原生快路径、`ZipAccel` 精确 CRC32 与 `ThreadPoolAccel`（`1.043 亿` 迭代零回退）。
+- **全图双存档一致性审计（插件关 vs 插件开）**：
+  - **M&T 3.0**：全量扫描 **5,657 省**（`11,151,793` 条省变量、`138,606` 条省 Flag、`105,891` 条省修正）与 **1,327 国**（含全部 `Demesne_in_*` / `Cores_on_*`、经济/人口/CE 变量）→ **0 系统性偏差**。
+  - **安本纳尔**：全量扫描 **7,038 省**（种族少数群体、省 Flag/修正/变量、归属与发展度）与 **1,872 国**（`58,133` 条国变量、`7,280` 条国修正）→ **0 系统性偏差**。
+- **5 道自动化离线与形式化门禁（100% 绿灯）**：
+  - `test_engines_standalone.exe` 与 `test_offline.exe`：独立四引擎单测、`650/650` 动态特征引擎解析（冷扫 `19.4 ms` / 热缓存 `0.24 ms`）、`108,028` 项 JIT 机器码、AVX2 护栏页与 CRLF 跨块 fuzz、50 万次定点数 fuzz、8 线程 `zlib-ng`/`libdeflate` 与 PKZIP 2.0 热加入往返、联机滑动窗口状态机、16 线程 `mimalloc` 压测及 `version.dll` 17 导出代理校验；
+  - `tools/audit_hook_boundaries.py`：Capstone x64 反汇编审计全部 **`138/138`** 生产内联 `HookSpec`（`0` 长度错位、`0` RIP 相对/分支隐患）；
+  - `tools/verify_formal_z3.py`：Z3 SMT `QF_BV`（**8/8 PROVED**）形式化证明定点数算术、256-bit K-SWI 零假阴性掩码、键压缩单射与 `FixedSqrt`；
+  - `tools/audit_pe_imports.py`：验证所有构建产物 **0 个 Win8+ 静态导入**（兼容 Windows 7 SP1 x64）。
 
 ---
 
 ## 说明与协议
 
 - 本项目面向单人游戏性能优化；联机场景请事先征得房主及其他玩家同意。
-- 本项目基于 [MIT License](LICENSE) 开源；内嵌的第三方开源库遵循各自原许可协议：
+- 本项目基于 [GNU General Public License v3.0（GPL-3.0）](LICENSE) 开源，底层引用四个同为 GPL-3.0 的核心引擎 SDK 仓（[`algo_core`](https://github.com/nsYW/algo_core)、[`sig_engine`](https://github.com/nsYW/sig_engine)、[`engine_core`](https://github.com/nsYW/engine_core)、[`clausewitz_kit`](https://github.com/nsYW/clausewitz_kit)）；内嵌的第三方开源库均兼容 GPL-3.0 并遵循各自原许可协议：
   - [Microsoft mimalloc v2.1.9](src/third_party/mimalloc/LICENSE)（MIT License）
   - [zlib-ng v2.2.4](src/third_party/zlib-ng/LICENSE.md)（zlib License）
   - [libdeflate v1.23](src/third_party/libdeflate/COPYING)（MIT License）

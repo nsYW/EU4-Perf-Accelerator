@@ -28,10 +28,15 @@ def main():
     data = pe.__data__
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
 
-    rvas_h = Path(__file__).resolve().parent.parent / "src" / "core" / "eu4_rvas.h"
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [
+        repo_root / "src" / "games" / "eu4" / "abi" / "eu4_rvas.h",
+        repo_root / "src" / "core" / "eu4_rvas.h",
+    ]
+    rvas_h = next((p for p in candidates if p.exists()), candidates[-1])
     src = rvas_h.read_text(encoding="utf-8")
     pat = re.compile(
-        r'(?:constexpr|inline)\s+HookSpec\s+(\w+)\s*=\s*\{\s*"([^"]+)"\s*,\s*(0x[0-9A-Fa-f]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,'
+        r'(?:constexpr|inline)\s+(?:[\w:]+::)?HookSpec\s+(\w+)\s*=\s*\{\s*"([^"]+)"\s*,\s*(0x[0-9A-Fa-f]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,'
     )
 
     img_sz = pe.OPTIONAL_HEADER.SizeOfImage
@@ -66,6 +71,9 @@ def main():
             bad += 1
             print(f"[FAIL] {var} ({name}) @ 0x{rva:X}: near_len={near_len}, bounds={sorted(b for b in bounds if b <= 20)}, rip_br={rip_br}")
 
+    if total < 135:
+        print(f"[FAIL] Expected >= 135 HookSpecs in {rvas_h}, found only {total} (regex/path mismatch)!")
+        return 1
     if bad:
         print(f"[FAIL] {bad}/{total} HookSpecs have invalid near_len on {storefront}!")
         return 1

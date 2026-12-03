@@ -1,0 +1,1080 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "fixed_point.h"
+#include "seqlock_ring.h"
+#include "kswi_bitset.h"
+#include "umbra_map.h"
+#include "static_ptr_cache.h"
+#include "msvc_umap_mirror.h"
+#include "attr_bitset_cache.h"
+#include "deferred_commit.h"
+#include "clausewitz_rng.h"
+#include "geo_semijoin_index.h"
+#include "var_simd_avx2.h"
+#include "parser_simd_avx2.h"
+#include "cpu_features.h"
+#include "os_tune.h"
+#include "async_log.h"
+#include "compat_shield.h"
+#include "hook_util.h"
+#include "slab_alloc.h"
+#include "fpu_guard.h"
+#include "virtual_arena.h"
+#include "par_pool.h"
+#include "zip_core.h"
+#include "sig_engine.h"
+#include "x64_len_dec.h"
+#include "ctfi.h"
+#include "sig_solver.h"
+#include "mod_detect.h"
+#include "jit_x64.h"
+#include "frame_governor_core.h"
+#include "physfs_vfs_cache.h"
+#include "metascript_expander.h"
+#include "mp_transfer.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                   \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::printf("[FAIL] %s (line %d)\n", (msg), __LINE__);         \
+            ++g_failures;                                                  \
+        }                                                                  \
+    } while (0)
+
+void TestFixedPointAndJominiScale() {
+    CHECK(eng::fixed::FixedMul(1500, 2000) == 3000, "eng::fixed::FixedMul exact");
+    CHECK(eng::fixed::FixedDiv(3000, 1500) == 2000, "eng::fixed::FixedDiv exact");
+    CHECK(eng::fixed::FixedSqrt(0) == 0 && eng::fixed::FixedSqrt(-5000) == 0, "eng::fixed::FixedSqrt non-positive");
+    {
+        int32_t s = eng::fixed::FixedSqrt(9000);
+        int64_t sq = (static_cast<int64_t>(s) * s) / 1000LL;
+        CHECK(sq >= 8910 && sq <= 9090, "eng::fixed::FixedSqrt matches Clausewitz 1% Newton-Raphson tolerance");
+    }
+
+    constexpr auto m1000   = eng::fixed::ComputeSignedDivMagic64(1000);
+    constexpr auto m100000 = eng::fixed::ComputeSignedDivMagic64(100000);
+    CHECK(m1000.magic == 0x20C49BA5E353F7CFULL && m1000.shift == 7, "ComputeSignedDivMagic64(1000) matches Z3 constant");
+    CHECK(m100000.magic != 0 && m100000.shift > 0, "ComputeSignedDivMagic64(100000) non-zero");
+
+    int32_t v3 = 0;
+    bool ok_p3_neg  = eng::fixed::FastParseFixedPointAscii<3, 6, int32_t>("-123.4567", v3);
+    CHECK(ok_p3_neg && v3 == -123456, "FastParseFixedPointAscii<3> neg");
+    bool ok_p3_half = eng::fixed::FastParseFixedPointAscii<3, 6, int32_t>("0.5", v3);
+    CHECK(ok_p3_half && v3 == 500, "FastParseFixedPointAscii<3> half");
+    bool ok_p3_lz   = eng::fixed::FastParseFixedPointAscii<3, 6, int32_t>("01.2", v3);
+    CHECK(!ok_p3_lz, "FastParseFixedPointAscii<3> rejects leading zero");
+
+    int64_t v5 = 0;
+    bool ok_p5_pos = eng::fixed::FastParseFixedPointAscii<5, 9, int64_t>("12345.67891", v5);
+    CHECK(ok_p5_pos && v5 == 1234567891LL, "FastParseFixedPointAscii<5> Jomini scale=100000");
+    bool ok_p5_neg = eng::fixed::FastParseFixedPointAscii<5, 9, int64_t>("-0.00005", v5);
+    CHECK(ok_p5_neg && v5 == -5LL, "FastParseFixedPointAscii<5> Jomini small neg");
+    std::printf("[PASS] algo_core::fixed_point Clausewitz(1e3) + Jomini(1e5) magic & parser verified\n");
+}
+
+void TestUmbraAndBloom() {
+    char low[32]{};
+    bool non_ascii = false;
+    uint64_t h1 = eng::algo::HashLowerAscii64("Set_Variable", 12, low, non_ascii);
+    CHECK(!non_ascii && std::strcmp(low, "set_variable") == 0 && h1 != 0, "HashLowerAscii64 ASCII lowercase");
+    uint64_t h2 = eng::algo::HashStringView64(std::string_view("set_variable"));
+    CHECK(h1 == h2, "HashLowerAscii64 matches HashStringView64");
+
+    eng::algo::Bitset256 bloom{};
+    for (uint32_t id = 100; id < 120; ++id) bloom.BloomInsert(id);
+    bool all_found = true;
+    for (uint32_t id = 100; id < 120; ++id) {
+        if (!bloom.BloomMayContain(id)) all_found = false;
+    }
+    CHECK(all_found, "Bitset256 Bloom 0% false negatives");
+    std::printf("[PASS] algo_core::umbra_map + Bitset256 Bloom filter verified\n");
+}
+
+void TestSeqlockRingMultiThread() {
+    eng::algo::SeqlockRing<uint64_t, uint64_t, 64, 32> ring;
+    // Epoch 0 is reserved for uninitialized slots: must NEVER return false-positive hit on zero key!
+    {
+        uint64_t bogus = 999ULL;
+        CHECK(!ring.TryLookupOnce(0u, 0ULL, bogus), "SeqlockRing rejects cur_epoch==0 in TryLookupOnce");
+        CHECK(!ring.Lookup(0u, 0ULL, bogus), "SeqlockRing rejects cur_epoch==0 in Lookup");
+        CHECK(!ring.TryLookupIndexed(0u, 0u, 0ULL, bogus), "SeqlockRing rejects cur_epoch==0 in TryLookupIndexed");
+    }
+    std::atomic<uint32_t> epoch{1};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reads{0};
+    std::atomic<uint64_t> torn{0};
+
+    auto writer = [&](uint32_t wid) {
+        for (uint32_t iter = 0; iter < 50000; ++iter) {
+            if (wid == 0 && (iter % 2000) == 1999) {
+                epoch.fetch_add(1u, std::memory_order_release);
+            }
+            uint32_t ep = epoch.load(std::memory_order_acquire);
+            uint64_t k = static_cast<uint64_t>((iter + wid * 17u) & 255u) + 1ULL;
+            uint64_t v = (k ^ 0xA5A55A5AF00DBABEULL) + ep;
+            ring.Store(ep, k, v);
+        }
+    };
+
+    auto reader = [&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            uint32_t ep = epoch.load(std::memory_order_acquire);
+            for (uint64_t k = 1; k <= 64; ++k) {
+                uint64_t v = 0;
+                if (ring.TryLookupOnce(ep, k, v)) {
+                    reads.fetch_add(1u, std::memory_order_relaxed);
+                    uint64_t expected = (k ^ 0xA5A55A5AF00DBABEULL) + ep;
+                    if (v != expected) {
+                        torn.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    };
+
+    std::thread r1(reader), r2(reader), r3(reader);
+    std::thread w1(writer, 0), w2(writer, 1);
+    w1.join();
+    w2.join();
+    stop.store(true, std::memory_order_release);
+    r1.join();
+    r2.join();
+    r3.join();
+
+    CHECK(torn.load() == 0, "SeqlockRing tear-free multi-reader invariant");
+    CHECK(reads.load() > 0, "SeqlockRing recorded valid concurrent hits");
+    std::printf("[PASS] algo_core::SeqlockRing(32B, TryLookupOnce) 5-thread stress test (hits=%llu, torn=0)\n",
+                static_cast<unsigned long long>(reads.load()));
+}
+
+void TestKSwiIndexAvx2VsScalar() {
+    std::mt19937_64 rng(0xC1A05E17ULL);
+    eng::algo::KSwiIndex idx;
+    idx.Reserve(128);
+    for (uint32_t i = 0; i < 128; ++i) {
+        eng::algo::Bitset256 req{};
+        uint32_t nbits = 1u + static_cast<uint32_t>(rng() % 6u);
+        for (uint32_t b = 0; b < nbits; ++b) {
+            req.SetBit(static_cast<uint32_t>(rng() % 256u));
+        }
+        idx.Add(i, req);
+    }
+
+    auto matcher = eu4_var_simd::HasVarSimdAvx2()
+        ? &eu4_var_simd::BitsetHasAll256Avx2
+        : &eu4_var_simd::BitsetHasAll256Scalar;
+
+    uint64_t total_matches = 0;
+    for (int trial = 0; trial < 500; ++trial) {
+        eng::algo::Bitset256 state{};
+        for (int w = 0; w < 4; ++w) state.w[w] = rng();
+
+        std::vector<uint32_t> m_scalar, m_simd, m_inline;
+        idx.Query(state, &eu4_var_simd::BitsetHasAll256Scalar, [&](uint32_t id) { m_scalar.push_back(id); });
+        idx.Query(state, matcher, [&](uint32_t id) { m_simd.push_back(id); });
+        idx.QueryWith(state, [](const eng::algo::Bitset256& s, const eng::algo::Bitset256& r) noexcept {
+            return eu4_var_simd::BitsetHasAll256Scalar(s.w, r.w);
+        }, [&](uint32_t id) { m_inline.push_back(id); });
+        CHECK(m_scalar == m_simd && m_scalar == m_inline, "KSwiIndex AVX2 vs Scalar vs QueryWith bit-exact match");
+        total_matches += m_simd.size();
+    }
+    std::printf("[PASS] algo_core::KSwiIndex 256-bit AVX2 vs Scalar vs QueryWith fuzz (500 trials, %llu matches)\n",
+                static_cast<unsigned long long>(total_matches));
+}
+
+void TestDeterministicCommitBuffer() {
+    struct TestOp { uint32_t entity; uint32_t seq; };
+    eng::algo::DeterministicCommitBuffer<TestOp> buf;
+    buf.ConfigureShards(4);
+
+    std::vector<std::thread> workers;
+    for (uint32_t t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int k = 99; k >= 0; --k) {
+                uint32_t entity = static_cast<uint32_t>(k) * 4u + t;
+                uint64_t key = (static_cast<uint64_t>(entity) << 32) | static_cast<uint64_t>(t);
+                buf.Push(t, key, TestOp{entity, t});
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    uint32_t expected_entity = 0;
+    size_t committed = buf.CommitInOrder([&](const TestOp& op) {
+        CHECK(op.entity == expected_entity, "DeterministicCommitBuffer canonical order");
+        ++expected_entity;
+    });
+    CHECK(committed == 400, "DeterministicCommitBuffer exact op count");
+    std::printf("[PASS] algo_core::DeterministicCommitBuffer 4-shard canonical commit (400/400 exact order)\n");
+}
+
+void TestEngineCorePrimitives() {
+    {
+        uint32_t saved = eng::fpu::ReadMxcsr();
+        _mm_setcsr(saved | 0x8040u);
+        CHECK(!eng::fpu::IsDeterministicMxcsr(eng::fpu::ReadMxcsr()), "Detects non-deterministic FTZ/DAZ MXCSR");
+        {
+            eng::fpu::ScopedDeterministicMxcsr guard;
+            CHECK(eng::fpu::IsDeterministicMxcsr(eng::fpu::ReadMxcsr()), "ScopedDeterministicMxcsr restores IEEE-754 0x1F80");
+        }
+        eng::fpu::EnsureDeterministicMxcsr();
+        CHECK(eng::fpu::IsDeterministicMxcsr(eng::fpu::ReadMxcsr()), "EnsureDeterministicMxcsr holds 0x1F80");
+    }
+
+    {
+        eng::mem::WxDualMap reg{};
+        CHECK(eng::mem::AllocWxDualMap(64 * 1024, false, reg), "AllocWxDualMap succeeded");
+        CHECK(reg.rw_base != nullptr && reg.rx_base != nullptr, "AllocWxDualMap non-null");
+        CHECK(reg.wx_dual && reg.rw_base != reg.rx_base, "AllocWxDualMap true W^X split views");
+        reg.rw_base[0] = 0xC3;
+        MEMORY_BASIC_INFORMATION mbi{};
+        CHECK(VirtualQuery(reg.rx_base, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_EXECUTE_READ,
+              "AllocWxDualMap rx_base is PAGE_EXECUTE_READ");
+        CHECK(reg.rx_base[0] == 0xC3, "AllocWxDualMap rw->rx alias coherent");
+        eng::mem::FreeWxDualMap(reg);
+    }
+
+    {
+        void* code_page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(code_page != nullptr, "Test code_page allocated");
+        auto* bytes = reinterpret_cast<unsigned char*>(code_page);
+        const unsigned char orig_seq[6] = { 0xFF, 0x15, 0x11, 0x22, 0x33, 0x44 };
+        const unsigned char nop_seq[6]  = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+        std::memcpy(bytes, orig_seq, 6);
+
+        void* dummy_a = reinterpret_cast<void*>(0x1111222233334444ULL);
+        void* dummy_b = reinterpret_cast<void*>(0x5555666677778888ULL);
+        void* slot_val = dummy_a;
+        void* prev_ptr = nullptr;
+
+        {
+            perf_hook::PatchTransaction txn(false);
+            CHECK(perf_hook::InstallCodeBytesPatch("test_nop6", reinterpret_cast<uintptr_t>(bytes), orig_seq, nop_seq, 6),
+                  "InstallCodeBytesPatch succeeded");
+            CHECK(perf_hook::InstallPtrSlotPatch("test_slot", reinterpret_cast<uintptr_t>(&slot_val),
+                                                 reinterpret_cast<uintptr_t>(dummy_a), dummy_b, &prev_ptr, true),
+                  "InstallPtrSlotPatch succeeded");
+            CHECK(std::memcmp(bytes, nop_seq, 6) == 0 && slot_val == dummy_b && prev_ptr == dummy_a,
+                  "Patches active inside uncommitted transaction");
+        }
+        CHECK(std::memcmp(bytes, orig_seq, 6) == 0 && slot_val == dummy_a,
+              "PatchTransaction RAII rollback restored CodeBytes + PtrSlot");
+        VirtualFree(code_page, 0, MEM_RELEASE);
+    }
+
+    {
+        eng::par::DeterministicPool pool;
+        eng::par::PoolConfig pcfg{};
+        pcfg.max_threads      = 4;
+        pcfg.inline_threshold = 4;
+        pool.Configure(pcfg);
+        pool.EnsureStarted();
+
+        constexpr int32_t kN = 4096;
+        eng::algo::DeterministicCommitBuffer<int32_t> commit_buf;
+        commit_buf.ConfigureShards(pool.MaxShardCount());
+        commit_buf.ReservePerShard(kN);
+
+        struct ParCommitCtx {
+            eng::algo::DeterministicCommitBuffer<int32_t>* buf;
+            uint32_t max_shards;
+            std::atomic<uint32_t> bad_shard{0};
+        } pctx{&commit_buf, pool.MaxShardCount(), {0}};
+
+        auto res = pool.Dispatch(0, kN, &pctx, [](void* raw, int32_t idx, std::atomic<int32_t>*) {
+            auto* c = reinterpret_cast<ParCommitCtx*>(raw);
+            const uint32_t wid = eng::par::DeterministicPool::CurrentWorkerIndex();
+            if (wid >= c->max_shards) {
+                c->bad_shard.fetch_add(1u, std::memory_order_relaxed);
+                return;
+            }
+            const uint64_t key = (static_cast<uint64_t>(idx) << 32) | static_cast<uint64_t>(wid);
+            c->buf->Push(wid, key, idx * 3 + 1);
+        });
+        CHECK(res == eng::par::DispatchResult::Parallel || res == eng::par::DispatchResult::Inline,
+              "DeterministicPool dispatched cleanly");
+        CHECK(pctx.bad_shard.load() == 0u, "CurrentWorkerIndex always within [0, MaxShardCount)");
+        int32_t exp_i = 0;
+        bool exact = true;
+        const size_t committed = commit_buf.CommitUniqueKeysInOrder([&](int32_t val) {
+            if (val != exp_i * 3 + 1) exact = false;
+            ++exp_i;
+        });
+        CHECK(committed == static_cast<size_t>(kN) && exact,
+              "DeterministicPool + CurrentWorkerIndex + CommitUniqueKeysInOrder exact across 4096 items");
+
+        // Exception-safety barrier check: throwing on caller thread must drain workers cleanly without hang/UAF
+        bool caught = false;
+        try {
+            pool.Dispatch(0, 1024, nullptr, [](void*, int32_t, std::atomic<int32_t>*) {
+                if (eng::par::DeterministicPool::CurrentWorkerIndex() == 0u) {
+                    throw 42;
+                }
+                for (volatile int k = 0; k < 256; ++k) {}
+            });
+        } catch (int v) {
+            caught = (v == 42);
+        }
+        CHECK(caught, "DeterministicPool caller exception propagated cleanly after barrier drain");
+
+        // Pool must still work cleanly after exception recovery + DispatchOrInline
+        std::vector<int32_t> out2(64, 0);
+        pool.DispatchOrInline(0, 64, out2.data(), [](void* ctx, int32_t idx, std::atomic<int32_t>*) {
+            reinterpret_cast<int32_t*>(ctx)[idx] = idx + 7;
+        });
+        CHECK(out2[0] == 7 && out2[63] == 70, "DeterministicPool::DispatchOrInline exact after recovery");
+
+        std::vector<int32_t> out3(8, 0);
+        auto r3 = pool.DispatchWithThreshold(0, 8, 1u, out3.data(), [](void* ctx, int32_t idx, std::atomic<int32_t>*) {
+            reinterpret_cast<int32_t*>(ctx)[idx] = idx * 3 + 1;
+        });
+        CHECK(r3 == eng::par::DispatchResult::Parallel || pool.ActiveWorkers() == 0u,
+              "DeterministicPool::DispatchWithThreshold dispatches coarse jobs in parallel");
+        CHECK(out3[0] == 1 && out3[7] == 22, "DeterministicPool::DispatchWithThreshold exact results");
+        pool.Shutdown(false, true);
+    }
+
+    {
+        using StubFn = uint32_t(__fastcall*)();
+        static StubFn s_orig_rip = nullptr;
+        static StubFn s_orig_call = nullptr;
+        auto detour_rip = +[]() -> uint32_t { return s_orig_rip() + 1u; };
+        auto detour_call = +[]() -> uint32_t { return s_orig_call() + 1u; };
+
+        void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(page != nullptr, "Allocated test stub page");
+        auto* p = reinterpret_cast<uint8_t*>(page);
+        std::memset(p, 0xCC, 4096);
+
+        const uint8_t code_a[7] = { 0x8B, 0x05, 0xFA, 0x00, 0x00, 0x00, 0xC3 };
+        std::memcpy(p + 0x00, code_a, sizeof(code_a));
+        const uint32_t magic_val = 0x13572468u;
+        std::memcpy(p + 0x100, &magic_val, sizeof(magic_val));
+
+        const uint8_t code_b[6] = { 0xE8, 0x2B, 0x00, 0x00, 0x00, 0xC3 };
+        const uint8_t callee[6] = { 0xB8, 0xE0, 0xAC, 0x68, 0x24, 0xC3 };
+        std::memcpy(p + 0x20, code_b, sizeof(code_b));
+        std::memcpy(p + 0x50, callee, sizeof(callee));
+
+        FlushInstructionCache(GetCurrentProcess(), page, 4096);
+
+        CHECK(sig_x64::AutoComputeNearLen(p + 0x00, 16, 5) == 0,
+              "AutoComputeNearLen rejects RIP-rel when non-relocating");
+        CHECK(sig_x64::AutoComputeRelocatableLen(p + 0x00, 16, 5) == 6,
+              "AutoComputeRelocatableLen accepts 6-byte RIP-rel mov");
+        CHECK(sig_x64::AutoComputeRelocatableLen(p + 0x20, 16, 5) == 5,
+              "AutoComputeRelocatableLen accepts 5-byte E8 rel32 call");
+
+        auto fn_a = reinterpret_cast<StubFn>(p + 0x00);
+        auto fn_b = reinterpret_cast<StubFn>(p + 0x20);
+        CHECK(fn_a() == 0x13572468u, "Pre-hook RIP-rel stub returns magic");
+        CHECK(fn_b() == 0x2468ACE0u, "Pre-hook E8-call stub returns magic");
+
+        CHECK(eng::patch::InitNearPool(reinterpret_cast<uintptr_t>(page)), "InitNearPool near test page");
+        CHECK(eng::patch::InstallHookNear5("test_rip_reloc", reinterpret_cast<uintptr_t>(p + 0x00),
+                                           code_a, 6, 6, reinterpret_cast<void*>(detour_rip),
+                                           reinterpret_cast<void**>(&s_orig_rip)),
+              "InstallHookNear5 relocated RIP-relative prologue");
+        CHECK(eng::patch::InstallHookNear5("test_e8_reloc", reinterpret_cast<uintptr_t>(p + 0x20),
+                                           code_b, 5, 5, reinterpret_cast<void*>(detour_call),
+                                           reinterpret_cast<void**>(&s_orig_call)),
+              "InstallHookNear5 relocated E8 rel32 call prologue");
+
+        CHECK(fn_a() == 0x13572469u, "Post-hook relocated RIP-rel trampoline returned exact value + 1");
+        CHECK(fn_b() == 0x2468ACE1u, "Post-hook relocated E8-call trampoline returned exact value + 1");
+
+        CHECK(eng::patch::UninstallPatchByTarget(reinterpret_cast<uintptr_t>(p + 0x00)), "Uninstalled RIP-rel hook");
+        CHECK(eng::patch::UninstallPatchByTarget(reinterpret_cast<uintptr_t>(p + 0x20)), "Uninstalled E8-call hook");
+        CHECK(fn_a() == 0x13572468u && fn_b() == 0x2468ACE0u, "Restored stubs match original values");
+
+        const uint8_t foreign_abs14[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x00 };
+        std::memcpy(p + 0x80, foreign_abs14, sizeof(foreign_abs14));
+        void* dummy_orig = nullptr;
+        CHECK(!eng::patch::InstallHookNear5("test_reject_self_rip", reinterpret_cast<uintptr_t>(p + 0x80),
+                                            foreign_abs14, 14, 14, reinterpret_cast<void*>(detour_rip), &dummy_orig),
+              "InstallHookNear5 rejects self-referencing RIP-rel FF 25 [RIP+0]");
+
+        ckit::ir::JitRuntime rt{};
+        CHECK(rt.struct_size == sizeof(ckit::ir::JitRuntime), "JitRuntime self-describes struct_size");
+        CHECK(ckit::ir::IsBranchMicroOp(ckit::ir::MOP_JMP) &&
+              ckit::ir::IsBranchMicroOp(ckit::ir::MOP_LOOP_DEC_JNZ) &&
+              ckit::ir::IsBranchMicroOp(0xFEu, ckit::ir::MOP_FLAG_HAS_TARGET) &&
+              !ckit::ir::IsBranchMicroOp(ckit::ir::MOP_SET_IMM),
+              "IsBranchMicroOp covers built-in and future flagged branch ops");
+
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+
+    {
+        (void)eng::cpu::GetCpuFeatures();
+        (void)eng::os::GetTopologyInfo();
+        (void)eng::compat::GetDetectedForeignModsSummary();
+        (void)eng::slab::GetSlabStats();
+        (void)ckit::jit::GetJitCompiledCount();
+        (void)eng::algo::text_simd::DetectSimdLevel();
+        (void)eng::algo::bitset_simd::HasVarSimdAvx2();
+
+        eng::log::InitAsyncLogger();
+        char tmp_dir_a[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, tmp_dir_a);
+        char log_file[MAX_PATH] = {};
+        _snprintf_s(log_file, sizeof(log_file), _TRUNCATE, "%stest_eng_async_log.txt", tmp_dir_a);
+        DeleteFileA(log_file);
+
+        uint32_t ch = eng::log::RegisterChannel(log_file);
+        CHECK(ch != eng::log::kInvalidChannel, "eng::log::RegisterChannel succeeded");
+        for (int wave = 0; wave < 4; ++wave) {
+            std::vector<std::thread> ts;
+            for (int t = 0; t < 4; ++t) {
+                ts.emplace_back([ch, wave, t]() {
+                    char msg[64];
+                    for (int i = 0; i < 50; ++i) {
+                        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "w%d_t%d_i%d", wave, t, i);
+                        eng::log::AppendLine(ch, msg);
+                    }
+                });
+            }
+            for (auto& th : ts) th.join();
+            eng::log::FlushAll();
+        }
+        eng::log::ShutdownAsyncLogger(false);
+
+        FILE* fp = nullptr;
+        size_t line_count = 0;
+        if (fopen_s(&fp, log_file, "rb") == 0 && fp) {
+            char line[128];
+            while (std::fgets(line, sizeof(line), fp)) ++line_count;
+            std::fclose(fp);
+        }
+        DeleteFileA(log_file);
+        CHECK(line_count == 800, "eng::log flushed all 800 lines across 16 churned threads");
+    }
+
+    std::printf("[PASS] engine_core::(fpu_guard + virtual_arena W^X + PatchTransaction + DeterministicPool + RIP/E8 Reloc + async_log) verified\n");
+}
+
+void TestSigEngineAndClausewitzKit() {
+    const char* vec = "123456789";
+    CHECK(sig_engine::Crc32(vec, 9) == 0xCBF43926u, "sig_engine::Crc32 IEEE standard vector");
+
+    wchar_t tmp_dir[MAX_PATH] = {};
+    DWORD n = GetTempPathW(MAX_PATH, tmp_dir);
+    CHECK(n > 0 && n < MAX_PATH, "GetTempPathW succeeded");
+
+    sig_engine::DiskCacheConfig cfg{};
+    cfg.cache_dir      = tmp_dir;
+    cfg.file_prefix    = L"test_eng_sig";
+    cfg.magic          = 0x54534745u;
+    cfg.format_version = 3u;
+
+    std::vector<uint32_t> rvas = { 0x1000u, 0x2040u, 0x1A2B3Cu };
+    std::vector<uint32_t> offs = { 0x10u, 0x88u };
+    const uint8_t extra_in[7]  = { 0x48, 0x8B, 0x05, 0x11, 0x22, 0x33, 0x44 };
+
+    CHECK(sig_engine::RvaDiskCache::Save(
+              cfg, 0x12345678u, 0x01000000u, 0xABCDEF01u, 0xCAFEBABE12345678ULL,
+              rvas, offs, extra_in, sizeof(extra_in)),
+          "RvaDiskCache::Save generalized extra_blob");
+
+    std::vector<uint32_t> out_rvas, out_offs;
+    uint8_t extra_out[7]{};
+    CHECK(sig_engine::RvaDiskCache::Load(
+              cfg, 0x12345678u, 0x01000000u, 0xABCDEF01u, 0xCAFEBABE12345678ULL,
+              static_cast<uint32_t>(rvas.size()), static_cast<uint32_t>(offs.size()), sizeof(extra_out),
+              out_rvas, out_offs, extra_out),
+          "RvaDiskCache::Load generalized extra_blob");
+    CHECK(out_rvas == rvas && out_offs == offs && std::memcmp(extra_in, extra_out, sizeof(extra_in)) == 0,
+          "RvaDiskCache payload + extra_blob bit-exact");
+
+    wchar_t cleanup[MAX_PATH] = {};
+    _snwprintf_s(cleanup, MAX_PATH, _TRUNCATE, L"%stest_eng_sig_12345678_01000000.cache", tmp_dir);
+    DeleteFileW(cleanup);
+
+    ckit::frame::GovernorCore gov;
+    ckit::frame::GovernorPolicy pol{};
+    pol.fg_speed5_decouple  = true;
+    pol.fg_speed5_render_ms = 66.0;
+    pol.fg_idle_grace_ms    = 300u;
+    gov.Init(pol);
+    gov.NotifyRenderCompletedAt(1000.0);
+    CHECK(gov.ShouldSkipForegroundVisualsPure(1030.0, 500u, false), "GovernorCore skips within 66ms when idle");
+    CHECK(!gov.ShouldSkipForegroundVisualsPure(1030.0, 100u, false), "GovernorCore respects input grace");
+    CHECK(!gov.ShouldSkipForegroundVisualsPure(1030.0, 500u, true),  "GovernorCore wakes instantly on pending input");
+    CHECK(!gov.ShouldSkipForegroundVisualsPure(1070.0, 500u, false), "GovernorCore renders once >= 66ms elapsed");
+
+    auto make_msvc_str = [](const char* s) {
+        eng::abi::MsvcString ms{};
+        size_t len = std::strlen(s);
+        std::memcpy(ms.buf, s, len + 1);
+        ms.size = len;
+        ms.cap  = 15;
+        return ms;
+    };
+    eng::abi::MsvcString src_ms = make_msvc_str("hello $X$!");
+    ckit::meta::MetaParamEntry pentry{};
+    pentry.name  = make_msvc_str("X");
+    pentry.start = 6;
+    pentry.end   = 9;
+    ckit::meta::MetaArgPair arg{};
+    arg.name  = make_msvc_str("X");
+    arg.value = make_msvc_str("PDX");
+    std::string expanded;
+    CHECK(ckit::meta::ExpandMetaParams(&pentry, 1, &src_ms, &arg, 1, expanded) && expanded == "hello PDX!",
+          "ExpandMetaParams exact linear expansion");
+
+    std::printf("[PASS] sig_engine::(Crc32 + RvaDiskCache) + clausewitz_kit::(GovernorCore + Metascript) verified\n");
+}
+
+void TestZipCoreRoundtrip() {
+    std::vector<uint8_t> src(768 * 1024);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>((i * 31u + (i >> 8)) & 0xFFu);
+    }
+    std::vector<uint8_t> comp;
+    uint32_t crc = 0;
+    CHECK(eng::zip::ParallelDeflateRaw(src.data(), src.size(), 6, 0xFFFFFFFFu, 4, comp, crc),
+          "eng::zip::ParallelDeflateRaw succeeded");
+    std::vector<uint8_t> dst(src.size(), 0);
+    for (int rep = 0; rep < 3; ++rep) {
+        std::fill(dst.begin(), dst.end(), static_cast<uint8_t>(0));
+        CHECK(eng::zip::FastInflateRaw(comp.data(), comp.size(), dst.data(), dst.size(), crc),
+              "eng::zip::FastInflateRaw TLS decompressor reuse + CRC32 succeeded");
+        CHECK(dst == src, "eng::zip roundtrip bit-exact");
+    }
+
+    std::vector<uint8_t> hotjoin_raw;
+    hotjoin_raw.reserve(2u * 1024u * 1024u);
+    for (int p = 1; p <= 28000; ++p) {
+        char line[96];
+        int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "-%d={\n\towner=\"MNG\"\n\tpop=%d.%03d\n}\n",
+                            p, (p * 13) % 999, (p * 29) % 1000);
+        if (n > 0) hotjoin_raw.insert(hotjoin_raw.end(), line, line + n);
+    }
+    std::vector<uint8_t> zip_pkg, extracted;
+    CHECK(eng::zip::BuildSingleEntryZip(hotjoin_raw.data(), hotjoin_raw.size(), "data", 3, 4, zip_pkg),
+          "eng::zip::BuildSingleEntryZip succeeded");
+    CHECK(zip_pkg.size() < hotjoin_raw.size() / 4u, "BuildSingleEntryZip achieved >4x savegame compression");
+    CHECK(eng::zip::ExtractSingleEntryZip(zip_pkg.data(), zip_pkg.size(), "data", extracted),
+          "eng::zip::ExtractSingleEntryZip succeeded with strict LFH/CD/CRC32 parity");
+    CHECK(extracted == hotjoin_raw, "BuildSingleEntryZip -> ExtractSingleEntryZip 100% bit-exact");
+
+    std::printf("[PASS] engine_core::zip_core 4-thread RFC1951 + PKZIP 2.0 single-entry roundtrip verified (%zu -> %zu B, crc=0x%08X; hotjoin %zu -> %zu B)\n",
+                src.size(), comp.size(), crc, hotjoin_raw.size(), zip_pkg.size());
+}
+
+void TestMpTransferEngine() {
+    using namespace ckit::mp;
+
+    {
+        auto b64_decode = [](const std::string& s, std::vector<uint8_t>& out) -> bool {
+            static int8_t dec[256];
+            static bool init = false;
+            if (!init) {
+                std::memset(dec, -1, sizeof(dec));
+                for (int c = 'A'; c <= 'Z'; ++c) dec[c] = static_cast<int8_t>(c - 'A');
+                for (int c = 'a'; c <= 'z'; ++c) dec[c] = static_cast<int8_t>(c - 'a' + 26);
+                for (int c = '0'; c <= '9'; ++c) dec[c] = static_cast<int8_t>(c - '0' + 52);
+                dec[static_cast<uint8_t>('+')] = 62;
+                dec[static_cast<uint8_t>('/')] = 63;
+                init = true;
+            }
+            out.clear();
+            if ((s.size() & 3u) != 0u) return false;
+            for (size_t i = 0; i < s.size(); i += 4) {
+                int a = dec[static_cast<uint8_t>(s[i])];
+                int b = dec[static_cast<uint8_t>(s[i + 1])];
+                if (a < 0 || b < 0) return false;
+                out.push_back(static_cast<uint8_t>((a << 2) | (b >> 4)));
+                if (s[i + 2] != '=') {
+                    int c = dec[static_cast<uint8_t>(s[i + 2])];
+                    if (c < 0) return false;
+                    out.push_back(static_cast<uint8_t>(((b & 0x0F) << 4) | (c >> 2)));
+                    if (s[i + 3] != '=') {
+                        int d = dec[static_cast<uint8_t>(s[i + 3])];
+                        if (d < 0) return false;
+                        out.push_back(static_cast<uint8_t>(((c & 0x03) << 6) | d));
+                    }
+                }
+            }
+            return true;
+        };
+
+        struct Vec { const char* in; const char* exp; };
+        const Vec vecs[] = {
+            {"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"},
+            {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"},
+            {"M", "TQ=="}, {"Ma", "TWE="}, {"Man", "TWFu"}
+        };
+        std::string b64;
+        for (const auto& v : vecs) {
+            FastBase64Encode(reinterpret_cast<const uint8_t*>(v.in), std::strlen(v.in), b64);
+            CHECK(b64 == v.exp, "FastBase64Encode RFC4648 test vector exact");
+        }
+
+        std::mt19937 rng(0x30101356u);
+        std::vector<uint8_t> dec;
+        size_t cap_after_first = 0;
+        for (size_t rem = 0; rem < 3; ++rem) {
+            const size_t n = 256u * 1024u + rem;
+            std::vector<uint8_t> raw(n);
+            for (size_t i = 0; i < n; ++i) raw[i] = static_cast<uint8_t>(rng() & 0xFFu);
+            FastBase64Encode(raw.data(), raw.size(), b64);
+            if (rem == 0) {
+                cap_after_first = b64.capacity();
+            } else {
+                CHECK(b64.capacity() >= cap_after_first, "FastBase64Encode retains buffer capacity");
+            }
+            CHECK(b64_decode(b64, dec) && dec == raw, "FastBase64Encode 256KB binary roundtrip bit-exact");
+        }
+    }
+
+    {
+        MpTransferPolicy pol{};
+        const size_t sizes[] = {
+            1024u, 64u * 1024u, 4u * 1024u * 1024u, 50u * 1024u * 1024u,
+            100u * 1024u * 1024u, 300u * 1024u * 1024u
+        };
+        for (TransportKind tk : { TransportKind::SteamP2P, TransportKind::Nakama }) {
+            for (size_t sz : sizes) {
+                const int32_t csz = ComputeAdaptiveChunkSize(sz, tk, pol);
+                const size_t wire = EstimateBase64WireBytes(static_cast<size_t>(csz));
+                const uint32_t w  = ComputeInitialWindow(csz, tk, pol);
+                CHECK(csz > 0, "Adaptive chunk size positive");
+                CHECK(wire < 1048576u, "Adaptive chunk wire size strictly < 1 MB hard ceiling");
+                CHECK(w >= 1u && wire * w <= pol.max_in_flight_wire_bytes,
+                      "Initial sliding window respects max_in_flight_wire_bytes");
+            }
+        }
+    }
+
+    {
+        MpTransferPolicy pol{};
+        pol.steam_chunk_bytes        = 384u * 1024u;
+        pol.steam_max_window         = 4u;
+        pol.max_in_flight_wire_bytes = 4096u * 1024u;
+        pol.retransmit_timeout_sec   = 10.0;
+        pol.rx_flush_grace_sec       = 3.0;
+
+        TransferWindowManager mgr;
+        mgr.Configure(pol);
+
+        CHECK(!mgr.IsFlushBoostActive(100.0), "Flush boost initially inactive");
+        mgr.NotifyChunkReceived(100.0);
+        CHECK(mgr.IsFlushBoostActive(102.5), "RX chunk activates flush boost within grace window");
+        CHECK(!mgr.IsFlushBoostActive(103.5), "RX flush boost expires cleanly after grace window");
+
+        constexpr uintptr_t kKey = 0x12345678ULL;
+        mgr.OnStartTransfer(kKey, 100u * 1024u * 1024u, 10, 384 * 1024, TransportKind::SteamP2P, 200.0);
+        CHECK(mgr.IsFlushBoostActive(200.0), "Active send transfer enables flush boost");
+
+        // Kickoff timeout before ACK (-1): must return handled=false so vanilla timeout runs
+        PumpPlan pre_kick = mgr.OnUpdateTick(kKey, 250.0);
+        CHECK(!pre_kick.handled, "OnUpdateTick before kickoff ACK delegates to vanilla timeout");
+
+        PumpPlan p0 = mgr.OnAckReceived(kKey, -1, 200.1);
+        CHECK(p0.handled && p0.start_chunk == 0 && p0.end_chunk_excl == 4, "Kickoff pumps 0..W-1");
+        for (int32_t c = 0; c < 4; ++c) {
+            CHECK(mgr.OnChunkSendResult(kKey, c, true, 200.1), "Normal send succeeds");
+        }
+
+        PumpPlan p1 = mgr.OnAckReceived(kKey, 0, 200.2);
+        CHECK(p1.handled && p1.start_chunk == 4 && p1.end_chunk_excl == 5, "ACK 0 opens slot for chunk 4");
+        CHECK(!mgr.OnChunkSendResult(kKey, 4, false, 200.2), "Backpressure stops pumping immediately");
+
+        PumpPlan dup = mgr.OnAckReceived(kKey, 0, 200.25);
+        CHECK(dup.handled && dup.start_chunk >= dup.end_chunk_excl, "Stale/duplicate ACK yields empty plan");
+
+        PumpPlan res = mgr.OnUpdateTick(kKey, 200.3);
+        CHECK(res.handled && !res.is_retransmit && res.start_chunk == 4 && res.end_chunk_excl == 5,
+              "Update tick resumes backpressure-paused chunk 4");
+        CHECK(mgr.OnChunkSendResult(kKey, 4, true, 200.3), "Resumed chunk 4 succeeds");
+
+        // Simulate 11s timeout (last_acked == 0, max_sent == 4): must rewind strictly to chunk 1,
+        // probe with single head chunk [1, 2), and halve target_window (4 -> 2).
+        PumpPlan rt = mgr.OnUpdateTick(kKey, 211.5);
+        CHECK(rt.handled && rt.is_retransmit && rt.start_chunk == 1 && rt.end_chunk_excl == 2,
+              "Timeout rewinds to last_acked+1 and probes single head chunk");
+        CHECK(mgr.OnChunkSendResult(kKey, 1, true, 211.5), "Retransmit head chunk succeeds");
+
+        // Delayed in-flight ACK 3 (<= max_sent == 4, > rewound next_sent == 1) MUST be accepted!
+        PumpPlan p_delayed = mgr.OnAckReceived(kKey, 3, 211.55);
+        CHECK(p_delayed.handled && p_delayed.start_chunk == 4 && p_delayed.end_chunk_excl == 6,
+              "Delayed ACK beyond rewound next_sent (<= max_sent) advances window with halved W=2");
+        for (int32_t c = p_delayed.start_chunk; c < p_delayed.end_chunk_excl; ++c) {
+            CHECK(mgr.OnChunkSendResult(kKey, c, true, 211.55), "Post-delayed-ACK chunk succeeds");
+        }
+
+        double t = 211.6;
+        for (int32_t ack = 4; ack <= 9; ++ack) {
+            t += 0.05;
+            PumpPlan pn = mgr.OnAckReceived(kKey, ack, t);
+            for (int32_t c = pn.start_chunk; c < pn.end_chunk_excl; ++c) {
+                mgr.OnChunkSendResult(kKey, c, true, t);
+            }
+        }
+        const auto st = mgr.GetStats();
+        CHECK(st.transfers_started == 1 && st.transfers_completed == 1 &&
+              st.active_send_transfers == 0 && st.dup_acks_ignored == 1 &&
+              st.backpressure_pauses == 1 && st.timeout_retransmits == 1 &&
+              st.large_cliff_rescues == 1,
+              "TransferWindowManager stats exact across full lifecycle");
+
+        mgr.OnStartTransfer(kKey + 1u, 1024u * 1024u, 4, 256 * 1024, TransportKind::Nakama, 300.0);
+        CHECK(mgr.GetStats().active_send_transfers == 1, "Second transfer tracked");
+        mgr.OnTransferDestroyed(kKey + 1u);
+        CHECK(mgr.GetStats().active_send_transfers == 0, "OnTransferDestroyed cleans up slot");
+    }
+
+    std::printf("[PASS] clausewitz_kit::mp (FastBase64Encode + AdaptiveChunk + TransferWindowManager) verified\n");
+}
+
+bool __fastcall DummyBool2Trig(void* arg1, void* scope) {
+    const int32_t expected = static_cast<int32_t>(reinterpret_cast<uintptr_t>(arg1));
+    const int32_t actual   = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(scope) + 0x28);
+    return actual == expected;
+}
+
+void TestWave1Avx2Mt19937AndJitV3() {
+    {
+        auto ref_next = [](int32_t st[624], int32_t* idx) -> uint32_t {
+            int32_t ci = *idx;
+            if (ci == 0) {
+                for (int i = 0; i < 624; ++i) {
+                    int32_t y = (st[i] & static_cast<int32_t>(0x80000000u)) | (st[(i + 1) % 624] & 0x7FFFFFFF);
+                    int32_t v = (y >> 1) ^ st[(i + 397) % 624];
+                    if ((y % 2) == 1) v ^= static_cast<int32_t>(0x9908B0DFu);
+                    st[i] = v;
+                }
+            }
+            int32_t y = st[ci];
+            y ^= (y >> 11);
+            y ^= (y << 7) & static_cast<int32_t>(0x9D2C5680u);
+            y ^= (y << 15) & static_cast<int32_t>(0xEFC60000u);
+            y ^= (y >> 18);
+            *idx = (ci + 1) % 624;
+            return static_cast<uint32_t>(y);
+        };
+
+        const uint32_t seeds[5] = { 0u, 1u, 1444u, 0xDEADBEEFu, 0x80000001u };
+        bool mt_ok = true;
+        for (uint32_t seed : seeds) {
+            int32_t s_ref[624], s_sca[624], s_avx[624];
+            uint32_t cur = seed;
+            for (int i = 0; i < 624; ++i) {
+                cur = cur * 1812433253u + static_cast<uint32_t>(i);
+                s_ref[i] = s_sca[i] = s_avx[i] = static_cast<int32_t>(cur);
+            }
+            int32_t idx_ref = 0, idx_sca = 0, idx_avx = 0;
+            for (int step = 0; step < 2000; ++step) {
+                const uint32_t r0 = ref_next(s_ref, &idx_ref);
+                const uint32_t r1 = eu4_var_simd::Mt19937NextClausewitzScalar(s_sca, &idx_sca);
+                const uint32_t r2 = eu4_var_simd::HasVarSimdAvx2()
+                    ? eu4_var_simd::Mt19937NextClausewitzAvx2(s_avx, &idx_avx)
+                    : r1;
+                if (r0 != r1 || r0 != r2 || idx_ref != idx_sca || idx_ref != idx_avx) {
+                    mt_ok = false;
+                    break;
+                }
+            }
+        }
+        CHECK(mt_ok, "MT19937 Clausewitz signed-shift AVX2 == Scalar == Reference across 10,000 steps");
+    }
+
+    {
+        bool pair_ok = true;
+        std::vector<int32_t> pairs;
+        std::vector<int32_t> idx_sca, idx_avx;
+        uint32_t rng = 0x13579BDFu;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            return rng;
+        };
+        for (int32_t len = 0; len <= 660; len += (len < 32 ? 1 : 37)) {
+            pairs.resize(static_cast<size_t>(len) * 2u);
+            for (int32_t i = 0; i < len; ++i) {
+                pairs[static_cast<size_t>(i) * 2u]      = ((next_u32() & 7u) == 0u) ? static_cast<int32_t>(next_u32() % 700u) : 0x286;
+                pairs[static_cast<size_t>(i) * 2u + 1u] = static_cast<int32_t>(next_u32());
+            }
+            for (int32_t q = 0; q < 16; ++q) {
+                const int32_t needle = (q < len) ? pairs[static_cast<size_t>(q) * 2u] : static_cast<int32_t>(q * 17 + 3);
+                const int32_t p_sca = eu4_var_simd::FindPairI32KeyScalar(pairs.data(), len, needle);
+                const int32_t p_avx = eu4_var_simd::HasVarSimdAvx2()
+                    ? eu4_var_simd::FindPairI32KeyAvx2(pairs.data(), len, needle)
+                    : p_sca;
+                if (p_sca != p_avx) pair_ok = false;
+            }
+            idx_sca.resize(static_cast<size_t>(len));
+            idx_avx.resize(static_cast<size_t>(len));
+            const int32_t n_sca = eu4_var_simd::ExtractNonSentinelPairIndicesScalar(pairs.data(), len, 0x286, idx_sca.data());
+            const int32_t n_avx = eu4_var_simd::HasVarSimdAvx2()
+                ? eu4_var_simd::ExtractNonSentinelPairIndicesAvx2(pairs.data(), len, 0x286, idx_avx.data())
+                : n_sca;
+            if (n_sca != n_avx || std::memcmp(idx_sca.data(), idx_avx.data(), static_cast<size_t>(n_sca) * sizeof(int32_t)) != 0) {
+                pair_ok = false;
+            }
+        }
+        CHECK(pair_ok, "CModifier AVX2 FindPairI32Key & ExtractNonSentinelPairIndices exact across all lengths/tails");
+    }
+
+    {
+        int32_t global_year = 1500;
+        eu4_accel::MicroOp ops[3]{};
+        ops[0].op        = eu4_accel::MOP_JZ_MEM_I32_EQ;
+        ops[0].lhs_id    = 0x28u;
+        ops[0].direct_fn = nullptr;
+        ops[0].imm       = 42;
+        ops[0].target_ip = 4;
+        ops[1].op        = eu4_accel::MOP_JZ_MEM_I32_GE;
+        ops[1].lhs_id    = 0u;
+        ops[1].direct_fn = &global_year;
+        ops[1].imm       = 1450;
+        ops[1].target_ip = 4;
+        ops[2].op         = eu4_accel::MOP_JZ_DIRECT_BOOL2;
+        ops[2].native_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(42));
+        ops[2].direct_fn  = reinterpret_cast<void*>(&DummyBool2Trig);
+        ops[2].target_ip  = 4;
+
+        eu4_accel::JitTrigFn jfn = eu4_jit::CompileTriggerToX64(ops, 3, false);
+        CHECK(jfn != nullptr, "JIT v3.0 CompileTriggerToX64 emits valid machine code");
+        if (jfn) {
+            alignas(16) uint8_t scope[0x60]{};
+            eu4_accel::JitRuntime rt{};
+            *reinterpret_cast<int32_t*>(scope + 0x28) = 42;
+            CHECK(jfn(nullptr, scope, &rt) == true, "JIT v3.0 trigger true when scope==42 && year>=1450");
+            *reinterpret_cast<int32_t*>(scope + 0x28) = 41;
+            CHECK(jfn(nullptr, scope, &rt) == false, "JIT v3.0 trigger false when scope!=42");
+            *reinterpret_cast<int32_t*>(scope + 0x28) = 42;
+            global_year = 1444;
+            CHECK(jfn(nullptr, scope, &rt) == false, "JIT v3.0 trigger false when global_year<1450");
+        }
+    }
+
+    std::printf("[PASS] v3.0.2 Wave-1 (AVX2 MT19937 + AVX2 CModifier + JIT v3.0 opcodes) verified\n");
+}
+
+void TestV304AppendedEngineComponents() {
+    {
+        static eng::algo::StaticPtrCache<1024u, 8u> cache{};
+        int dummy_targets[64]{};
+        std::atomic<int> resolve_cnt{0};
+        std::vector<std::thread> ths;
+        for (int t = 0; t < 4; ++t) {
+            ths.emplace_back([&]() {
+                for (int r = 0; r < 200; ++r) {
+                    for (int k = 0; k < 64; ++k) {
+                        const uintptr_t key = 0x10000ULL + static_cast<uintptr_t>(k) * 64ULL;
+                        const void* v = cache.GetOrResolve(key, 0xABCULL, 0xDEFULL, 100ULL, 1ULL, [&]() -> const void* {
+                            resolve_cnt.fetch_add(1, std::memory_order_relaxed);
+                            return &dummy_targets[k];
+                        });
+                        if (v != &dummy_targets[k]) ++g_failures;
+                    }
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        const void* out = nullptr;
+        CHECK(cache.Lookup(0x10000ULL, 0xABCULL, 0xDEFULL, 100ULL, 1ULL, out) && out == &dummy_targets[0],
+              "StaticPtrCache hit on matching stamp");
+        CHECK(!cache.Lookup(0x10000ULL, 0xABCULL, 0xDEFULL, 100ULL, 2ULL, out),
+              "StaticPtrCache rejects stale session epoch");
+        const void* v2 = cache.GetOrResolve(0x10000ULL, 0xABCULL, 0xDEFULL, 100ULL, 2ULL, [&]() -> const void* {
+            return &dummy_targets[1];
+        });
+        CHECK(v2 == &dummy_targets[1] &&
+              cache.Lookup(0x10000ULL, 0xABCULL, 0xDEFULL, 100ULL, 2ULL, out) && out == &dummy_targets[1],
+              "StaticPtrCache updates stale entry in-place after session reload");
+    }
+
+    {
+        const char* samples[] = { "A", "TradePower", "china_superregion_01", "MixedCase_Long_Key_Name_1234567890" };
+        for (const char* s : samples) {
+            const uint32_t n = static_cast<uint32_t>(std::strlen(s));
+            char lower_buf[128]{};
+            bool non_ascii = false;
+            const uint64_t h2 = eng::algo::HashLowerAscii64(s, n);
+            const uint64_t h4 = eng::algo::HashLowerAscii64(s, n, lower_buf, non_ascii);
+            CHECK(!non_ascii && h2 == h4, "HashLowerAscii64 2-arg and 4-arg overloads match identically");
+        }
+    }
+
+    {
+        eu4_accel::FlatTable tbl{};
+        eu4_accel::VarChunk chunk{};
+        tbl.chunks[0].store(&chunk, std::memory_order_release);
+        eu4_accel::MicroOp ops[3]{};
+        ops[0].op     = eu4_accel::MOP_SET_IMM;
+        ops[0].lhs_id = 1;
+        ops[0].imm    = 10000;
+        ops[1].op        = eu4_accel::MOP_JZ_MEM_I32_EQ;
+        ops[1].lhs_id    = 0x28u;
+        ops[1].imm       = 42;
+        ops[1].target_ip = 3;
+        ops[2].op     = eu4_accel::MOP_ADD_IMM;
+        ops[2].lhs_id = 1;
+        ops[2].imm    = 5000;
+
+        eu4_accel::JitBlockFn bfn = eu4_jit::CompileBlockToX64(ops, 3);
+        CHECK(bfn != nullptr, "JIT block with MOP_JZ_MEM_I32_EQ compiles cleanly");
+        if (bfn) {
+            alignas(16) uint8_t scope[0x60]{};
+            *reinterpret_cast<int32_t*>(scope + 0x28) = 42;
+            eu4_accel::JitRuntime rt{};
+            bfn(&tbl, &tbl, scope, 0, &rt);
+            CHECK(chunk.val[1] == 15000, "JIT MOP_JZ_MEM_I32_EQ clears live_dst_var_id (no eax clobber corruption)");
+        }
+    }
+
+    {
+        std::unordered_map<std::string, void*> host_map;
+        int vals[4]{10, 20, 30, 40};
+        host_map["short"] = &vals[0];
+        host_map["china_superregion"] = &vals[1];
+        host_map["very_long_modifier_key_name_exceeding_sso_16b"] = &vals[2];
+
+        eng::algo::MsvcStringMapMirror mirror;
+        void* out = nullptr;
+        std::string k1 = "short";
+        std::string k2 = "china_superregion";
+        std::string k3 = "very_long_modifier_key_name_exceeding_sso_16b";
+        std::string kmiss = "nonexistent_key_name";
+
+        CHECK(mirror.TryFind(&host_map, &k1, out) && out == &vals[0], "MsvcStringMapMirror SSO string hit");
+        CHECK(mirror.TryFind(&host_map, &k2, out) && out == &vals[1], "MsvcStringMapMirror heap string hit #1");
+        CHECK(mirror.TryFind(&host_map, &k3, out) && out == &vals[2], "MsvcStringMapMirror heap string hit #2");
+        CHECK(mirror.TryFind(&host_map, &kmiss, out) && out == nullptr, "MsvcStringMapMirror miss returns nullptr");
+
+        // Mutate host_map size -> must auto-rebuild and see new key!
+        host_map["new_dynamic_region_key"] = &vals[3];
+        std::string k4 = "new_dynamic_region_key";
+        CHECK(mirror.TryFind(&host_map, &k4, out) && out == &vals[3], "MsvcStringMapMirror auto-rebuilds on size change");
+
+        // trigger_switch in-place mutation at the SAME std::string address must resolve each branch accurately
+        std::string reused_trig_key = "short";
+        CHECK(mirror.TryFind(&host_map, &reused_trig_key, out) && out == &vals[0], "trigger_switch branch 0 resolves");
+        reused_trig_key = "china_superregion";
+        CHECK(mirror.TryFind(&host_map, &reused_trig_key, out) && out == &vals[1], "trigger_switch branch 1 mutated in-place resolves");
+        reused_trig_key = "very_long_modifier_key_name_exceeding_sso_16b";
+        CHECK(mirror.TryFind(&host_map, &reused_trig_key, out) && out == &vals[2], "trigger_switch branch 2 mutated in-place resolves");
+        reused_trig_key = "nonexistent_key_name";
+        CHECK(mirror.TryFind(&host_map, &reused_trig_key, out) && out == nullptr, "trigger_switch branch 3 miss resolves nullptr");
+        mirror.Reset();
+    }
+
+    {
+        struct FakeDef {
+            std::unordered_set<int32_t> s1;
+            std::unordered_set<int32_t> s2;
+        } def;
+        def.s1.insert(5);
+        def.s1.insert(63);
+        def.s2.insert(128);
+        def.s2.insert(255);
+
+        const auto* raw = reinterpret_cast<const uint8_t*>(&def);
+        const size_t off1 = offsetof(FakeDef, s1);
+        const size_t off2 = offsetof(FakeDef, s2);
+        CHECK(eng::algo::ProbeMsvcUnorderedSetI32(raw, off1, 63, eng::algo::Fnv1aI32(63)), "ProbeMsvcUnorderedSetI32 hit s1");
+        CHECK(!eng::algo::ProbeMsvcUnorderedSetI32(raw, off1, 64, eng::algo::Fnv1aI32(64)), "ProbeMsvcUnorderedSetI32 miss s1");
+        CHECK(eng::algo::ProbeMsvcUnorderedSetI32(raw, off2, 255, eng::algo::Fnv1aI32(255)), "ProbeMsvcUnorderedSetI32 hit s2");
+
+        static eng::algo::AttrBitset256Cache<256u, 8u> bcache{};
+        const auto* ent = bcache.LookupOrBuildDualSet(raw, off1, off2, 0);
+        CHECK(ent != nullptr && !ent->incomplete && ent->TestBit(5) && ent->TestBit(63) &&
+              ent->TestBit(128) && ent->TestBit(255) && !ent->TestBit(64) && !ent->TestBit(0),
+              "AttrBitset256Cache builds exact 256-bit mask from dual MSVC unordered_sets");
+    }
+
+    {
+        int32_t s_sca[624]{}, s_avx[624]{};
+        int32_t i_sca = 0, i_avx = 0;
+        for (int i = 0; i < 624; ++i) {
+            s_sca[i] = static_cast<int32_t>(i * 1664525u + 1013904223u);
+            s_avx[i] = s_sca[i];
+        }
+        bool rng_ok = true;
+        const bool has_avx2 = eu4_var_simd::HasVarSimdAvx2();
+        for (int n = 0; n < 1500; ++n) {
+            if (eng::cw::Mt19937NextFast(s_sca, &i_sca, false) != eng::cw::Mt19937NextFast(s_avx, &i_avx, has_avx2)) {
+                rng_ok = false;
+                break;
+            }
+        }
+        CHECK(rng_ok && i_sca == i_avx, "clausewitz_kit::Mt19937NextFast 1500 draws bit-exact");
+    }
+
+    {
+        eng::cw::GeoSemiJoinIndex<4u, 256u> geo;
+        int g_a1 = 1, g_a2 = 2, g_sr = 3;
+        auto* snap = geo.GetOrBuild(1ULL, 0x100ULL, 0x200ULL, 5, [&](auto& s) {
+            s.AddEntry(3u, &g_a1, 10);
+            s.AddEntry(3u, &g_a1, 11);
+            s.AddEntry(3u, &g_a2, 12);
+            s.AddEntry(0u, &g_sr, 10);
+            s.AddEntry(0u, &g_sr, 11);
+            s.AddEntry(0u, &g_sr, 12);
+            s.total_valid_cnt = 5;
+        });
+        CHECK(snap != nullptr && snap->total_valid_cnt == 5, "GeoSemiJoinIndex builds snapshot");
+        const auto* a1_list = snap->CacheLeafResult(0x5000ULL, 3u, &g_a1);
+        CHECK(a1_list && a1_list->size() == 2 && (*a1_list)[0] == 10 && (*a1_list)[1] == 11, "GeoSemiJoinIndex leaf cache exact");
+        bool exact = false;
+        std::vector<int32_t> merged = {10, 11, 12};
+        const auto* u_list = snap->CacheUnionResult(0x6000ULL, std::move(merged), 1u, exact);
+        CHECK(exact && u_list && u_list->size() == 3, "GeoSemiJoinIndex OR-union cache exact");
+        const std::vector<int32_t>* c_ptr = nullptr;
+        uint8_t c_st = 0;
+        CHECK(snap->LookupCached(0x6000ULL, c_ptr, c_st) && c_ptr == u_list && c_st == 1u, "GeoSemiJoinIndex wait-free lookup exact");
+        geo.Reset();
+    }
+
+    {
+        const uintptr_t self_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+        sig_engine::PeView pe_live{}, pe_off{};
+        CHECK(pe_live.InitFromMappedImage(self_base, true) && !pe_live.allow_parallel,
+              "PeView(is_live_relocated=true) disables parallel std::thread for DllMain Loader Lock safety");
+        CHECK(pe_off.InitFromMappedImage(self_base, false) && pe_off.allow_parallel,
+              "PeView(is_live_relocated=false) enables parallel scanning for offline tooling");
+    }
+
+    std::printf("[PASS] v3.0.4 Appended 5-Engine Components (StaticPtrCache + MsvcStringMapMirror + AttrBitset256 + ClausewitzRNG + GeoSemiJoin + PeView LoaderLock Guard) verified\n");
+}
+
+}
+
+int main() {
+    eu4_ostune::InitOsTune();
+    TestFixedPointAndJominiScale();
+    TestUmbraAndBloom();
+    TestSeqlockRingMultiThread();
+    TestKSwiIndexAvx2VsScalar();
+    TestDeterministicCommitBuffer();
+    TestEngineCorePrimitives();
+    TestSigEngineAndClausewitzKit();
+    TestZipCoreRoundtrip();
+    TestMpTransferEngine();
+    TestWave1Avx2Mt19937AndJitV3();
+    TestV304AppendedEngineComponents();
+
+    if (g_failures > 0) {
+        std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);
+        return 1;
+    }
+    std::printf("[ALL PASS] Standalone 4-engine suite (algo_core + engine_core + sig_engine + clausewitz_kit, 0 EU4 deps) passed!\n");
+    return 0;
+}

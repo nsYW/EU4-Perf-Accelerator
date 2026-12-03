@@ -1,0 +1,157 @@
+#pragma once
+#include <atomic>
+#include <cstdint>
+
+namespace eu4_simcache {
+
+struct SimCacheConfig {
+    bool enabled             = true;
+    bool rel_strength_cache  = true;
+    bool prov_dev_dbsp_cache = true;
+    bool mil_access_cache    = true;
+    bool fort_level_cache    = true;
+    bool winter_cache        = true;
+    bool prov_prune_cache    = true;
+    bool trade_route_clear   = true;
+    bool border_dist_fast    = true;
+    bool rebel_fac_hoist     = true;
+    bool trade_power_cache   = true;
+    bool v4_daily_monthly    = true;
+    bool verify_mode         = false;
+    bool log_bench           = false;
+    char log_path[512]       = {};
+};
+
+struct SimCacheStats {
+    uint64_t rel_calls       = 0;
+    uint64_t rel_hits        = 0;
+    uint64_t rel_mismatches  = 0;
+    uint64_t dev_calls       = 0;
+    uint64_t dev_hits        = 0;
+    uint64_t dev_mismatches  = 0;
+    uint64_t mil_calls       = 0;
+    uint64_t mil_hits        = 0;
+    uint64_t mil_mismatches  = 0;
+    uint64_t fort_calls      = 0;
+    uint64_t fort_hits       = 0;
+    uint64_t fort_mismatches = 0;
+    uint64_t winter_calls    = 0;
+    uint64_t winter_hits     = 0;
+    uint64_t prune_calls     = 0;
+    uint64_t prune_hits      = 0;
+    uint64_t trdclr_calls    = 0;
+    uint64_t trdclr_hits     = 0;
+    uint64_t bdist_calls     = 0;
+    uint64_t bdist_fast      = 0;
+    uint64_t bdist_mismatches = 0;
+    uint64_t rebel_calls     = 0;
+    uint64_t rebel_hits      = 0;
+    uint64_t rel_miss_navy   = 0;
+    uint64_t rel_miss_allies = 0;
+    uint64_t rel_miss_war    = 0;
+    uint64_t rel_miss_other  = 0;
+    uint64_t mon_cser_calls  = 0;
+    double   mon_cser_ms     = 0.0;
+    uint64_t mon_cser_dead_calls = 0;
+    double   mon_cser_dead_ms    = 0.0;
+    uint64_t prov_cm_calls   = 0;
+    double   prov_cm_ms      = 0.0;
+    double   prov_cm_rst_ms  = 0.0;
+    double   prov_cm_c36_ms  = 0.0;
+    uint64_t csm_fast        = 0;
+    uint64_t csm_fbk         = 0;
+    uint64_t csm_m_dflat     = 0;
+    uint64_t csm_m_vec       = 0;
+    uint64_t csm_m_c8        = 0;
+    uint64_t csm_m_cap       = 0;
+    uint64_t csm_m_str       = 0;
+    double   mon_rk_ms       = 0.0;
+    double   mon_cm_ms       = 0.0;
+    double   mon_prog_ms     = 0.0;
+    uint64_t pcm_slot_cyc[36]{};
+    uint64_t updest_calls    = 0;
+    double   updest_ms       = 0.0;
+    uint64_t aifm_calls      = 0;
+    double   aifm_ms         = 0.0;
+    uint64_t loyeq_calls     = 0;
+    uint64_t loyeq_hits      = 0;
+    uint64_t loyeq_mismatches = 0;
+    uint64_t mon_postloop_calls      = 0;
+    uint64_t mon_postloop_mismatches = 0;
+    uint64_t prov_totdev_calls       = 0;
+    uint64_t prov_totdev_hits        = 0;
+    uint64_t prov_totdev_mismatches  = 0;
+    uint64_t prov_unrest_calls       = 0;
+    uint64_t prov_unrest_hits        = 0;
+    uint64_t prov_unrest_mismatches  = 0;
+    uint64_t daily_tbb1_calls        = 0;
+    uint64_t daily_tbb1_mismatches   = 0;
+    uint64_t daily_prov_tbb2_calls      = 0;
+    uint64_t daily_prov_tbb2_inland     = 0;
+    uint64_t daily_prov_tbb2_mismatches = 0;
+    uint64_t prov_tp_calls              = 0;
+    uint64_t prov_tp_hits               = 0;
+    uint64_t prov_tp_mismatches         = 0;
+    uint64_t w1_cmod_add_fast           = 0;
+    uint64_t w1_cmod_add_fbk            = 0;
+    uint64_t w1_cmod_get_calls          = 0;
+    uint64_t w1_mt19937_calls           = 0;
+    uint64_t w1_trade_dag_hits          = 0;
+    uint64_t w1_ctry_prune_calls        = 0;
+    uint64_t w1_ctry_prune_skips        = 0;
+    uint64_t w1_trust_calls             = 0;
+    uint64_t w1_trust_skips             = 0;
+    uint64_t w1_opinion_calls           = 0;
+    uint64_t w1_opinion_hits            = 0;
+    uint64_t w1_mismatches              = 0;
+    uint64_t w2_tol_calls               = 0;
+    uint64_t w2_gov_calls               = 0;
+    uint64_t w2_gov_fast                = 0;
+    uint64_t w2_smod_calls              = 0;
+    uint64_t w2_smod_hits               = 0;
+    uint64_t w2_sreg_calls              = 0;
+    uint64_t w2_sreg_hits               = 0;
+    uint64_t w2_fed_calls               = 0;
+    uint64_t w2_geo_trig_calls          = 0;
+    uint64_t w2_geo_trig_hits           = 0;
+    uint64_t w2_mismatches              = 0;
+};
+
+void PushSuppressProvCalcMod();
+void PopSuppressProvCalcMod();
+
+bool IsInMonCtrySer();
+bool IsInAiForeignMinister();
+uint64_t GetAiFmEpoch();
+uint64_t GetSessionEpoch();
+uint32_t GetGlobalEpoch();
+uint32_t GetCountryModGlobalBump();
+uint32_t GetCountryModEpochForCid(int16_t cid);
+void BeginUpdEstatesScope();
+void EndUpdEstatesScope();
+void BumpDiploMemoEpoch();
+void NotifySessionReset();
+void RegisterSessionResetCallback(void (*cb)());
+void RecordMonCtryRkQpc(int64_t dt_qpc);
+void RecordMonCtryCmQpc(int64_t dt_qpc);
+void RecordMonCtryProgQpc(int64_t dt_qpc);
+void RecordUpdEstatesQpc(int64_t dt_qpc, bool sampled);
+
+void InvalidateSimCachesGlobal();
+void InvalidateCountryModCache(const void* country);
+bool TryLookupAreaFast(const void* map_db, const void* std_str_key, void*& out_val);
+bool TryLookupContinentFast(const void* map_db, const void* std_str_key, void*& out_val);
+
+void BeginMilAccessMutation();
+void EndMilAccessMutation();
+
+void RegisterProvOwnerCounter(const std::atomic<uint64_t>* counter_ptr);
+
+uint64_t PackRelStrengthKey(int16_t cid_a, int16_t cid_b, uint8_t valid_b, uint16_t flags9);
+uint64_t PackMilAccessKey(int16_t taker_idx, int16_t giver_idx, uint8_t chk_cond, uint8_t chk_alt, uint8_t giver_valid);
+
+bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg);
+void ShutdownSimCache(bool process_terminating = false);
+SimCacheStats GetSimCacheStats();
+
+}

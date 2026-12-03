@@ -14,6 +14,7 @@
 #include "parser_accel.h"
 #include "parser_simd_avx2.h"
 #include "zip_accel.h"
+#include "mp_transfer_accel.h"
 #include "sim_cache.h"
 #include "var_simd_avx2.h"
 #include "async_log.h"
@@ -236,7 +237,6 @@ static bool RunJitV2FuzzAndWxTests() {
     using namespace eu4_accel;
     JitRuntime rt = {&TestAllocChunk, &TestDivZero, &TestNativeChild, &TestNativeTrig, &TestFlagCb, &TestFlagCb};
 
-    // 1. Verify W^X Dual Mapping (PAGE_EXECUTE_READ, zero permanent RWX!)
     std::vector<MicroOp> check_ops(1);
     memset(check_ops.data(), 0, sizeof(MicroOp));
     check_ops[0].op = MOP_SET_IMM; check_ops[0].lhs_id = 1; check_ops[0].imm = 42000;
@@ -267,12 +267,12 @@ static bool RunJitV2FuzzAndWxTests() {
     for (int32_t d : kDivisors) {
         std::vector<MicroOp> ops(7);
         memset(ops.data(), 0, ops.size() * sizeof(MicroOp));
-        ops[0].op = MOP_SET_VAR;   ops[0].lhs_id = 3; ops[0].rhs_id = 1; // v3 = a
-        ops[1].op = MOP_DIV_IMM;   ops[1].lhs_id = 3; ops[1].imm    = d; // v3 = FixedDiv(a, d) via magic mul!
-        ops[2].op = MOP_SET_VAR;   ops[2].lhs_id = 4; ops[2].rhs_id = 1; // v4 = a
-        ops[3].op = MOP_MUL_IMM;   ops[3].lhs_id = 4; ops[3].imm    = d; // v4 = FixedMul(a, d) via /1000 magic mul!
-        ops[4].op = MOP_SET_VAR;   ops[4].lhs_id = 5; ops[4].rhs_id = 1; // v5 = a
-        ops[5].op = MOP_MOD_IMM;   ops[5].lhs_id = 5; ops[5].imm    = d; // v5 = FixedMod(a, d)
+        ops[0].op = MOP_SET_VAR;   ops[0].lhs_id = 3; ops[0].rhs_id = 1;
+        ops[1].op = MOP_DIV_IMM;   ops[1].lhs_id = 3; ops[1].imm    = d;
+        ops[2].op = MOP_SET_VAR;   ops[2].lhs_id = 4; ops[2].rhs_id = 1;
+        ops[3].op = MOP_MUL_IMM;   ops[3].lhs_id = 4; ops[3].imm    = d;
+        ops[4].op = MOP_SET_VAR;   ops[4].lhs_id = 5; ops[4].rhs_id = 1;
+        ops[5].op = MOP_MOD_IMM;   ops[5].lhs_id = 5; ops[5].imm    = d;
         ops[6].op = MOP_ROUND_IMM; ops[6].lhs_id = 1; ops[6].imm    = (d > 0) ? 1 : ((d < 0) ? -1 : 0);
 
         JitBlockFn fn = eu4_jit::CompileBlockToX64(ops.data(), static_cast<uint32_t>(ops.size()));
@@ -357,7 +357,6 @@ static bool RunJitV2FuzzAndWxTests() {
     // Must flush pending dirty bits BEFORE op_offsets[count], so skipped branches never execute FlushPendingDirtyBits!
     {
         std::vector<MicroOp> bops(3);
-        // var_id in chunk 12 (slot 73 -> offset 0x124, exact pattern from M&T 3.0 live test)
         const uint16_t vid = static_cast<uint16_t>((12u << kChunkShift) | 73u);
         bops[0].op = MOP_JZ_CHECK_IMM; bops[0].lhs_id = vid; bops[0].imm = 10;    bops[0].target_ip = 3;
         bops[1].op = MOP_JZ_CHECK_IMM; bops[1].lhs_id = vid; bops[1].imm = 50000; bops[1].target_ip = 3;
@@ -396,7 +395,6 @@ static bool RunSimdParserGuardPageFuzzTests() {
     auto level = eu4_parser_simd::DetectSimdLevel();
     const bool has_avx2 = (level == eu4_parser_simd::SimdLevel::Avx2);
 
-    // Allocate 2 pages: [page 0: RW] [page 1: PAGE_NOACCESS hardware guard page!]
     auto* pages = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!pages) { printf("[FAIL] Guard-page VirtualAlloc failed\n"); return false; }
     DWORD old_p = 0;
@@ -413,7 +411,7 @@ static bool RunSimdParserGuardPageFuzzTests() {
     if (has_avx2) {
         for (int iter = 0; iter < 3000; ++iter) {
             rng = rng * 1664525u + 1013904223u;
-            int32_t len = static_cast<int32_t>(rng % 513u); // 0..512 bytes flush against guard page!
+            int32_t len = static_cast<int32_t>(rng % 513u);
             uint8_t* buf = pages + 4096 - len;
             for (int32_t i = 0; i < len; ++i) {
                 rng = rng * 1664525u + 1013904223u;
@@ -451,7 +449,6 @@ static bool RunSimdParserGuardPageFuzzTests() {
                 }
             }
 
-            // 2. Full multi-token Lexer step equivalence (AVX2 vs Scalar)
             int32_t pos = 0, line = 1;
             uint8_t last = 0, pb = 0;
             for (int step = 0; step < 32 && pos <= len; ++step) {
@@ -623,24 +620,24 @@ static bool RunModDetectV2AndCompatTests() {
             z.push_back(static_cast<uint8_t>(v)); z.push_back(static_cast<uint8_t>(v >> 8));
             z.push_back(static_cast<uint8_t>(v >> 16)); z.push_back(static_cast<uint8_t>(v >> 24));
         };
-        uint32_t cd_off = 0; // Valid minimal ZIP containing Central Directory + EOCD
+        uint32_t cd_off = 0;
         constexpr uint32_t kNumEntries = 12;
         for (uint32_t i = 0; i < kNumEntries; ++i) {
             char ename[64];
             sprintf_s(ename, "common/scripted_effects/SYS-Test%02u.txt", i);
             uint16_t nlen = static_cast<uint16_t>(strlen(ename));
-            put32(0x02014B50u); // Central dir sig
+            put32(0x02014B50u);
             put16(20); put16(20); put16(0); put16(0);
             put16(0); put16(0);
-            put32(0); // crc
-            put32(100000u); // comp size
-            put32(250000u); // uncomp size
+            put32(0);
+            put32(100000u);
+            put32(250000u);
             put16(nlen); put16(0); put16(0); put16(0); put16(0);
             put32(0); put32(0);
             for (uint16_t k = 0; k < nlen; ++k) z.push_back(static_cast<uint8_t>(ename[k]));
         }
         uint32_t cd_sz = static_cast<uint32_t>(z.size()) - cd_off;
-        put32(0x06054B50u); // EOCD sig
+        put32(0x06054B50u);
         put16(0); put16(0);
         put16(static_cast<uint16_t>(kNumEntries)); put16(static_cast<uint16_t>(kNumEntries));
         put32(cd_sz); put32(cd_off);
@@ -832,7 +829,6 @@ static bool RunSlabStressTests() {
 }
 
 bool RunV21ZipAndCrLfTests() {
-    // 1. Exhaustive CRLF -> LF AVX2 vs Scalar differential verification (bit-exact MP checksum)
     {
         bool has_avx2 = (eu4_parser_simd::DetectSimdLevel() == eu4_parser_simd::SimdLevel::Avx2);
         const char* edge_cases[] = {
@@ -968,7 +964,6 @@ bool RunV21ZipAndCrLfTests() {
                crc_b, inf_ms, def_ms);
     }
 
-    // 3. SimCache RelStrength key packing injectivity & epoch invalidation sanity
     {
         uint64_t k1 = eu4_simcache::PackRelStrengthKey(12, 34, 1, 0x015u);
         uint64_t k2 = eu4_simcache::PackRelStrengthKey(12, 34, 1, 0x014u);
@@ -992,9 +987,7 @@ bool RunV21ZipAndCrLfTests() {
         printf("[PASS] v2.2+v3.5 SimCache RelStrength + MilAccess key packing & O(1) epoch invalidation verified!\n");
     }
 
-    // 4. FixedSqrt bit-exact verification + JIT Whole-Loop + KnownNodeAspects + var_simd_avx2 fuzz
     {
-        // Exact EU4 SqrtVarEff (0x6653D4..0x6654E5) integer Newton-Raphson outputs (0 ULP drift vs vanilla!)
         if (eu4::FixedSqrt(-5000) != 0 || eu4::FixedSqrt(0) != 0 ||
             eu4::FixedSqrt(1) != 43 || eu4::FixedSqrt(1000) != 1001 ||
             eu4::FixedSqrt(4000) != 2000 || eu4::FixedSqrt(9000) != 3001 ||
@@ -1032,7 +1025,6 @@ bool RunV21ZipAndCrLfTests() {
             return false;
         }
 
-        // var_simd_avx2 differential fuzz (ScanU16ArrayAvx2 + BitsetHasAll256Avx2)
         if (eu4_var_simd::HasVarSimdAvx2()) {
             uint32_t rng = 0xC0FFEE99u;
             for (int t = 0; t < 1000; ++t) {
@@ -1153,6 +1145,20 @@ int main(int argc, char** argv) {
             const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(pe.data() + dos->e_lfanew);
             if (nt->Signature == IMAGE_NT_SIGNATURE) {
                 auto sf = eu4::InitRvaTableForPe(nt->OptionalHeader.SizeOfImage, nt->FileHeader.TimeDateStamp);
+                if (sf == eu4::Storefront::Unknown) {
+                    const auto* sec = IMAGE_FIRST_SECTION(nt);
+                    uint32_t t_va = 0, t_vs = 0, r_va = 0, r_vs = 0, d_va = 0;
+                    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+                        char nm[9] = {};
+                        memcpy(nm, sec[i].Name, 8);
+                        if (strcmp(nm, ".text") == 0)       { t_va = sec[i].VirtualAddress; t_vs = sec[i].Misc.VirtualSize; }
+                        else if (strcmp(nm, ".rdata") == 0) { r_va = sec[i].VirtualAddress; r_vs = sec[i].Misc.VirtualSize; }
+                        else if (strcmp(nm, ".data") == 0)  { d_va = sec[i].VirtualAddress; }
+                    }
+                    sf = eu4::InitRvaTableForExtendedPe(
+                        nt->OptionalHeader.SizeOfImage, nt->FileHeader.TimeDateStamp,
+                        t_va, t_vs, r_va, r_vs, d_va);
+                }
                 printf("[INFO] Detected PE storefront: %s (SizeOfImage=0x%X, TimeDateStamp=0x%08X)\n",
                        eu4::StorefrontName(sf),
                        nt->OptionalHeader.SizeOfImage,
@@ -1162,7 +1168,7 @@ int main(int argc, char** argv) {
     }
 
     const eu4::HookSpec* inline_specs[] = {
-        &eu4::kHookDailyUpdate, &eu4::kHookDailySub, &eu4::kHookMonthlySub, &eu4::kHookYearlySub, &eu4::kHookCountryCalcMod,
+        &eu4::kHookDailyUpdate, &eu4::kHookDailySub, &eu4::kHookMonthlySub, &eu4::kHookCountryCalcMod,
         &eu4::kHookRecalcEstate, &eu4::kHookCtryMod34D160, &eu4::kHookCtryMod34DEA0, &eu4::kHookCtryMod2E1670,
         &eu4::kHookGetFromScope, &eu4::kHookGetVariable, &eu4::kHookSetVariable, &eu4::kHookHasVariable,
         &eu4::kHookProvReset, &eu4::kHookCountryReset, &eu4::kHookMapClear,
@@ -1183,49 +1189,20 @@ int main(int argc, char** argv) {
         &eu4::kHookAppUpdateOneFrame, &eu4::kHookYieldToRender, &eu4::kHookInGameRender,
         &eu4::kHookGetRelativeStrength,
         &eu4::kHookProvGetTax, &eu4::kHookProvGetProd, &eu4::kHookProvGetManp, &eu4::kHookProvCalcModInvalid,
-        &eu4::kProbeCalcPath, &eu4::kProbeCanPassFull, &eu4::kProbeCheckZocAccess,
-        &eu4::kProbeHasMilAccess, &eu4::kProbeGetFortLevel, &eu4::kProbeUpdateBorderDist, &eu4::kProbeTbbAiDispatch,
-        &eu4::kProbeCalcModPass2, &eu4::kProbeCalcModSlot18, &eu4::kProbeCalcModSlot28,
-        &eu4::kProbeCalcModSlot31, &eu4::kProbeCalcModSlot38,
-        &eu4::kProbeTradeMonthly, &eu4::kProbeTradePower, &eu4::kProbeTradeValue,
-        &eu4::kProbeProvGetDev, &eu4::kProbeProvGetUnrest,
-        &eu4::kProbeMapRender3D, &eu4::kProbeMapTextRender, &eu4::kProbeRender2DPass1,
-        &eu4::kProbeOutlinerUpdate, &eu4::kProbeMapModeTex, &eu4::kProbeDx9Present,
-        &eu4::kProbeLoadTexture, &eu4::kProbeLoadBitmap, &eu4::kProbePdxMapInit, &eu4::kProbeFlagTexInit,
-        &eu4::kHookDiploSetRelEntry, &eu4::kHookDiploClear,
+        &eu4::kProbeHasMilAccess, &eu4::kProbeGetFortLevel, &eu4::kProbeUpdateBorderDist, &eu4::kProbeProvGetDev, &eu4::kProbeProvGetUnrest,
+        &eu4::kProbeOutlinerUpdate, &eu4::kHookDiploSetRelEntry, &eu4::kHookDiploClear,
         &eu4::kHookCtryRebuildAtWar, &eu4::kHookCtryUpdateWarLists, &eu4::kHookCtrySetOverlord,
         &eu4::kHookCtryInit, &eu4::kHookCtryMonthlySerial, &eu4::kHookGSInitSavegame, &eu4::kHookProvSetFortMaint,
-        &eu4::kProbeMapUpdateTex, &eu4::kProbePdxMapRender,
-        &eu4::kProbePdxMapPassA, &eu4::kProbePdxMapPassB, &eu4::kProbePdxMapPassC,
-        &eu4::kProbePdxMapPassD, &eu4::kProbePdxMapPassE, &eu4::kProbePdxMapPassF,
-        &eu4::kProbeMapIcons,
-        &eu4::kProbeDailyWarsPeace, &eu4::kProbeDailyCtryPar1, &eu4::kProbeDailyCtryPar2,
-        &eu4::kProbeDailyCtrySerial, &eu4::kProbeDailyProvAll, &eu4::kProbeDailyAiPar,
-        &eu4::kProbeDailyWeather, &eu4::kProbeDailyUnitMove,
-        &eu4::kProbeMonthTradeGoods, &eu4::kProbeMonthProvPar, &eu4::kProbeMonthProvSerial,
-        &eu4::kProbeMonthCtryPar1, &eu4::kProbeMonthAiSerial,
         &eu4::kHookGovMechUiGuard,
         &eu4::kHookClimateWinter, &eu4::kHookProvPruneMods,
-        &eu4::kProbeCtryTrigEvent, &eu4::kProbeCtryUpdEstates, &eu4::kProbeCtryRebelDaily,
-        &eu4::kProbeCtryCachedData, &eu4::kProbeCtryNavalTrade, &eu4::kProbeCtryTrdRouteClr,
-        &eu4::kProbeCtryAiBudget,
-        &eu4::kProbeMonthInstSpread, &eu4::kProbeMonthRebelFac,
-        &eu4::kProbeAiForeignMin, &eu4::kProbeAiEcon15d, &eu4::kProbeAiMil15d,
-        &eu4::kHookMetaCond, &eu4::kHookMetaParam,
+        &eu4::kProbeCtryUpdEstates, &eu4::kProbeCtryTrdRouteClr,
+        &eu4::kProbeMonthRebelFac,
+        &eu4::kProbeAiForeignMin, &eu4::kHookMetaCond, &eu4::kHookMetaParam,
         &eu4::kHookEstateIsValid, &eu4::kHookGovReformIsPotential, &eu4::kHookGovReformIsValid,
         &eu4::kHookValidateReforms, &eu4::kHookDiploActionCond,
         &eu4::kHookNewDiploVisible, &eu4::kHookNewDiploAllowed, &eu4::kHookNewDiploAIWill,
-        &eu4::kProbeMonthCtryPar2, &eu4::kProbeMonthPar3, &eu4::kProbeMonth314E70, &eu4::kProbeMonthA1E5F0,
-        &eu4::kProbeMonRelA6BEE0, &eu4::kProbeMonTrade3E1EC0, &eu4::kProbeMonDipA675B0, &eu4::kProbeMonRuler3DE510,
-        &eu4::kProbeMon384A60, &eu4::kProbeMonTrigMod, &eu4::kProbeMonCoreDecay, &eu4::kProbeMonPapal,
-        &eu4::kProbeMon865190, &eu4::kProbeMonGoldInfl, &eu4::kProbeMonTribute, &eu4::kProbeMonHRE,
-        &eu4::kProbeMonMercs, &eu4::kProbeMonFactions, &eu4::kProbeMonStates,
-        &eu4::kHookSetVarEff, &eu4::kHookChangeVarEff, &eu4::kHookSubVarEff, &eu4::kHookMulVarEff,
-        &eu4::kHookDivVarEff, &eu4::kHookExportVarEff, &eu4::kHookCheckVarTrig, &eu4::kHookIsEqVarTrig,
-        &eu4::kHookGetTargetVars, &eu4::kHookCopyStaticModAssign,
-        &eu4::kHookMonRivals2F1D20, &eu4::kHookMonProg3E0C30, &eu4::kHookMonOpin2F2BD0,
-        &eu4::kHookMonClaim303B40, &eu4::kHookMonWar3C5200, &eu4::kHookMon3C5820, &eu4::kHookAddTempModEff,
-        &eu4::kHookUpdateTriggeredMods, &eu4::kHookCTrigModEval,
+        &eu4::kHookCopyStaticModAssign,
+        &eu4::kHookMonProg3E0C30, &eu4::kHookUpdateTriggeredMods, &eu4::kHookCTrigModEval,
         &eu4::kHookGetLoyaltyEquil,
         &eu4::kHookInGameIdle, &eu4::kHookAlertMgrUpdate, &eu4::kHookTopBarUpdate,
         &eu4::kHookHREStripUpdate, &eu4::kHookUpdateSession,
@@ -1233,7 +1210,11 @@ int main(int argc, char** argv) {
         &eu4::kHookProvCalcS12, &eu4::kHookProvCalcS15, &eu4::kHookProvCalcS21, &eu4::kHookProvCalcS22,
         &eu4::kHookProvUpdTradePow, &eu4::kHookDailyProvTbb1,
         &eu4::kHookThreadPoolInit, &eu4::kHookThreadPoolWorker,
-        &eu4::kHookParallelFor, &eu4::kHookParallelWait2
+        &eu4::kHookParallelFor, &eu4::kHookParallelWait2,
+        &eu4::kHookLargeFileDtor, &eu4::kHookLargeFileStart,
+        &eu4::kHookLargeFileAccept, &eu4::kHookLargeFileSendNext,
+        &eu4::kHookLargeFileUpdate, &eu4::kHookNakamaSend,
+        &eu4::kHookReaderReadBlob, &eu4::kHookWriterWriteBlob
     };
     int inline_ok = 0;
     for (const auto* s : inline_specs) {
@@ -1273,15 +1254,17 @@ int main(int argc, char** argv) {
             printf("[FAIL] mid-function patch bytes mismatch!\n");
             return 1;
         }
-        uint64_t slot7 = 0, slot18 = 0, slot38 = 0;
-        memcpy(&slot7,  pe.data() + off_tbl + 7 * 8, 8);
-        memcpy(&slot18, pe.data() + off_tbl + 18 * 8, 8);
-        memcpy(&slot38, pe.data() + off_tbl + 38 * 8, 8);
-        if (slot7 != 0x140000000ULL + eu4::RVA_Fn_CalcModSlot7 ||
-            slot18 != 0x140000000ULL + eu4::kProbeCalcModSlot18.rva ||
-            slot38 != 0x140000000ULL + eu4::kProbeCalcModSlot38.rva) {
-            printf("[FAIL] CalcMod 120-slot table anchor mismatch (7=0x%llX 18=0x%llX 38=0x%llX)!\n",
-                   static_cast<unsigned long long>(slot7), static_cast<unsigned long long>(slot18), static_cast<unsigned long long>(slot38));
+        uint64_t slot7 = 0;
+        memcpy(&slot7, pe.data() + off_tbl + 7 * 8, 8);
+        bool all120_ok = (slot7 == 0x140000000ULL + eu4::RVA_Fn_CalcModSlot7);
+        for (size_t s = 0; all120_ok && s < 120; ++s) {
+            uint64_t fn_va = 0;
+            memcpy(&fn_va, pe.data() + off_tbl + s * 8, 8);
+            if (fn_va < 0x140001000ULL || fn_va >= 0x141C00000ULL) all120_ok = false;
+        }
+        if (!all120_ok) {
+            printf("[FAIL] CalcMod 120-slot table anchor mismatch (slot7=0x%llX)!\n",
+                   static_cast<unsigned long long>(slot7));
             return 1;
         }
     }
@@ -1290,7 +1273,7 @@ int main(int argc, char** argv) {
     const eu4::VTableHookSpec* v_specs[] = {
         &eu4::kVHookSetVarEff, &eu4::kVHookChangeVarEff, &eu4::kVHookSubVarEff,
         &eu4::kVHookMulVarEff, &eu4::kVHookDivVarEff,
-        &eu4::kVHookRoundVarEff, &eu4::kVHookSqrtVarEff, &eu4::kVHookRandVarEff, &eu4::kVHookModVarEff,
+        &eu4::kVHookRoundVarEff, &eu4::kVHookSqrtVarEff, &eu4::kVHookModVarEff,
         &eu4::kVHookCheckVarTrig, &eu4::kVHookIsEqVarTrig, &eu4::kVHookVarArithTrig,
         &eu4::kVHookWriteMembers, &eu4::kVHookReadMember,
         &eu4::kVHookProvWriteMem, &eu4::kVHookCountryWriteMem,
@@ -1360,7 +1343,6 @@ int main(int argc, char** argv) {
     printf("[PASS] Verified all %d/%d Pure VTable slots (0 .text bytes modified!) in eu4.exe!\n",
            v_ok, v_total);
 
-    // v3.0.0 Universal Dynamic Signature Engine CI Gate (Cold + Warm Cache + Fault Injection)
     {
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(pe.data());
         const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(pe.data() + dos->e_lfanew);
@@ -1378,7 +1360,6 @@ int main(int argc, char** argv) {
                 memcpy(vimg.data() + dst_off, pe.data() + src_off, cpy_sz);
             }
         }
-        // Snapshot ground-truth reference values before running dynamic resolver
         const uintptr_t ref_gs   = eu4::RVA_g_GameState;
         const uintptr_t ref_du   = eu4::kHookDailyUpdate.rva;
         const uintptr_t ref_pf   = eu4::kHookParallelFor.rva;
@@ -1416,16 +1397,83 @@ int main(int argc, char** argv) {
         }
         const char* kFailZip[1] = {"kHookZipDeflateStream"};
         bool ok_flt = eu4_sigs::ResolveAllEu4SymbolsWithFaults(reinterpret_cast<uintptr_t>(vimg.data()), fault, false, kFailZip, 1);
-        // Restore full clean symbols after fault injection test
+        eu4_sigs::SigResolveReport fault_mp{};
+        const char* kFailMp[1] = {"kHookLargeFileSendNext"};
+        bool ok_flt_mp = eu4_sigs::ResolveAllEu4SymbolsWithFaults(reinterpret_cast<uintptr_t>(vimg.data()), fault_mp, false, kFailMp, 1);
         eu4_sigs::SigResolveReport restore{};
         eu4_sigs::ResolveAllEu4Symbols(reinterpret_cast<uintptr_t>(vimg.data()), nullptr, restore, false);
-        if (!ok_flt || !fault.caps.core_engine || fault.caps.zip_accel || !fault.caps.sim_cache || !fault.caps.speed5_decouple) {
+        if (!ok_flt || !fault.caps.core_engine || fault.caps.zip_accel || !fault.caps.sim_cache || !fault.caps.speed5_decouple ||
+            !cold.caps.mp_transfer || !ok_flt_mp || !fault_mp.caps.core_engine || fault_mp.caps.mp_transfer || !fault_mp.caps.zip_accel) {
             printf("[FAIL] Dynamic SigEngine fault-injection degradation check failed!\n");
             return 1;
         }
-        printf("[PASS] v3.0 Dynamic SigEngine verified 100%% (%u/%u syms, %u/%u OFF_Idler, %u/%u auto_near, cold=%.1fms, warm=%.2fms, fault_degrade=OK)!\n",
+        uint32_t steam_fn_rva = 0u, steam_nagle_rva = 0u;
+        const bool found_steam = eu4_mp::ProbeSteamSendPacketInMappedPeForTest(
+            reinterpret_cast<uintptr_t>(vimg.data()), false, steam_fn_rva, steam_nagle_rva);
+        const bool is_steam_pe = (nt->OptionalHeader.SizeOfImage == 0x25E0000u && nt->FileHeader.TimeDateStamp == 0x66FE6AB9u);
+        const bool is_gog_pe   = (nt->OptionalHeader.SizeOfImage == 0x25C3000u && nt->FileHeader.TimeDateStamp == 0x6915E11Fu);
+        if (is_steam_pe && (!found_steam || steam_fn_rva != 0x1661F50u || steam_nagle_rva != 0x166201Au)) {
+            printf("[FAIL] Steam MP SendPacket AOB mismatch (found=%d fn=0x%X nagle=0x%X)!\n",
+                   found_steam ? 1 : 0, steam_fn_rva, steam_nagle_rva);
+            return 1;
+        }
+        if (is_gog_pe && found_steam) {
+            printf("[FAIL] GOG PE unexpectedly matched Steam-only SendPacket AOB (fn=0x%X)!\n", steam_fn_rva);
+            return 1;
+        }
+        // Also verify Loader-Lock-safe single-threaded live-relocated resolution (is_live_relocated = true)
+        // by applying real DIR64 .reloc fixups to a relocated image copy at its live heap address.
+        eu4_sigs::SigResolveReport live_st{};
+        {
+            std::vector<unsigned char> vimg_reloc = vimg;
+            const uint64_t new_base = reinterpret_cast<uint64_t>(vimg_reloc.data());
+            const int64_t  delta    = static_cast<int64_t>(new_base - nt->OptionalHeader.ImageBase);
+            if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
+                const auto& rdir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                if (rdir.VirtualAddress != 0 && rdir.Size >= sizeof(IMAGE_BASE_RELOCATION) &&
+                    static_cast<size_t>(rdir.VirtualAddress) + rdir.Size <= vimg_reloc.size()) {
+                    size_t off = rdir.VirtualAddress;
+                    const size_t end_off = off + rdir.Size;
+                    while (off + sizeof(IMAGE_BASE_RELOCATION) <= end_off) {
+                        IMAGE_BASE_RELOCATION blk{};
+                        memcpy(&blk, vimg_reloc.data() + off, sizeof(blk));
+                        if (blk.SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION)) break;
+                        const size_t cnt = (blk.SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                        const auto* entries = reinterpret_cast<const uint16_t*>(vimg_reloc.data() + off + sizeof(IMAGE_BASE_RELOCATION));
+                        for (size_t e = 0; e < cnt; ++e) {
+                            const uint16_t type = entries[e] >> 12;
+                            const uint16_t roff = entries[e] & 0x0FFFu;
+                            if (type == IMAGE_REL_BASED_DIR64) {
+                                const size_t target_rva = static_cast<size_t>(blk.VirtualAddress) + roff;
+                                if (target_rva + 8 <= vimg_reloc.size()) {
+                                    uint64_t q = 0;
+                                    memcpy(&q, vimg_reloc.data() + target_rva, 8);
+                                    q = static_cast<uint64_t>(static_cast<int64_t>(q) + delta);
+                                    memcpy(vimg_reloc.data() + target_rva, &q, 8);
+                                }
+                            }
+                        }
+                        off += blk.SizeOfBlock;
+                    }
+                }
+            }
+            const bool ok_live = eu4_sigs::ResolveAllEu4Symbols(
+                reinterpret_cast<uintptr_t>(vimg_reloc.data()), nullptr, live_st, true);
+            if (!ok_live || live_st.resolved_symbols != cold.total_symbols ||
+                live_st.unresolved_symbols != 0 || live_st.resolved_offsets != cold.total_offsets ||
+                live_st.safe_near_hooks != cold.total_hooks || !live_st.caps.all_resolved ||
+                eu4::RVA_g_GameState != ref_gs || eu4::kHookDailyUpdate.rva != ref_du) {
+                printf("[FAIL] Live-relocated single-threaded SigEngine mismatch! ok=%d syms=%u/%u offs=%u/%u hooks=%u/%u (%.1fms)\n",
+                       ok_live ? 1 : 0, live_st.resolved_symbols, live_st.total_symbols,
+                       live_st.resolved_offsets, live_st.total_offsets,
+                       live_st.safe_near_hooks, live_st.total_hooks, live_st.elapsed_ms);
+                return 1;
+            }
+        }
+        printf("[PASS] v3.0.1 Dynamic SigEngine verified 100%% (%u/%u syms, %u/%u OFF_Idler, %u/%u auto_near, cold=%.1fms, live_st=%.1fms, warm=%.2fms, fault_degrade=OK, steam_mp_aob=%s)!\n",
                cold.resolved_symbols, cold.total_symbols, cold.resolved_offsets, cold.total_offsets,
-               cold.safe_near_hooks, cold.total_hooks, cold.elapsed_ms, warm.elapsed_ms);
+               cold.safe_near_hooks, cold.total_hooks, cold.elapsed_ms, live_st.elapsed_ms, warm.elapsed_ms,
+               found_steam ? "MATCH(0x1661F50/0x166201A)" : "SKIP_GOG");
     }
     }
 

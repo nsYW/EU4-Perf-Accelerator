@@ -20,8 +20,8 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT  = os.path.dirname(SCRIPT_DIR)
-DEFAULT_RVAS_H   = os.path.join(REPO_ROOT, "src", "core", "eu4_rvas.h")
-DEFAULT_OUT_INL  = os.path.join(REPO_ROOT, "src", "core", "eu4_sigs_table.inl")
+DEFAULT_RVAS_H   = os.path.join(REPO_ROOT, "src", "games", "eu4", "abi", "eu4_rvas.h")
+DEFAULT_OUT_INL  = os.path.join(REPO_ROOT, "src", "games", "eu4", "abi", "eu4_sigs_table.inl")
 DEFAULT_STEAM_EXE = r"E:\SteamLibrary\steamapps\common\Europa Universalis IV\eu4.exe"
 
 md = Cs(CS_ARCH_X86, CS_MODE_64)
@@ -85,8 +85,8 @@ class PeCtx:
 
 def parse_steam_rvas(rvas_h_path: str):
     txt = open(rvas_h_path, encoding="utf-8").read()
-    # Strip #include "eu4_rvas_gog.inl" and everything after it so we NEVER touch GOG definitions.
-    txt = txt.split('#include "eu4_rvas_gog.inl"')[0]
+    # Strip #include "...eu4_rvas_gog.inl" and everything after it so we NEVER touch GOG definitions.
+    txt = re.split(r'#include\s+"[^"]*eu4_rvas_gog\.inl"', txt, maxsplit=1)[0]
 
     rvas = [
         (n, int(v, 16))
@@ -97,17 +97,19 @@ def parse_steam_rvas(rvas_h_path: str):
     hooks = [
         (var, nm, int(rva, 16), int(ln), int(nln))
         for var, nm, rva, ln, nln, _ in re.findall(
-            r'(?:constexpr|inline)\s+HookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(\d+),\s*(\d+),\s*\{([^}]+)\}',
+            r'(?:constexpr|inline)\s+(?:[\w:]+::)?HookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(\d+),\s*(\d+),\s*\{([^}]+)\}',
             txt,
         )
     ]
     vhooks = [
         (var, nm, int(sl, 16), int(fn, 16))
         for var, nm, sl, fn in re.findall(
-            r'(?:constexpr|inline)\s+VTableHookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(0x[0-9A-Fa-f]+)\s*\}',
+            r'(?:constexpr|inline)\s+(?:[\w:]+::)?VTableHookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(0x[0-9A-Fa-f]+)\s*\}',
             txt,
         )
     ]
+    assert len(hooks) >= 135, f"Expected >= 135 HookSpecs, got {len(hooks)}"
+    assert len(vhooks) >= 47, f"Expected >= 47 VTableHookSpecs, got {len(vhooks)}"
     idler_offs = [
         (nm, int(v, 16))
         for nm, v in re.findall(
