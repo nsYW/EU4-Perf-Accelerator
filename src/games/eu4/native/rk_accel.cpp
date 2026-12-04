@@ -919,8 +919,8 @@ bool PrepareRkBits(uintptr_t self_c) {
 
     uint64_t this_tag = *reinterpret_cast<const uint64_t*>(self_c + 0x20);
     int16_t  this_cid = static_cast<int16_t>(this_tag >> 32);
-    if (this_cid < 0 || this_cid >= ctry_cnt) {
-        LogRkFallbackOnce("this_cid", ctry_cnt, active_cnt, this_cid, 0);
+    if (this_cid <= 0 || this_cid >= ctry_cnt) {
+        if (this_cid != 0) LogRkFallbackOnce("this_cid", ctry_cnt, active_cnt, this_cid, 0);
         return false;
     }
 
@@ -1070,7 +1070,8 @@ bool PrepareRkBits(uintptr_t self_c) {
             auto* tord_arr = *reinterpret_cast<const uint64_t* const*>(reinterpret_cast<uintptr_t>(tord_obj) + 0x78);
             if (tord_arr) {
                 for (const auto& bucket : g_col_buckets) {
-                    if (static_cast<int16_t>(tord_arr[bucket.cr_idx] >> 32) == this_cid) {
+                    const uint64_t ttag = tord_arr[bucket.cr_idx];
+                    if ((ttag >> 56) != 0ULL && static_cast<int16_t>(ttag >> 32) == this_cid) {
                         for (int32_t pid : bucket.pids) {
                             uintptr_t prov = prov_base + static_cast<size_t>(pid) * eu4::OFF_Province_Stride;
                             TryMarkBit6ForProv(prov, this_cid, this_cap, countries, ctry_cnt);
@@ -1515,12 +1516,14 @@ bool PrepareHarmTable(uintptr_t gs, uintptr_t this_ctry, int16_t this_cid) {
 void __fastcall DetourAiCalcProvVal(void* ai_void) {
     if (!ai_void || g_pv_in_use.exchange(true, std::memory_order_acq_rel)) {
         g_orig_ai_pv(ai_void);
+        eu4_simcache::NotifyAiProvDesireMutated();
         return;
     }
     struct PvReleaseGuard {
         ~PvReleaseGuard() {
             g_harm_active = 0;
             g_harm_ctry = 0;
+            eu4_simcache::NotifyAiProvDesireMutated();
             g_pv_in_use.store(false, std::memory_order_release);
         }
     } pv_guard;
@@ -1766,6 +1769,7 @@ void EmitPushDirtyRing(StubEmit& e, DirtyProvRing* ring, std::atomic<bool>* dirt
 }
 
 std::atomic<uint64_t> g_prov_owner_seq{1};
+std::atomic<uint64_t> g_prov_cc_seq{1};
 
 void* EmitDirtyRingTailStub(uintptr_t target_addr, const unsigned char* orig_bytes, size_t near_len,
                             DirtyProvRing* ring1, std::atomic<bool>* dirty1,
@@ -2896,13 +2900,14 @@ bool InitRkAccel(uintptr_t eu4_base, const RkConfig& cfg) {
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner2,  &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetOwner3,  &g_relig_ring, &g_relig_dirty, &g_cc_ring, &g_cc_dirty, &g_prov_owner_seq) &&
                              InstallDirtyMutatorHook(eu4_base, eu4::kHookProvSetReligion,&g_relig_ring, &g_relig_dirty) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddCore,    &g_cc_ring,    &g_cc_dirty) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemCore,    &g_cc_ring,    &g_cc_dirty) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvXferClaim,  &g_cc_ring,    &g_cc_dirty) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddClaim,   &g_cc_ring,    &g_cc_dirty) &&
-                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemClaim,   &g_cc_ring,    &g_cc_dirty);
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddCore,    &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemCore,    &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvXferClaim,  &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvAddClaim,   &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq) &&
+                             InstallDirtyMutatorHook(eu4_base, eu4::kHookProvRemClaim,   &g_cc_ring,    &g_cc_dirty,    nullptr,    nullptr,     &g_prov_cc_seq);
             if (dirty_hooks_ok) {
                 eu4_simcache::RegisterProvOwnerCounter(&g_prov_owner_seq);
+                eu4_simcache::RegisterProvCoreClaimCounter(&g_prov_cc_seq);
             }
         } else {
             dirty_hooks_ok = false;

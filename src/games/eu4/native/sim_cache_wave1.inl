@@ -4,7 +4,7 @@ using FnMt19937Next          = uint32_t(__fastcall*)(void* mt);
 using FnIsTradeDownstream    = bool(__fastcall*)(void* rcx_unused, const void* cur_node, const void* target_node, const void* trade_sys);
 using FnCtryRemoveTimedMods  = void(__fastcall*)(void* ctry, void* std_fn_pred);
 using FnUpdateTrust          = void(__fastcall*)(void* self_ctry, uint64_t other_tag);
-using FnOpinionProvScan      = void(__fastcall*)(int32_t* out_pids, const void* list_ptr, int32_t* out_sum, int32_t* out_extra, int32_t* out_cnt, uint64_t target_tag);
+using FnOpinionProvScan      = void(__fastcall*)(int32_t* out_pids, const void* list_ptr, int32_t* out_sum, int32_t* out_extra, int32_t* out_cnt, uint64_t unused_arg6, uint64_t target_tag);
 using FnGetDateYear          = int32_t(__fastcall*)(const int32_t* date_ptr);
 using FnVecPushPtr           = void(__fastcall*)(void* vec_ptr, const void** pos, const void* const* elem);
 using FnOpNewArr             = void*(__fastcall*)(size_t bytes);
@@ -259,7 +259,8 @@ int32_t* __fastcall Hook_CModGetVal(const void* mod_void, int32_t* out_val, int3
         int32_t orig_v = 0;
         g_orig_cmod_getval(mod_void, &orig_v, mod_id);
         if (orig_v != *out_val) {
-            g_w1_mismatches.fetch_add(1u, std::memory_order_relaxed);
+            LogSimVerifyMismatch(g_w1_mismatches, 1u,
+                "W1_CModGet mod_id=%d fast=%d orig=%d", mod_id, *out_val, orig_v);
             *out_val = orig_v;
         }
     }
@@ -360,7 +361,12 @@ const TradeDagMatrix* EnsureTradeDagBuilt(const void* trade_sys, uintptr_t nodes
     return res;
 }
 
+thread_local int tl_w1_tdag_verifying = 0;
+
 bool __fastcall Hook_IsTradeNodeDownstream(void* rcx_unused, const void* cur_node, const void* target_node, const void* trade_sys) {
+    if (tl_w1_tdag_verifying > 0) {
+        return g_orig_trade_downstream(rcx_unused, cur_node, target_node, trade_sys);
+    }
     if (cur_node == target_node) return true;
     if (!cur_node || !target_node || !trade_sys) {
         return g_orig_trade_downstream(rcx_unused, cur_node, target_node, trade_sys);
@@ -388,9 +394,12 @@ bool __fastcall Hook_IsTradeNodeDownstream(void* rcx_unused, const void* cur_nod
     const bool res = ((dag->reach[sc][st >> 6] >> (st & 63u)) & 1ULL) != 0ULL;
     SC_HOT_INC(g_w1_trade_dag_hits);
     if (g_cfg.verify_mode) {
+        ++tl_w1_tdag_verifying;
         const bool orig = g_orig_trade_downstream(rcx_unused, cur_node, target_node, trade_sys);
+        --tl_w1_tdag_verifying;
         if (orig != res) {
-            g_w1_mismatches.fetch_add(1u, std::memory_order_relaxed);
+            LogSimVerifyMismatch(g_w1_mismatches, 1u,
+                "W1_TradeDAG sc=%zu st=%zu fast=%d orig=%d", sc, st, res ? 1 : 0, orig ? 1 : 0);
             return orig;
         }
     }
@@ -610,7 +619,10 @@ void __fastcall Hook_UpdateTrust(void* self_void, uint64_t other_tag) {
             const int32_t b_fav   = *reinterpret_cast<const int32_t*>(rel + 0x20);
             g_orig_update_trust(self_void, other_tag);
             if (rel[0x1E] != b_trust || *reinterpret_cast<const int32_t*>(rel + 0x20) != b_fav) {
-                g_w1_mismatches.fetch_add(1u, std::memory_order_relaxed);
+                LogSimVerifyMismatch(g_w1_mismatches, 1u,
+                    "W1_UpdateTrust o_cid=%d trust=%u->%u fav=%d->%d",
+                    static_cast<int>(o_cid), static_cast<unsigned>(b_trust), static_cast<unsigned>(rel[0x1E]),
+                    b_fav, *reinterpret_cast<const int32_t*>(rel + 0x20));
             }
             return;
         }
@@ -704,7 +716,8 @@ __forceinline OpinionProvCacheEntry* GetOrBuildOpinionBuckets(const void* list_p
     if (lcnt <= 0) return nullptr;
 
     const uint64_t oep = GetCombinedProvOwnerEpoch() ^
-                         (static_cast<uint64_t>(g_global_epoch.load(std::memory_order_acquire)) * 0x9E3779B97F4A7C15ULL);
+                         (static_cast<uint64_t>(g_global_epoch.load(std::memory_order_acquire)) * 0x9E3779B97F4A7C15ULL) ^
+                         (g_ai_prov_desire_epoch.load(std::memory_order_acquire) * 0xBF58476D1CE4E5B9ULL);
     const uint64_t sep = g_session_epoch.load(std::memory_order_acquire) + 1ULL;
 
     if (!tl_opinion_cache) tl_opinion_cache.reset(new OpinionProvTlsCache());
@@ -748,19 +761,17 @@ __forceinline OpinionProvCacheEntry* GetOrBuildOpinionBuckets(const void* list_p
             const auto* prov = reinterpret_cast<const uint8_t*>(prov_base + static_cast<int64_t>(pid_idx) * eu4::OFF_Province_Stride);
             const int32_t pid20 = *reinterpret_cast<const int32_t*>(prov + 0x20);
             const uint64_t otag = *reinterpret_cast<const uint64_t*>(prov + 0x468);
-            if ((otag >> 56) != 0ULL) {
-                const int32_t owner_cid = static_cast<int32_t>(static_cast<int16_t>(otag >> 32));
-                if (owner_cid >= 0) {
-                    if (e.own_valid && !OpinionProvCacheEntry::Accumulate(e.own_map, e.own_used, owner_cid, weight, pid20)) {
-                        e.own_valid = false;
-                    }
-                    if (e.subj_valid && owner_cid < ccnt && carr[owner_cid]) {
-                        const uint64_t ov_tag = *reinterpret_cast<const uint64_t*>(carr[owner_cid] + 0x18F0);
-                        if ((ov_tag >> 56) != 0ULL) {
-                            const int32_t ov_cid = static_cast<int32_t>(static_cast<int16_t>(ov_tag >> 32));
-                            if (ov_cid >= 0 && !OpinionProvCacheEntry::Accumulate(e.subj_map, e.subj_used, ov_cid, weight, pid20)) {
-                                e.subj_valid = false;
-                            }
+            const int32_t owner_cid = static_cast<int32_t>(static_cast<int16_t>(otag >> 32));
+            if (owner_cid >= 0) {
+                if (e.own_valid && !OpinionProvCacheEntry::Accumulate(e.own_map, e.own_used, owner_cid, weight, pid20)) {
+                    e.own_valid = false;
+                }
+                if (e.subj_valid && owner_cid < ccnt && carr[owner_cid]) {
+                    const uint64_t ov_tag = *reinterpret_cast<const uint64_t*>(carr[owner_cid] + 0x18F0);
+                    if ((ov_tag >> 56) != 0ULL) {
+                        const int32_t ov_cid = static_cast<int32_t>(static_cast<int16_t>(ov_tag >> 32));
+                        if (ov_cid >= 0 && !OpinionProvCacheEntry::Accumulate(e.subj_map, e.subj_used, ov_cid, weight, pid20)) {
+                            e.subj_valid = false;
                         }
                     }
                 }
@@ -778,11 +789,11 @@ __forceinline OpinionProvCacheEntry* GetOrBuildOpinionBuckets(const void* list_p
 template <bool IsSubj>
 void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
                                      int32_t* out_sum, int32_t* out_extra,
-                                     int32_t* out_cnt, uint64_t target_tag) {
+                                     int32_t* out_cnt, uint64_t unused_arg6, uint64_t target_tag) {
     FnOpinionProvScan orig_fn = IsSubj ? g_orig_opinion_subj : g_orig_opinion_own;
     if (!list_ptr || !out_pids || !out_sum || !out_extra || !out_cnt ||
         *out_sum != 0 || *out_cnt != 0 || *out_extra != 0) {
-        orig_fn(out_pids, list_ptr, out_sum, out_extra, out_cnt, target_tag);
+        orig_fn(out_pids, list_ptr, out_sum, out_extra, out_cnt, unused_arg6, target_tag);
         return;
     }
     SC_HOT_INC(g_w1_opinion_calls);
@@ -793,7 +804,7 @@ void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
     OpinionProvCacheEntry* ce = GetOrBuildOpinionBuckets(list_ptr);
     const bool ok = ce && (IsSubj ? ce->subj_valid : ce->own_valid);
     if (!ok) {
-        orig_fn(out_pids, list_ptr, out_sum, out_extra, out_cnt, target_tag);
+        orig_fn(out_pids, list_ptr, out_sum, out_extra, out_cnt, unused_arg6, target_tag);
         return;
     }
     const int32_t target_cid = static_cast<int32_t>(static_cast<int16_t>(target_tag >> 32));
@@ -808,13 +819,15 @@ void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
 
     if (g_cfg.verify_mode) {
         int32_t vpids[10]{}, vsum = 0, vext = 0, vcnt = 0;
-        orig_fn(vpids, list_ptr, &vsum, &vext, &vcnt, target_tag);
+        orig_fn(vpids, list_ptr, &vsum, &vext, &vcnt, unused_arg6, target_tag);
         bool eq = (vsum == *out_sum && vext == *out_extra && vcnt == *out_cnt);
         for (int32_t i = 0; eq && i < vcnt; ++i) {
             if (vpids[i] != out_pids[i]) eq = false;
         }
         if (!eq) {
-            g_w1_mismatches.fetch_add(1u, std::memory_order_relaxed);
+            LogSimVerifyMismatch(g_w1_mismatches, 1u,
+                "W1_OpinionProv(subj=%d) cid=%d sum=%d/%d cnt=%d/%d ext=%d/%d",
+                IsSubj ? 1 : 0, target_cid, *out_sum, vsum, *out_cnt, vcnt, *out_extra, vext);
             *out_sum   = vsum;
             *out_cnt   = vcnt;
             *out_extra = vext;

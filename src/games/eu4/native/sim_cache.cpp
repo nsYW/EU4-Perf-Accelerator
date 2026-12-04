@@ -2288,87 +2288,50 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
     }
 
     const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
-    const int32_t pid  = *reinterpret_cast<const int32_t*>(pb + 0x20);
-    if (!gs || !g_prov_prune_slots || pid < 0 || static_cast<uint32_t>(pid) >= kMaxCachedProvs) {
+    if (!gs || !beg) {
         g_orig_prune_mods(prov);
         return;
     }
 
+    // Exact match to vanilla 0x9F703B..0x9F70D8:
+    // Vanilla ONLY removes a timed modifier when cur_date > exp AND DecodeEu4Date(exp).year > 1.
+    // DecodeEu4Date(43817519) = {1,12,31} (year 1, permanent), DecodeEu4Date(43817520) = {2,1,1} (year 2, expirable).
+    constexpr int32_t kYear2StartRaw = 43800000 + 2 * 365 * 24;
     const int32_t cur_date = *reinterpret_cast<const int32_t*>(gs + 0x1DD0);
-    const auto* arr = reinterpret_cast<const uintptr_t*>(beg);
-    const uintptr_t first = arr[0];
-    const uintptr_t last  = arr[cnt - 1];
+    const auto* arr = reinterpret_cast<const uint8_t* const*>(beg);
 
-    ProvPruneSlot& sl = g_prov_prune_slots[pid];
-    const uint32_t lep = sl.local_epoch.load(std::memory_order_acquire);
-    const uint32_t ses = static_cast<uint32_t>(g_session_epoch.load(std::memory_order_acquire));
-    const uint32_t sq1 = sl.seq.load(std::memory_order_acquire);
-    if ((lep & 1u) == 0u && (sq1 & 1u) == 0u) {
-        const uint32_t  c_loc = sl.cached_local;
-        const uint32_t  c_glb = sl.cached_global;
-        const uintptr_t c_beg = sl.beg;
-        const uintptr_t c_end = sl.end;
-        const uintptr_t c_fst = sl.first;
-        const uintptr_t c_lst = sl.last;
-        const int32_t   c_ld  = sl.last_date;
-        const int32_t   c_min = sl.min_expiry;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t sq2 = sl.seq.load(std::memory_order_relaxed);
-        if (sq1 == sq2 &&
-            c_loc == lep && c_glb == ses &&
-            c_beg == beg && c_end == end &&
-            c_fst == first && c_lst == last &&
-            cur_date >= c_ld &&
-            cur_date < c_min) {
-            SC_HOT_INC(g_prune_hits);
-            if (g_cfg.verify_mode) {
-                g_orig_prune_mods(prov);
-                const uintptr_t vb = *reinterpret_cast<const uintptr_t*>(pb + 0x2F0);
-                const uintptr_t ve = *reinterpret_cast<const uintptr_t*>(pb + 0x2F8);
-                if (vb != beg || ve != end) {
-                    LogSimVerifyMismatch(g_prov_tp_mismatches, 1u,
-                        "ProvPruneMods pid=%d date=%d min_exp=%d cnt=%lld->%lld",
-                        pid, cur_date, c_min, static_cast<long long>(cnt),
-                        static_cast<long long>((ve - vb) >> 3));
-                }
-            }
-            return;
+    bool any_expired = false;
+    for (intptr_t i = 0; i < cnt; ++i) {
+        const uint8_t* m = arr[i];
+        if (!m) {
+            any_expired = true;
+            break;
         }
+        const int32_t exp = *reinterpret_cast<const int32_t*>(m + 0x44);
+        if (cur_date > exp && exp >= kYear2StartRaw) {
+            any_expired = true;
+            break;
+        }
+    }
+
+    if (!any_expired) {
+        SC_HOT_INC(g_prune_hits);
+        if (g_cfg.verify_mode) {
+            g_orig_prune_mods(prov);
+            const uintptr_t vb = *reinterpret_cast<const uintptr_t*>(pb + 0x2F0);
+            const uintptr_t ve = *reinterpret_cast<const uintptr_t*>(pb + 0x2F8);
+            if (vb != beg || ve != end) {
+                const int32_t pid = *reinterpret_cast<const int32_t*>(pb + 0x20);
+                LogSimVerifyMismatch(g_prov_tp_mismatches, 1u,
+                    "ProvPruneMods(scan) pid=%d date=%d cnt=%lld->%lld",
+                    pid, cur_date, static_cast<long long>(cnt),
+                    static_cast<long long>((ve - vb) >> 3));
+            }
+        }
+        return;
     }
 
     g_orig_prune_mods(prov);
-
-    const uintptr_t nbeg = *reinterpret_cast<const uintptr_t*>(pb + 0x2F0);
-    const uintptr_t nend = *reinterpret_cast<const uintptr_t*>(pb + 0x2F8);
-    const intptr_t  ncnt = static_cast<intptr_t>(nend - nbeg) >> 3;
-    const uint32_t post_lep = sl.local_epoch.load(std::memory_order_acquire);
-    uint32_t expected_sq = sl.seq.load(std::memory_order_relaxed);
-    if ((expected_sq & 1u) == 0u &&
-        sl.seq.compare_exchange_strong(expected_sq, expected_sq + 1u, std::memory_order_acq_rel)) {
-        if (ncnt > 0 && nbeg && (post_lep & 1u) == 0u) {
-            const auto* narr = reinterpret_cast<const uint8_t* const*>(nbeg);
-            int32_t min_exp = INT32_MAX;
-            for (intptr_t i = 0; i < ncnt; ++i) {
-                if (narr[i]) {
-                    int32_t exp = *reinterpret_cast<const int32_t*>(narr[i] + 0x44);
-                    if (exp > cur_date && exp < min_exp) {
-                        min_exp = exp;
-                    }
-                }
-            }
-            sl.beg           = nbeg;
-            sl.end           = nend;
-            sl.first         = reinterpret_cast<uintptr_t>(narr[0]);
-            sl.last          = reinterpret_cast<uintptr_t>(narr[ncnt - 1]);
-            sl.min_expiry    = min_exp;
-            sl.last_date     = cur_date;
-            sl.cached_global = static_cast<uint32_t>(g_session_epoch.load(std::memory_order_acquire));
-            sl.cached_local  = post_lep;
-        } else {
-            sl.cached_local = 0;
-        }
-        sl.seq.store(expected_sq + 2u, std::memory_order_release);
-    }
 }
 
 void __fastcall Hook_UpdateTradeRouteClear(void* ctry) {
@@ -3025,8 +2988,11 @@ bool InstallHookSpec(const eu4::HookSpec& sp, FnPtr detour, FnPtr* out_orig) {
     return eu4::InstallNear5Typed(g_eu4_base, sp, detour, out_orig);
 }
 
+std::atomic<uint64_t> g_ai_prov_desire_epoch{1};
+
 #include "sim_cache_wave1.inl"
 #include "sim_cache_wave2.inl"
+#include "sim_cache_wave3.inl"
 
 }
 
@@ -3046,6 +3012,10 @@ uint64_t PackMilAccessKey(int16_t taker_idx, int16_t giver_idx, uint8_t chk_cond
            (static_cast<uint64_t>(chk_cond != 0 ? 1u : 0u) << 32) |
            (static_cast<uint64_t>(chk_alt != 0 ? 1u : 0u) << 33) |
            (static_cast<uint64_t>(giver_valid != 0 ? 1u : 0u) << 34);
+}
+
+uint64_t PackAdjDepthKey(uint16_t prov_id, uint8_t rem_depth, uint16_t country_idx, uint8_t inc_cores) {
+    return PackAdjDepthKeyImpl(prov_id, rem_depth, country_idx, inc_cores);
 }
 
 uint64_t GetAiFmEpoch() {
@@ -3119,6 +3089,18 @@ void EndMilAccessMutation() {
 
 void RegisterProvOwnerCounter(const std::atomic<uint64_t>* counter_ptr) {
     g_ext_prov_owner_dirty.store(counter_ptr, std::memory_order_release);
+}
+
+void RegisterProvCoreClaimCounter(const std::atomic<uint64_t>* cc_counter_ptr) {
+    g_ext_prov_cc_dirty.store(cc_counter_ptr, std::memory_order_release);
+    if (g_w3_adj_cache) {
+        const std::atomic<uint64_t>* ow_ext = g_ext_prov_owner_dirty.load(std::memory_order_acquire);
+        g_w3_adj_cache->Reset(ComputeW3AdjRawEpoch(ow_ext, cc_counter_ptr));
+    }
+}
+
+void NotifyAiProvDesireMutated() {
+    g_ai_prov_desire_epoch.fetch_add(1u, std::memory_order_release);
 }
 
 void InvalidateSimCachesGlobal() {
@@ -3330,6 +3312,7 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
 
     InitWave1Hooks(eu4_base);
     InitWave2Hooks(eu4_base);
+    InitWave3Hooks(eu4_base);
 
     if (cfg.log_path[0]) {
         char buf[560];
@@ -3395,6 +3378,7 @@ void ShutdownSimCache(bool process_terminating) {
     g_w1_trust_installed      = false;
     g_w1_opinion_installed    = false;
     ShutdownWave2Hooks(process_terminating);
+    ShutdownWave3Hooks(process_terminating);
     if (!process_terminating) {
         AcquireSRWLockExclusive(&g_tbb1_build_lock);
         const DailyTbb1Snap* t1 = g_tbb1_pub_snap.exchange(nullptr, std::memory_order_acq_rel);
@@ -3515,6 +3499,13 @@ SimCacheStats GetSimCacheStats() {
     s.w2_geo_trig_calls          = g_w2_geo_trig_calls.load(std::memory_order_relaxed);
     s.w2_geo_trig_hits           = g_w2_geo_trig_hits.load(std::memory_order_relaxed);
     s.w2_mismatches              = g_w2_mismatches.load(std::memory_order_relaxed);
+    s.w3_ws_calls                = g_w3_ws_calls.load(std::memory_order_relaxed);
+    s.w3_ws_hits                 = g_w3_ws_hits.load(std::memory_order_relaxed);
+    s.w3_adj_calls               = g_w3_adj_calls.load(std::memory_order_relaxed);
+    s.w3_adj_hits                = g_w3_adj_hits.load(std::memory_order_relaxed);
+    s.w3_aiw_calls               = g_w3_aiw_calls.load(std::memory_order_relaxed);
+    s.w3_aiw_hits                = g_w3_aiw_hits.load(std::memory_order_relaxed);
+    s.w3_mismatches              = g_w3_mismatches.load(std::memory_order_relaxed);
     return s;
 }
 

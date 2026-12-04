@@ -1055,6 +1055,86 @@ void TestV304AppendedEngineComponents() {
     std::printf("[PASS] v3.0.4 Appended 5-Engine Components (StaticPtrCache + MsvcStringMapMirror + AttrBitset256 + ClausewitzRNG + GeoSemiJoin + PeView LoaderLock Guard) verified\n");
 }
 
+void TestAtomicEpochBitCacheMultiThread() {
+    auto cache = std::make_unique<eng::algo::AtomicEpochBitCache<10u, 37u>>();
+    cache->Reset(10u);
+
+    // Out-of-range key and under-base epoch must be rejected
+    {
+        auto bad_k = cache->Prepare(10u, (1ULL << 37) | 1ULL);
+        auto bad_e = cache->Prepare(9u, 1ULL);
+        auto bad_w = cache->Prepare(10u + eng::algo::AtomicEpochBitCache<10u, 37u>::kMaxEpochOff, 1ULL);
+        CHECK(!bad_k.valid, "AtomicEpochBitCache rejects key exceeding kKeyBits");
+        CHECK(!bad_e.valid, "AtomicEpochBitCache rejects raw_ep < base_ep");
+        CHECK(!bad_w.valid, "AtomicEpochBitCache rejects ep_off >= kMaxEpochOff");
+    }
+
+    // Stale snapshot prepared BEFORE Reset() must NEVER hit AFTER Reset() even with same relative ep_off
+    {
+        auto pre_snap = cache->Prepare(10u, 0x12345ULL);
+        CHECK(pre_snap.valid, "AtomicEpochBitCache valid pre-reset snap");
+        cache->Reset(100u);
+        cache->Store(pre_snap, 1u);
+        auto post_snap = cache->Prepare(100u, 0x12345ULL);
+        uint8_t bit = 9u;
+        CHECK(!cache->TryLookup(post_snap, bit), "AtomicEpochBitCache salt blocks stale pre-reset Store");
+        cache->Store(post_snap, 0u);
+        CHECK(cache->TryLookup(post_snap, bit) && bit == 0u, "AtomicEpochBitCache post-reset Store/Lookup exact");
+    }
+
+    std::atomic<uint64_t> epoch{200u};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> mismatches{0};
+    cache->Reset(200u);
+
+    auto writer = [&](uint32_t wid) {
+        for (uint32_t i = 0; i < 40000; ++i) {
+            if (wid == 0 && (i % 5000u) == 4999u) {
+                uint64_t next_ep = epoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                if ((i % 15000u) == 14999u) {
+                    cache->Reset(next_ep);
+                }
+            }
+            const uint64_t ep = epoch.load(std::memory_order_acquire);
+            const uint64_t k  = (static_cast<uint64_t>((i + wid * 31u) & 511u) << 5) | (i & 31u);
+            const uint8_t  v  = static_cast<uint8_t>((k ^ ep) & 1ULL);
+            auto snap = cache->Prepare(ep, k);
+            if (snap.valid && epoch.load(std::memory_order_acquire) == ep) {
+                cache->Store(snap, v);
+            }
+        }
+    };
+
+    auto reader = [&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            const uint64_t ep = epoch.load(std::memory_order_acquire);
+            for (uint64_t k = 0; k < 256; ++k) {
+                auto snap = cache->Prepare(ep, k);
+                uint8_t bit = 0;
+                if (cache->TryLookup(snap, bit) && epoch.load(std::memory_order_acquire) == ep) {
+                    hits.fetch_add(1u, std::memory_order_relaxed);
+                    const uint8_t expected = static_cast<uint8_t>((k ^ ep) & 1ULL);
+                    if (bit != expected) {
+                        mismatches.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    };
+
+    std::thread r1(reader), r2(reader);
+    std::thread w1(writer, 0u), w2(writer, 1u);
+    w1.join(); w2.join();
+    stop.store(true, std::memory_order_release);
+    r1.join(); r2.join();
+
+    CHECK(mismatches.load() == 0 && hits.load() > 0, "AtomicEpochBitCache 4-thread stress 0 mismatches");
+    std::printf("[PASS] algo_core::AtomicEpochBitCache 4-thread stress + Reset salt verified (hits=%llu, mm=%llu)\n",
+                static_cast<unsigned long long>(hits.load()),
+                static_cast<unsigned long long>(mismatches.load()));
+}
+
 }
 
 int main() {
@@ -1062,6 +1142,7 @@ int main() {
     TestFixedPointAndJominiScale();
     TestUmbraAndBloom();
     TestSeqlockRingMultiThread();
+    TestAtomicEpochBitCacheMultiThread();
     TestKSwiIndexAvx2VsScalar();
     TestDeterministicCommitBuffer();
     TestEngineCorePrimitives();

@@ -984,7 +984,18 @@ bool RunV21ZipAndCrLfTests() {
         }
         eu4_simcache::BeginMilAccessMutation();
         eu4_simcache::EndMilAccessMutation();
-        printf("[PASS] v2.2+v3.5 SimCache RelStrength + MilAccess key packing & O(1) epoch invalidation verified!\n");
+        uint64_t a1 = eu4_simcache::PackAdjDepthKey(100, 0, 42, 0);
+        uint64_t a2 = eu4_simcache::PackAdjDepthKey(100, 0, 42, 1);
+        uint64_t a3 = eu4_simcache::PackAdjDepthKey(100, 1, 42, 0);
+        uint64_t a4 = eu4_simcache::PackAdjDepthKey(100, 0, 43, 0);
+        uint64_t a5 = eu4_simcache::PackAdjDepthKey(101, 0, 42, 0);
+        uint64_t a6 = eu4_simcache::PackAdjDepthKey(0xFFFFu, 15u, 0xFFFFu, 1u);
+        if (a1 == a2 || a1 == a3 || a1 == a4 || a1 == a5 || a2 == a3 || (a6 >> 37) != 0ULL) {
+            printf("[FAIL] Wave3 PackAdjDepthKey collision or overflow!\n");
+            return false;
+        }
+        eu4_simcache::NotifyAiProvDesireMutated();
+        printf("[PASS] v2.2+v3.5+Wave3 SimCache RelStrength + MilAccess + AdjDepth key packing & O(1) epoch invalidation verified!\n");
     }
 
     {
@@ -1214,7 +1225,8 @@ int main(int argc, char** argv) {
         &eu4::kHookLargeFileDtor, &eu4::kHookLargeFileStart,
         &eu4::kHookLargeFileAccept, &eu4::kHookLargeFileSendNext,
         &eu4::kHookLargeFileUpdate, &eu4::kHookNakamaSend,
-        &eu4::kHookReaderReadBlob, &eu4::kHookWriterWriteBlob
+        &eu4::kHookReaderReadBlob, &eu4::kHookWriterWriteBlob,
+        &eu4::kHookCalcBaseWarScore, &eu4::kHookIsWithinAdjDepth, &eu4::kHookCalcAiProvWeight
     };
     int inline_ok = 0;
     for (const auto* s : inline_specs) {

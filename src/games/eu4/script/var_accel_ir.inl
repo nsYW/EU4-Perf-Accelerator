@@ -464,8 +464,7 @@ bool __fastcall FastTrig_IsEoC_1CF1018(void* trig, void* scope, uint64_t a3, uin
     uintptr_t gs = *reinterpret_cast<const uintptr_t*>(g_eu4_base + eu4::RVA_g_GameState);
     if (!gs) return g_fn_orig_is_eoc(trig, scope, a3, a4);
     const uint64_t eoc_tag = *reinterpret_cast<const uint64_t*>(gs + 0x1B50);
-    const bool is_eoc = ((eoc_tag >> 56) != 0ULL) &&
-                        (static_cast<int16_t>(eoc_tag >> 32) == static_cast<int16_t>(tag >> 32));
+    const bool is_eoc = (static_cast<int16_t>(eoc_tag >> 32) == static_cast<int16_t>(tag >> 32));
     HOT_INC(g_fast_native_trig_hits);
     return is_eoc == (reinterpret_cast<const uint8_t*>(trig)[0x68] != 0);
 }
@@ -503,12 +502,19 @@ bool __fastcall FastTrig_Continent_1CFB310(void* trig, void* scope, uint64_t a3,
     uint32_t flg = *reinterpret_cast<const uint32_t*>(tr + 0x60);
     if ((flg & 0x4000u) != 0 && (flg & ~0x4000u) == 0x0004u) {
         const uint8_t* prev_sc = *reinterpret_cast<const uint8_t* const*>(sc + 0x20);
-        int32_t sp = prev_sc ? *reinterpret_cast<const int32_t*>(prev_sc + 0x28) : 0;
-        if (sp > 0 && static_cast<uint32_t>(sp) < kMaxProvinces) {
-            const auto* p1 = reinterpret_cast<const uint8_t*>(prov_arr + static_cast<int64_t>(pid) * eu4::OFF_Province_Stride);
-            const auto* p2 = reinterpret_cast<const uint8_t*>(prov_arr + static_cast<int64_t>(sp) * eu4::OFF_Province_Stride);
-            HOT_INC(g_fast_native_trig_hits);
-            return *reinterpret_cast<const void* const*>(p1 + 0x560) == *reinterpret_cast<const void* const*>(p2 + 0x560);
+        // Vanilla 0xC54E38..0xC54E78 resolves PREV's country tag -> capital->continent FIRST,
+        // only falling back to prev_sc->pid if capital->continent is null.
+        const uint64_t ptag = prev_sc
+            ? *reinterpret_cast<const uint64_t*>(prev_sc + (prev_sc[0x4B] ? 0x44u : 0x2Cu))
+            : 0ULL;
+        if ((ptag >> 56) == 0ULL) {
+            int32_t sp = prev_sc ? *reinterpret_cast<const int32_t*>(prev_sc + 0x28) : 0;
+            if (sp > 0 && static_cast<uint32_t>(sp) < kMaxProvinces) {
+                const auto* p1 = reinterpret_cast<const uint8_t*>(prov_arr + static_cast<int64_t>(pid) * eu4::OFF_Province_Stride);
+                const auto* p2 = reinterpret_cast<const uint8_t*>(prov_arr + static_cast<int64_t>(sp) * eu4::OFF_Province_Stride);
+                HOT_INC(g_fast_native_trig_hits);
+                return *reinterpret_cast<const void* const*>(p1 + 0x560) == *reinterpret_cast<const void* const*>(p2 + 0x560);
+            }
         }
     }
     return g_fn_orig_continent(trig, scope, a3, a4);
@@ -1681,6 +1687,39 @@ __forceinline bool VerifyTrigOrReturn(const char* name, void* obj, bool fast_res
     return fast_res;
 }
 
+void LogLogicTrigMismatchDetail(void* trig_void, CompiledTrigger* ct, void* scope,
+                                bool fast_r, bool orig_r, bool dirty_before) {
+    static std::atomic<uint32_t> s_detail_logged{0};
+    const uint32_t n = s_detail_logged.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n > 16u || !trig_void || !ct || !scope) return;
+    const auto* sc = reinterpret_cast<const uint8_t*>(scope);
+    const int32_t pid = *reinterpret_cast<const int32_t*>(sc + 0x28);
+    const uint64_t tag = *reinterpret_cast<const uint64_t*>(sc + (sc[0x4B] ? 0x44u : 0x2Cu));
+    const int16_t cid = ((tag >> 56) != 0) ? static_cast<int16_t>(tag >> 32) : static_cast<int16_t>(-1);
+    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(trig_void) - g_eu4_base;
+    const auto* tr = reinterpret_cast<const uint8_t*>(trig_void);
+    const int32_t ch_cnt = *reinterpret_cast<const int32_t*>(tr + 0x14);
+    const uint8_t exp_b = (vt == (g_vtbl_and_bool_wrap - g_eu4_base)) ? tr[0xA0] : 0xFFu;
+    char buf[768];
+    int pos = sprintf_s(
+        buf,
+        "[TRIG_VERIFY DETAIL #%u] vtbl=+0x%llX fast=%d orig=%d ops=%u cr=%u nat=%u var=%u jit=%d dirty=%d pid=%d cid=%d ch=%d a0=%u |",
+        n, static_cast<unsigned long long>(vt), fast_r ? 1 : 0, orig_r ? 1 : 0,
+        ct->count, ct->const_result, ct->has_native_trig, ct->uses_vars,
+        ct->jit_fn.load(std::memory_order_acquire) ? 1 : 0, dirty_before ? 1 : 0,
+        pid, static_cast<int>(cid), ch_cnt, static_cast<unsigned>(exp_b));
+    const uint32_t max_ops = (ct->count < 8u) ? ct->count : 8u;
+    for (uint32_t i = 0; i < max_ops && pos > 0 && pos < static_cast<int>(sizeof(buf)) - 64; ++i) {
+        const MicroOp& m = ct->ops[i];
+        uintptr_t mvt = m.native_ptr ? (*reinterpret_cast<const uintptr_t*>(m.native_ptr) - g_eu4_base) : 0;
+        pos += sprintf_s(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+                         " [%u:op%u,f%u,vt+0x%llX,l%u]",
+                         i, static_cast<unsigned>(m.op), static_cast<unsigned>(m.flags),
+                         static_cast<unsigned long long>(mvt), static_cast<unsigned>(m.lhs_id));
+    }
+    LogLine(g_cfg.log_path, buf);
+}
+
 template <int LogicMode>
 bool __fastcall DetourLogicTrigger(void* trig_void, void* scope, uint64_t a3, uint64_t a4) {
     FnTrigEval orig_fn = (LogicMode == 0) ? g_orig_and_trig
@@ -1702,12 +1741,19 @@ bool __fastcall DetourLogicTrigger(void* trig_void, void* scope, uint64_t a3, ui
     }
 
     if (g_cfg.verify_rk && t_in_trig_verify == 0) {
+        const bool dirty_before = HasAnyDirtyBatch();
         ++t_in_trig_verify;
         const bool fast_r = EvalCompiledTrigger(ct, scope);
+        const bool prev_force = t_force_native_trig;
+        t_force_native_trig = true;
+        const bool orig_r = orig_fn(trig_void, scope, a3, a4);
+        t_force_native_trig = prev_force;
         --t_in_trig_verify;
-        return VerifyTrigOrReturn("LogicTrig", trig_void, fast_r, [&] {
-            return orig_fn(trig_void, scope, a3, a4);
-        });
+        RecordTrigVerify("LogicTrig", trig_void, fast_r, orig_r);
+        if (fast_r != orig_r) {
+            LogLogicTrigMismatchDetail(trig_void, ct, scope, fast_r, orig_r, dirty_before);
+        }
+        return orig_r;
     }
 
     return EvalCompiledTrigger(ct, scope);
@@ -1755,7 +1801,9 @@ __forceinline bool FastResolveScopeSwitch(uint8_t* new_scope, void* parent_scope
             if (!src || src[0x34] == 0) return false;
             int32_t spid = *reinterpret_cast<const int32_t*>(src + 0x28);
             uint64_t stag = *reinterpret_cast<const uint64_t*>(src + (src[0x4B] ? 0x44u : 0x2Cu));
-            if (spid == 0 && (stag >> 56) == 0) return false;
+            uint32_t s54 = *reinterpret_cast<const uint32_t*>(src + 0x54);
+            uint32_t s58 = *reinterpret_cast<const uint32_t*>(src + 0x58);
+            if (spid == 0 && (stag >> 56) == 0 && s54 == 0 && s58 == 0) return false;
             memset(new_scope, 0, 0xD0);
             *reinterpret_cast<uintptr_t*>(new_scope + 0x00) = g_eu4_base + eu4::RVA_Vtbl_CEventScope;
             *reinterpret_cast<uint32_t*>(new_scope + 0x08)  = 0x165u;

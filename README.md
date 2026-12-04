@@ -1,4 +1,4 @@
-# EU4 Performance Accelerator `v3.1.0` (Steam `1.37.5.0` / GOG `1.37.5.2` x64)
+# EU4 Performance Accelerator `v3.1.1` (Steam `1.37.5.0` / GOG `1.37.5.2` x64)
 
 **English** | [简体中文](README_CN.md)
 
@@ -12,7 +12,7 @@ A native Windows x64 C++ performance plugin for **Europa Universalis IV Steam `1
 It eliminates algorithmic, threading, script-interpreter, rendering-coupling, I/O, memory-allocation, and MP save-transfer bottlenecks inside the Clausewitz engine and script-heavy total conversions (**MEIOU & Taxes 3.0**, **Anbennar**, **Fengyun 2000**, **Voltaire's Nightmare**, and **Vanilla**), under strict compatibility guarantees:
 - Does not modify any base-game or mod `.txt` script files.
 - Does not skip simulation days, simplify AI evaluation, or alter save formats / checksums.
-- Preserves 100% deterministic execution order, verified with **>1.1 billion** live shadow checks and full dual-save consistency audits across **M&T 3.0 (11.15M province variables)** and **Anbennar (7,038 provinces)** yielding **0 systematic mismatches**.
+- Preserves 100% deterministic execution order, verified with **>2.3 billion** live `verify_rk = 1` shadow checks across **M&T 3.0 (>1.1B checks, 0 mismatches)** and **Anbennar (>1.2B checks incl. 430M triggers, 0 mismatches)** plus full dual-save consistency audits yielding **0 systematic discrepancies**.
 
 ---
 
@@ -54,7 +54,7 @@ All measurements were recorded at Speed 5 on identical hardware via `QueryPerfor
 
 ---
 
-## Complete Optimization Catalog (`v3.1.0`)
+## Complete Optimization Catalog (`v3.1.1`)
 
 Every optimization targets a verified Clausewitz bottleneck under strict **100% bit-exact** equivalence.
 
@@ -77,9 +77,9 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
 6. **120-Slot `CalcMod_Pass2` Dispatcher & Duplicate Modifier Reset Guard**
    - **Paradox Limitation**: `CountryCalcMod` and `Pass2` destroy and reconstruct the 28 KB `CCountryModifiers` object twice in 50 instructions (and monthly on dead tags), while province modifier passes pay heavy branch overhead across 36+ slots.
    - **Improvement**: Guards redundant resets with a 3-field clean check and accelerates hot province/country modifier passes via a 120-slot inline dispatcher plus seqlock-ring slot caches (`5.44×` `ProvCalcMod`).
-7. **Lock-Free `SimCache` Suite (11 Epoch-Stamped Caches)**
-   - **Paradox Limitation**: Daily and AI ticks recompute identical `ProvDev`, `Unrest`, `TradePower`, `FortLevel`, `Winter`, `BorderDist`, `ProvPrune`, `MilAccess`, `RelStrength`, `LoyaltyEquil`, `OpinProv`, and `IsInSameFederation` queries millions of times within the same state epoch.
-   - **Improvement**: Memoizes all 11 pure queries in epoch-validated seqlock rings and scoped buckets with exact write-barrier invalidation (`82%–100%` hit rates, `0` mismatches).
+7. **Lock-Free `SimCache` Suite (14 Epoch-Stamped Caches, incl. Late-Game `AI_FM` Wave 3)**
+   - **Paradox Limitation**: Daily and late-game AI ticks recompute identical `ProvDev`, `Unrest`, `TradePower`, `FortLevel`, `Winter`, `BorderDist`, `ProvPrune`, `MilAccess`, `RelStrength`, `LoyaltyEquil`, `OpinProv`, `IsInSameFederation`, `CalcBaseWarScoreCost`, `IsWithinAdjacentDepth`, and `CalcAiProvDesireWeight` queries tens of millions of times within the same state epoch.
+   - **Improvement**: Memoizes all 14 pure queries in epoch-validated seqlock rings, `AtomicEpochBitCache` (256K wait-free slots), and scoped buckets with exact write-barrier invalidation (`WarScore` `83%` hit, late-game M&T `1810→1820` `-14.1%` / `AI_FM -22.5%`, `0` mismatches).
 8. **AI Province Scoring, Diplomatic AI Memoization & Frameless Leaf Fast-Paths**
    - **Paradox Limitation**: `CalcProvinceValue` dispatches TBB across ~7,000 tiles (`99.9%` returning 0) with an `O(P²)` harmonize scan, `AI_ForeignMinister` re-evaluates `ROOT`-invariant conditions per target, and 5 diplomatic/estate helpers build stack frames before hitting empty lists.
    - **Improvement**: Prefilters static land/owned/discovered tiles with `O(1)` harmonize lookup (`-94.8%` calls), memoizes `ROOT`-invariant diplomatic checks (`-29.8%`), and installs frameless leaf fast-paths for empty targets.
@@ -196,13 +196,13 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
 
 ## Verification
 
-- **Live Shadow Verification (`verify_rk = 1`, >1.1 Billion checks → `0 mismatches`)**: Full multi-year shadow verification across triggers (`638.8M`), lexing (`327.1M`), `RefreshKnowledge` (`67.7M`), monthly relation loops (`550M+`), `SimCache` + `CalcMod` + native fast paths, `ZipAccel` exact CRC32, and `ThreadPoolAccel` (`104.3M` iters / `0` fallbacks).
+- **Live Shadow Verification (`verify_rk = 1`, >2.3 Billion checks → `0 mismatches`)**: Verified zero mismatches across both **M&T 3.0** (`>1.1B` live checks) and **Anbennar** (`>1.2B` live checks including `430.2M` triggers, `293.3M` Wave 1, `352.8M` Wave 2, `6.1M` Wave 3, `65.2M` `RefreshKnowledge`, `125.6M` N3/N5 relation loops, `84.7M` lexing, `ZipAccel` exact CRC32, and `ThreadPoolAccel` `0` fallbacks).
 - **Full-World Dual-Save Consistency Audits (OFF vs ON)**:
   - **M&T 3.0**: Audited all **5,657 provinces** (`11,151,793` province variables, `138,606` province flags, `105,891` province modifiers) and **1,327 countries** (`Demesne_in_*`, `Cores_on_*`, economy/population/CE variables) → **0 systematic discrepancies**.
   - **Anbennar**: Audited all **7,038 provinces** (racial minorities, province flags/modifiers/variables, ownership/dev) and **1,872 countries** (`58,133` country variables, `7,280` modifiers) → **0 systematic discrepancies**.
 - **5 Automated Offline & Formal Gates (100% Green)**:
-  - `test_engines_standalone.exe` & `test_offline.exe`: Standalone 4-engine tests, `650/650` Dynamic SigEngine resolution (`19.4 ms` cold / `0.24 ms` warm), `108,028` JIT checks, AVX2 guard-page/CRLF fuzzing, 500K fixed-point fuzzing, 8T `zlib-ng`/`libdeflate` & PKZIP 2.0 hotjoin round-trips, MP sliding-window state machine, 16-thread `mimalloc` stress, and all `17` `version.dll` proxy exports.
-  - `tools/audit_hook_boundaries.py`: Capstone x64 disassembly audit of all **`138/138`** production inline `HookSpec` entries (`0` misaligned lengths, `0` RIP-relative/branch hazards).
+  - `test_engines_standalone.exe` & `test_offline.exe`: Standalone 4-engine tests (incl. `AtomicEpochBitCache` 4-thread stress), `653/653` Dynamic SigEngine resolution (`Steam 1.37.5.0` & `GOG 1.37.5.2`), `108,028` JIT checks, AVX2 guard-page/CRLF fuzzing, 500K fixed-point fuzzing, 8T `zlib-ng`/`libdeflate` & PKZIP 2.0 hotjoin round-trips, MP sliding-window state machine, 16-thread `mimalloc` stress, and all `17` `version.dll` proxy exports.
+  - `tools/audit_hook_boundaries.py`: Capstone x64 disassembly audit of all **`141/141`** production inline `HookSpec` entries (`0` misaligned lengths, `0` RIP-relative/branch hazards).
   - `tools/verify_formal_z3.py`: Z3 SMT `QF_BV` (**8/8 PROVED**) formal proofs for fixed-point arithmetic, 256-bit K-SWI zero-false-negative masks, bit-packing injectivity, and `FixedSqrt`.
   - `tools/audit_pe_imports.py`: Verifies **0 Win8+ static imports** across all built DLLs (Windows 7 SP1 x64 safe).
 

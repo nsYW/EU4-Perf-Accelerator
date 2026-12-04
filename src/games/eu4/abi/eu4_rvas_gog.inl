@@ -550,6 +550,9 @@ inline void ApplyGog13752Rvas() {
     kHookAreaTrig.rva = 0xC550D0;
     kHookRegionTrig.rva = 0xC55DD0;
     kHookProvGroupTrig.rva = 0xC56690;
+    kHookCalcBaseWarScore.rva = 0xA18310;
+    kHookIsWithinAdjDepth.rva = 0xA21120;
+    kHookCalcAiProvWeight.rva = 0xA267D0;
     kVHookSetVarEff.slot_rva = 0x1C7BC98; kVHookSetVarEff.fn_rva = 0x662CD0;
     kVHookChangeVarEff.slot_rva = 0x1C7B870; kVHookChangeVarEff.fn_rva = 0x6631A0;
     kVHookSubVarEff.slot_rva = 0x1C7B908; kVHookSubVarEff.fn_rva = 0x663710;
@@ -1170,6 +1173,9 @@ inline void ApplySteam13750Rvas() {
     kHookAreaTrig.rva = 0xC56920;
     kHookRegionTrig.rva = 0xC57620;
     kHookProvGroupTrig.rva = 0xC57EE0;
+    kHookCalcBaseWarScore.rva = 0xA19330;
+    kHookIsWithinAdjDepth.rva = 0xA22140;
+    kHookCalcAiProvWeight.rva = 0xA277F0;
     kVHookSetVarEff.slot_rva = 0x1C92C28; kVHookSetVarEff.fn_rva = 0x663200;
     kVHookChangeVarEff.slot_rva = 0x1C92CC0; kVHookChangeVarEff.fn_rva = 0x6636D0;
     kVHookSubVarEff.slot_rva = 0x1C92D58; kVHookSubVarEff.fn_rva = 0x663C40;

@@ -115,6 +115,13 @@ struct SimCacheStats {
     uint64_t w2_geo_trig_calls          = 0;
     uint64_t w2_geo_trig_hits           = 0;
     uint64_t w2_mismatches              = 0;
+    uint64_t w3_ws_calls                = 0;
+    uint64_t w3_ws_hits                 = 0;
+    uint64_t w3_adj_calls               = 0;
+    uint64_t w3_adj_hits                = 0;
+    uint64_t w3_aiw_calls               = 0;
+    uint64_t w3_aiw_hits                = 0;
+    uint64_t w3_mismatches              = 0;
 };
 
 void PushSuppressProvCalcMod();
@@ -146,9 +153,12 @@ void BeginMilAccessMutation();
 void EndMilAccessMutation();
 
 void RegisterProvOwnerCounter(const std::atomic<uint64_t>* counter_ptr);
+void RegisterProvCoreClaimCounter(const std::atomic<uint64_t>* cc_counter_ptr);
+void NotifyAiProvDesireMutated();
 
 uint64_t PackRelStrengthKey(int16_t cid_a, int16_t cid_b, uint8_t valid_b, uint16_t flags9);
 uint64_t PackMilAccessKey(int16_t taker_idx, int16_t giver_idx, uint8_t chk_cond, uint8_t chk_alt, uint8_t giver_valid);
+uint64_t PackAdjDepthKey(uint16_t prov_id, uint8_t rem_depth, uint16_t country_idx, uint8_t inc_cores);
 
 bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg);
 void ShutdownSimCache(bool process_terminating = false);

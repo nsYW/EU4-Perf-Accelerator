@@ -862,6 +862,7 @@ uint64_t __fastcall DetourCountryReset(uint64_t country, uint64_t a2, uint64_t a
     if (ctry_tbl) InvalidateTable(ctry_tbl);
     uint64_t r = g_orig_country_reset(country, a2, a3, a4);
     if (ctry_tbl) InvalidateTable(ctry_tbl);
+    InvalidateCountryFlagIndex();
     g_pure_any_ctry_epoch.fetch_add(1, std::memory_order_release);
     return r;
 }
@@ -885,6 +886,9 @@ uint64_t __fastcall DetourNativeMutGlobal(uint64_t a1, uint64_t a2, uint64_t a3,
     --t_bypass_flat_vars;
     InvalidateAllCountryTables();
     InvalidateAllProvinceTables();
+    InvalidateCountryFlagIndex();
+    InvalidateProvFlagIndex();
+    g_global_flag_epoch.fetch_add(1u, std::memory_order_release);
     g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
     return r;
 }
@@ -907,6 +911,9 @@ uint64_t __fastcall DetourChangeTags(uint64_t a1, uint64_t a2, uint64_t a3, uint
         : g_orig_change_tags(a1, a2, a3, a4);
     eu4_rk::MarkWorldReligDirty();
     eu4_simcache::InvalidateSimCachesGlobal();
+    InvalidateCountryFlagIndex();
+    InvalidateProvFlagIndex();
+    g_global_flag_epoch.fetch_add(1, std::memory_order_release);
     g_pure_any_ctry_epoch.fetch_add(1, std::memory_order_release);
     return r;
 }
@@ -1250,6 +1257,16 @@ void WriteAccelSummary() {
                         static_cast<unsigned long long>(sc.w2_geo_trig_hits), static_cast<unsigned long long>(sc.w2_geo_trig_calls),
                         static_cast<unsigned long long>(sc.w2_mismatches));
             }
+            if (sc.w3_ws_calls > 0 || sc.w3_adj_calls > 0 || sc.w3_aiw_calls > 0 || sc.w3_mismatches > 0) {
+                fprintf(f, "  Wave3-LateAI Live    : WarScore=%.1f%%(%llu/%llu) AdjDepth=%.1f%%(%llu/%llu) AiProvW=%.1f%%(%llu/%llu) mm=%llu\n",
+                        sc.w3_ws_calls ? (100.0 * static_cast<double>(sc.w3_ws_hits) / static_cast<double>(sc.w3_ws_calls)) : 0.0,
+                        static_cast<unsigned long long>(sc.w3_ws_hits), static_cast<unsigned long long>(sc.w3_ws_calls),
+                        sc.w3_adj_calls ? (100.0 * static_cast<double>(sc.w3_adj_hits) / static_cast<double>(sc.w3_adj_calls)) : 0.0,
+                        static_cast<unsigned long long>(sc.w3_adj_hits), static_cast<unsigned long long>(sc.w3_adj_calls),
+                        sc.w3_aiw_calls ? (100.0 * static_cast<double>(sc.w3_aiw_hits) / static_cast<double>(sc.w3_aiw_calls)) : 0.0,
+                        static_cast<unsigned long long>(sc.w3_aiw_hits), static_cast<unsigned long long>(sc.w3_aiw_calls),
+                        static_cast<unsigned long long>(sc.w3_mismatches));
+            }
             uint64_t tot_pcm_cyc = 0;
             int idx_pcm[36];
             for (int i = 0; i < 36; ++i) { tot_pcm_cyc += sc.pcm_slot_cyc[i]; idx_pcm[i] = i; }
@@ -1512,7 +1529,7 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
         else if (dt_pred.day == 2) ph = eu4_xray::PHASE_MONTH2;
         else ph = eu4_xray::PHASE_NORMAL;
     }
-    const bool want_timing = g_cfg.log_bench || g_cfg.deep_xray;
+    const bool want_timing = g_cfg.log_bench || g_cfg.deep_xray || g_cfg.auto_exit_days > 0;
     LARGE_INTEGER q0{}, q1{};
     uint64_t tsc0 = 0, tsc1 = 0;
     if (want_timing) {
@@ -1576,6 +1593,21 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
         if (g_cfg.deep_xray) {
             eu4_xray::WriteDeepXRayReport();
         }
+    }
+    if (g_cfg.auto_exit_days > 0 && g_bench.days >= g_cfg.auto_exit_days) {
+        if (g_cfg.log_bench) {
+            WriteAccelSummary();
+            mt_custom::FlushMtCustomStats();
+        }
+        if (g_cfg.deep_xray) {
+            eu4_xray::WriteDeepXRayReport();
+        }
+        char ebuf[180];
+        sprintf_s(ebuf, EU4_PERF_LOG_PREFIX " [AutoExit] Reached auto_exit_days=%u (total=%.2fs); flushing logs & exiting.",
+                  g_cfg.auto_exit_days, g_bench.total_ms / 1000.0);
+        LogLine(g_cfg.log_path, ebuf);
+        eu4_log::FlushAll();
+        ExitProcess(0);
     }
     return ret;
 }

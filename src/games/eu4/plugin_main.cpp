@@ -281,6 +281,7 @@ void InitPlugin(HMODULE hMod) {
         acfg.fast_ai_prov_val       = (GetPrivateProfileIntA("universal", "fast_ai_prov_val", 1, ini) != 0);
         acfg.fast_parser            = (GetPrivateProfileIntA("universal", "fast_parser", 1, ini) != 0);
         acfg.verify_rk              = (GetPrivateProfileIntA("universal", "verify_rk", 0, ini) != 0);
+        acfg.auto_exit_days         = static_cast<uint32_t>(GetPrivateProfileIntA("accel", "auto_exit_days", 0, ini));
 
         char min_ms_buf[32] = {};
         GetPrivateProfileStringA("profile", "log_min_day_ms", "2.0", min_ms_buf, sizeof(min_ms_buf), ini);
