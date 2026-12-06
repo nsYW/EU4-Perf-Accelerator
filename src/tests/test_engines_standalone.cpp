@@ -46,6 +46,7 @@
 #include "vfs_dir_index.h"
 #include "deferred_checksum.h"
 #include "modifier_pool_reuse.h"
+#include "session_lifecycle.h"
 
 #include <atomic>
 #include <cstdio>
@@ -1333,6 +1334,131 @@ void TestSixEngineNextGenPrimitives() {
     std::printf("[PASS] 6-Engine Next-Gen Primitives (WitnessCache + IntervalBoundPruner + ParallelSaveArena + SavePipelineBridge + EpochReadSnapshot + LocDedupIndex + GfxUploadCoalescer + FrameGovernorV2 + CapabilityAudit + StartupPrefetch + PathMemo + VfsDirIndex + DeferredChecksum + ModifierReuse) verified\n");
 }
 
+static std::atomic<int> g_lifecycle_ro_hits{0};
+static std::atomic<int> g_lifecycle_wb_hits{0};
+static void OnTestRoReset() { g_lifecycle_ro_hits.fetch_add(1, std::memory_order_relaxed); }
+static void OnTestWbReset() { g_lifecycle_wb_hits.fetch_add(1, std::memory_order_relaxed); }
+
+void TestStructOffsetExtractorAndSessionLifecycleBus() {
+    // 1. sig_engine: Dynamic struct-field offset & stride extractor (multi-anchor fail-closed consensus)
+    {
+        // mov rax, [rcx+0x1338] -> 48 8B 81 38 13 00 00
+        const uint8_t fn_disp1[] = { 0x55, 0x48, 0x8B, 0x81, 0x38, 0x13, 0x00, 0x00, 0xC3 };
+        // mov rdx, [rsi+0x1338] -> 48 8B 96 38 13 00 00
+        const uint8_t fn_disp2[] = { 0x48, 0x8B, 0x96, 0x38, 0x13, 0x00, 0x00, 0xC3 };
+        // Conflicting second site: mov rdx, [rsi+0x1340]
+        const uint8_t fn_disp_bad[] = { 0x48, 0x8B, 0x96, 0x40, 0x13, 0x00, 0x00, 0xC3 };
+        // imul rax, rdx, 0x2E10 -> 48 69 C2 10 2E 00 00
+        const uint8_t fn_stride[] = { 0x48, 0x69, 0xC2, 0x10, 0x2E, 0x00, 0x00, 0xC3 };
+        // test byte ptr [rcx+0x958], 0x10 -> F6 81 58 09 00 00 10
+        const uint8_t fn_bittest[] = { 0xF6, 0x81, 0x58, 0x09, 0x00, 0x00, 0x10, 0xC3 };
+        // Ambiguous buffer with two distinct displacements matching the same mask
+        const uint8_t fn_ambig[] = {
+            0x48, 0x8B, 0x81, 0x38, 0x13, 0x00, 0x00,
+            0x48, 0x8B, 0x81, 0x48, 0x13, 0x00, 0x00
+        };
+
+        sig_engine::StructFieldSpec spec{};
+        spec.name = "CCountry::owned_provs";
+        spec.min_valid = 0x100u;
+        spec.max_valid = 0x8000u;
+        spec.required = true;
+        spec.anchor_count = 2u;
+        spec.anchors[0] = { {0x48, 0x8B, 0x81, 0x00, 0x00, 0x00, 0x00},
+                            {0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00},
+                            7u, 3u, 4u, 0u, 0u, sig_engine::FieldExtractKind::Disp8Or32, 256u };
+        spec.anchors[1] = { {0x48, 0x8B, 0x96, 0x00, 0x00, 0x00, 0x00},
+                            {0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00},
+                            7u, 3u, 4u, 0u, 0u, sig_engine::FieldExtractKind::Disp8Or32, 256u };
+
+        const uint8_t* ptrs_ok[2] = { fn_disp1, fn_disp2 };
+        const size_t   lens_ok[2] = { sizeof(fn_disp1), sizeof(fn_disp2) };
+        uint32_t out_off = 0u;
+        bool conflict = false;
+        CHECK(sig_engine::ResolveStructFieldConsensusFromBuffers(spec, ptrs_ok, lens_ok, out_off, &conflict) &&
+              out_off == 0x1338u && !conflict,
+              "StructFieldExtractor multi-anchor Disp32 consensus exact");
+
+        const uint8_t* ptrs_bad[2] = { fn_disp1, fn_disp_bad };
+        const size_t   lens_bad[2] = { sizeof(fn_disp1), sizeof(fn_disp_bad) };
+        out_off = 0u;
+        conflict = false;
+        CHECK(!sig_engine::ResolveStructFieldConsensusFromBuffers(spec, ptrs_bad, lens_bad, out_off, &conflict) &&
+              conflict && out_off == 0u,
+              "StructFieldExtractor rejects anchor disagreement fail-closed");
+
+        uint32_t ambig_off = 0u;
+        CHECK(!sig_engine::ExtractFieldFromBytes(fn_ambig, sizeof(fn_ambig), spec.anchors[0], ambig_off),
+              "StructFieldExtractor rejects ambiguous duplicate matches inside single function");
+
+        sig_engine::StructFieldAnchor stride_anc = {
+            {0x48, 0x69, 0xC2, 0x00, 0x00, 0x00, 0x00},
+            {0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00},
+            7u, 3u, 4u, 0u, 0u, sig_engine::FieldExtractKind::ImulStride, 256u
+        };
+        uint32_t stride_val = 0u;
+        CHECK(sig_engine::ExtractFieldFromBytes(fn_stride, sizeof(fn_stride), stride_anc, stride_val) &&
+              stride_val == 0x2E10u,
+              "StructFieldExtractor extracts ImulStride 0x2E10 exact");
+
+        sig_engine::StructFieldAnchor bit_anc = {
+            {0xF6, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00},
+            {0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00},
+            7u, 2u, 4u, 6u, 1u, sig_engine::FieldExtractKind::BitTestMask, 256u
+        };
+        uint32_t bit_off = 0u, bit_mask = 0u;
+        CHECK(sig_engine::ExtractFieldFromBytes(fn_bittest, sizeof(fn_bittest), bit_anc, bit_off, &bit_mask) &&
+              bit_off == 0x958u && bit_mask == 0x10u,
+              "StructFieldExtractor extracts BitTestMask offset & bitmask exact");
+
+        const sig_engine::StructFieldSpec specs[2] = { spec, spec };
+        const bool resolved[2] = { true, false };
+        const bool conflicts[2] = { false, true };
+        const auto audit = sig_engine::AuditStructLayout(specs, resolved, conflicts, 2u);
+        CHECK(audit.total == 2u && audit.resolved == 1u &&
+              audit.required_missing == 1u && audit.consensus_conflicts == 1u &&
+              !audit.all_required_ok,
+              "AuditStructLayout accurately flags required missing & consensus conflict");
+    }
+
+    // 2. clausewitz_kit: 3-phase SessionLifecycleBus (ReadOnlyCache vs WriteBackStore isolation)
+    {
+        g_lifecycle_ro_hits.store(0, std::memory_order_relaxed);
+        g_lifecycle_wb_hits.store(0, std::memory_order_relaxed);
+
+        ckit::lifecycle::SessionLifecycleBus<8u> bus;
+        CHECK(bus.RegisterReadOnlyCache(&OnTestRoReset) &&
+              bus.RegisterWriteBackStore(&OnTestWbReset) &&
+              bus.read_only_count() == 1u && bus.write_back_count() == 1u,
+              "SessionLifecycleBus registers ReadOnlyCache & WriteBackStore");
+
+        bus.NotifyWorldInitBegin(0x1000u);
+        uintptr_t prev = 0u;
+        CHECK(!bus.PollWorldPointer(0x1000u, &prev) &&
+              g_lifecycle_ro_hits.load() == 0 && g_lifecycle_wb_hits.load() == 0,
+              "SessionLifecycleBus NotifyWorldInitBegin prevents spurious PollWorldPointer trigger");
+
+        const uint64_t re0 = bus.read_epoch();
+        const uint64_t we0 = bus.writeback_epoch();
+        bus.NotifyPostSaveLoad(0x1000u);
+        CHECK(g_lifecycle_ro_hits.load() == 1 && g_lifecycle_wb_hits.load() == 0 &&
+              bus.read_epoch() == re0 + 1u && bus.writeback_epoch() == we0,
+              "SessionLifecycleBus PostSaveLoad invalidates ReadOnlyCache ONLY (WriteBackStore preserved)");
+
+        CHECK(bus.PollWorldPointer(0x2000u, &prev) && prev == 0x1000u &&
+              g_lifecycle_ro_hits.load() == 2 && g_lifecycle_wb_hits.load() == 0 &&
+              bus.read_epoch() == re0 + 2u && bus.writeback_epoch() == we0,
+              "SessionLifecycleBus WorldPointerChanged invalidates ReadOnlyCache ONLY");
+
+        bus.NotifyPreWorldDestroy();
+        CHECK(g_lifecycle_ro_hits.load() == 3 && g_lifecycle_wb_hits.load() == 1 &&
+              bus.read_epoch() == re0 + 3u && bus.writeback_epoch() == we0 + 1u,
+              "SessionLifecycleBus PreWorldDestroy invalidates BOTH WriteBackStore & ReadOnlyCache");
+    }
+
+    std::printf("[PASS] StructOffsetExtractor (consensus + ImulStride + BitTestMask) & SessionLifecycleBus (ReadOnly vs WriteBack isolation) verified\n");
+}
+
 }
 
 int main() {
@@ -1350,6 +1476,7 @@ int main() {
     TestWave1Avx2Mt19937AndJitV3();
     TestV304AppendedEngineComponents();
     TestSixEngineNextGenPrimitives();
+    TestStructOffsetExtractorAndSessionLifecycleBus();
 
     if (g_failures > 0) {
         std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);
