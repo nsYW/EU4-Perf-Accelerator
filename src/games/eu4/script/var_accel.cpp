@@ -18,6 +18,7 @@
 #include "thread_pool_accel.h"
 #include "frame_governor.h"
 #include "sim_cache.h"
+#include "path_range_accel.h"
 #include "calcmod_accel.h"
 #include "geo_semijoin_index.h"
 #include "var_simd_avx2.h"

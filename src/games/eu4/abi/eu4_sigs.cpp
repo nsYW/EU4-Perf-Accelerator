@@ -336,6 +336,17 @@ void EvaluateSubsystemCaps(const std::vector<uint32_t>& s,
     c.gov_mech_guard = AllNonZero(s, {
         SYM_kHookGovMechUiGuard, SYM_RVA_Str_GovMechBg
     });
+
+    c.path_range = c.core_engine && AllNonZero(s, {
+        SYM_RVA_g_MapDatabase, SYM_RVA_Fn_GetDefaultGov, SYM_RVA_Fn_GetFallbackGov,
+        SYM_RVA_Fn_GetRangeBase, SYM_RVA_Fn_RangeMinDist, SYM_RVA_Fn_ProvDist,
+        SYM_RVA_Fn_MapLine, SYM_RVA_Fn_RangeBonus, SYM_RVA_Fn_RelatedBonus,
+        SYM_RVA_Fn_PortRange, SYM_RVA_g_RangeBonusVal,
+        SYM_kHookIsProvInRange, SYM_kHookUpdatePortTable,
+        SYM_kHookAiArmySearch, SYM_kHookUnitPathSearch, SYM_kHookUnitNeighbourMoves,
+        SYM_kHookArmyHasMod, SYM_kHookArmyGetModVal, SYM_kHookRoughTravel,
+        SYM_kHookEtsTableLookup, SYM_kHookCtryGetCachedMods
+    });
 }
 
 bool VerifyCacheAnchors(const sig_engine::PeView& pe, const std::vector<uint32_t>& sym_rvas) {

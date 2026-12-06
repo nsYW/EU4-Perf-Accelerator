@@ -5,6 +5,7 @@
 #include <xmmintrin.h>
 #include "sim_cache.h"
 #include "seqlock_ring.h"
+#include "interval_bound_pruner.h"
 #include "msvc_umap_mirror.h"
 #include "attr_bitset_cache.h"
 #include "clausewitz_rng.h"
@@ -43,6 +44,8 @@ using FnHasMilAccess   = bool(__fastcall*)(const void* taker, uint64_t giver_tag
 using FnGetMaxGarrison = int32_t*(__fastcall*)(const void* prov, int32_t* out_fixed, void* desc);
 using FnClimateWinter  = uint8_t(__fastcall*)(const void* climate, const int32_t* date_ptr);
 using FnProvPruneMods  = void(__fastcall*)(void* prov);
+using FnProvAddTempMod = void(__fastcall*)(void* prov, const void* mod, int32_t days, uint8_t a4, uint8_t a5);
+using FnProvReadMember = void(__fastcall*)(void* prov, void* reader, int32_t a3);
 using FnTradeRouteClr  = void(__fastcall*)(void* ctry);
 using FnUpdateBorder   = void(__fastcall*)(void* ctry, uint8_t flag_dl);
 using FnMonthRebelFac  = void(__fastcall*)(void* prov, uint8_t bKeepType, uint8_t bResetFaction);
@@ -563,13 +566,17 @@ struct ProvPruneSlot {
     std::atomic<uint32_t> seq{0};
     uint32_t cached_local  = 0;
     uint32_t cached_global = 0;
+    uint64_t cached_ses    = 0;
     uintptr_t beg   = 0;
     uintptr_t end   = 0;
-    uintptr_t first = 0;
-    uintptr_t last  = 0;
     int32_t min_expiry = INT32_MIN;
-    int32_t last_date  = INT32_MAX;
+    uint8_t valid      = 0;
 };
+
+std::atomic<uint32_t> g_prov_read_gen{2};
+FnProvAddTempMod      g_orig_prov_add_temp = nullptr;
+FnProvReadMember      g_orig_prov_read_mem = nullptr;
+bool                  g_prune_barriers_ok  = false;
 
 struct alignas(64) ProvTradePowerSlot {
     std::atomic<uint32_t> local_epoch{2};
@@ -2278,6 +2285,24 @@ uint8_t __fastcall Hook_ClimateWinter(const void* climate, const int32_t* date_p
     return res;
 }
 
+void __fastcall Hook_ProvAddTempMod(void* prov, const void* mod, int32_t days, uint8_t a4, uint8_t a5) {
+    const int32_t pid = prov ? *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(prov) + 0x20) : -1;
+    const bool valid_pid = (g_prov_prune_slots && pid >= 0 && static_cast<uint32_t>(pid) < kMaxCachedProvs);
+    if (valid_pid) {
+        g_prov_prune_slots[pid].local_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    g_orig_prov_add_temp(prov, mod, days, a4, a5);
+    if (valid_pid) {
+        g_prov_prune_slots[pid].local_epoch.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void __fastcall Hook_ProvReadMember(void* prov, void* reader, int32_t a3) {
+    g_prov_read_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_orig_prov_read_mem(prov, reader, a3);
+    g_prov_read_gen.fetch_add(1, std::memory_order_release);
+}
+
 void __fastcall Hook_ProvPruneMods(void* prov) {
     SC_HOT_INC(g_prune_calls);
     if (!prov || !g_eu4_base) {
@@ -2300,14 +2325,47 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
         return;
     }
 
-    // Exact match to vanilla 0x9F703B..0x9F70D8:
-    // Vanilla ONLY removes a timed modifier when cur_date > exp AND DecodeEu4Date(exp).year > 1.
-    // DecodeEu4Date(43817519) = {1,12,31} (year 1, permanent), DecodeEu4Date(43817520) = {2,1,1} (year 2, expirable).
+    // Vanilla only removes a timed modifier when cur_date > exp and exp >= year 2 start.
     constexpr int32_t kYear2StartRaw = 43800000 + 2 * 365 * 24;
     const int32_t cur_date = *reinterpret_cast<const int32_t*>(gs + 0x1DD0);
-    const auto* arr = reinterpret_cast<const uint8_t* const*>(beg);
+    const int32_t pid = *reinterpret_cast<const int32_t*>(pb + 0x20);
+    const bool use_o1 = (g_prune_barriers_ok && g_prov_prune_slots && pid >= 0 &&
+                         static_cast<uint32_t>(pid) < kMaxCachedProvs);
 
+    uint32_t lep = 0, rgen = 0;
+    uint64_t ses = 0;
+    if (use_o1) {
+        auto& sl = g_prov_prune_slots[pid];
+        lep  = sl.local_epoch.load(std::memory_order_acquire);
+        rgen = g_prov_read_gen.load(std::memory_order_acquire);
+        ses  = g_session_epoch.load(std::memory_order_acquire);
+        if (sl.valid && (lep & 1u) == 0 && (rgen & 1u) == 0 &&
+            sl.cached_local == lep && sl.cached_global == rgen && sl.cached_ses == ses &&
+            sl.beg == beg && sl.end == end) {
+            const auto dec = algo::IntervalBoundPruner::evaluate_le(
+                cur_date, algo::BoundInterval::Exact(0), sl.min_expiry);
+            if (dec == algo::PruneDecision::AcceptExact) {
+                SC_HOT_INC(g_prune_hits);
+                if (g_cfg.verify_mode) {
+                    g_orig_prune_mods(prov);
+                    const uintptr_t vb = *reinterpret_cast<const uintptr_t*>(pb + 0x2F0);
+                    const uintptr_t ve = *reinterpret_cast<const uintptr_t*>(pb + 0x2F8);
+                    if (vb != beg || ve != end) {
+                        LogSimVerifyMismatch(g_prov_tp_mismatches, 1u,
+                            "ProvPruneMods(O1) pid=%d date=%d min_exp=%d cnt=%lld->%lld",
+                            pid, cur_date, sl.min_expiry, static_cast<long long>(cnt),
+                            static_cast<long long>((ve - vb) >> 3));
+                        sl.valid = 0;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    const auto* arr = reinterpret_cast<const uint8_t* const*>(beg);
     bool any_expired = false;
+    int32_t min_exp = INT32_MAX;
     for (intptr_t i = 0; i < cnt; ++i) {
         const uint8_t* m = arr[i];
         if (!m) {
@@ -2315,20 +2373,36 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
             break;
         }
         const int32_t exp = *reinterpret_cast<const int32_t*>(m + 0x44);
-        if (cur_date > exp && exp >= kYear2StartRaw) {
-            any_expired = true;
-            break;
+        if (exp >= kYear2StartRaw) {
+            if (exp < min_exp) min_exp = exp;
+            if (cur_date > exp) {
+                any_expired = true;
+                break;
+            }
         }
     }
 
     if (!any_expired) {
         SC_HOT_INC(g_prune_hits);
+        if (use_o1 && (lep & 1u) == 0 && (rgen & 1u) == 0) {
+            auto& sl = g_prov_prune_slots[pid];
+            if (sl.local_epoch.load(std::memory_order_acquire) == lep &&
+                g_prov_read_gen.load(std::memory_order_acquire) == rgen &&
+                g_session_epoch.load(std::memory_order_acquire) == ses) {
+                sl.beg = beg;
+                sl.end = end;
+                sl.min_expiry = min_exp;
+                sl.cached_local = lep;
+                sl.cached_global = rgen;
+                sl.cached_ses = ses;
+                sl.valid = 1;
+            }
+        }
         if (g_cfg.verify_mode) {
             g_orig_prune_mods(prov);
             const uintptr_t vb = *reinterpret_cast<const uintptr_t*>(pb + 0x2F0);
             const uintptr_t ve = *reinterpret_cast<const uintptr_t*>(pb + 0x2F8);
             if (vb != beg || ve != end) {
-                const int32_t pid = *reinterpret_cast<const int32_t*>(pb + 0x20);
                 LogSimVerifyMismatch(g_prov_tp_mismatches, 1u,
                     "ProvPruneMods(scan) pid=%d date=%d cnt=%lld->%lld",
                     pid, cur_date, static_cast<long long>(cnt),
@@ -2339,6 +2413,37 @@ void __fastcall Hook_ProvPruneMods(void* prov) {
     }
 
     g_orig_prune_mods(prov);
+    if (use_o1) {
+        auto& sl = g_prov_prune_slots[pid];
+        sl.valid = 0;
+        if ((lep & 1u) == 0 && (rgen & 1u) == 0 &&
+            sl.local_epoch.load(std::memory_order_acquire) == lep &&
+            g_prov_read_gen.load(std::memory_order_acquire) == rgen &&
+            g_session_epoch.load(std::memory_order_acquire) == ses) {
+            const uintptr_t nb = *reinterpret_cast<const uintptr_t*>(pb + 0x2F0);
+            const uintptr_t ne = *reinterpret_cast<const uintptr_t*>(pb + 0x2F8);
+            const intptr_t  nc = static_cast<intptr_t>(ne - nb) >> 3;
+            int32_t post_min = INT32_MAX;
+            bool post_ok = true;
+            if (nc > 0 && nb) {
+                const auto* narr = reinterpret_cast<const uint8_t* const*>(nb);
+                for (intptr_t i = 0; i < nc; ++i) {
+                    if (!narr[i]) { post_ok = false; break; }
+                    const int32_t exp = *reinterpret_cast<const int32_t*>(narr[i] + 0x44);
+                    if (exp >= kYear2StartRaw && exp < post_min) post_min = exp;
+                }
+            }
+            if (post_ok) {
+                sl.beg = nb;
+                sl.end = ne;
+                sl.min_expiry = post_min;
+                sl.cached_local = lep;
+                sl.cached_global = rgen;
+                sl.cached_ses = ses;
+                sl.valid = 1;
+            }
+        }
+    }
 }
 
 void __fastcall Hook_UpdateTradeRouteClear(void* ctry) {
@@ -3254,6 +3359,11 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
     if (cfg.prov_prune_cache && prov_cm_ok) {
         g_prov_prune_slots = new ProvPruneSlot[kMaxCachedProvs]();
         g_prune_installed = InstallHookSpec(eu4::kHookProvPruneMods, &Hook_ProvPruneMods, &g_orig_prune_mods);
+        if (g_prune_installed && eu4::kHookProvAddTempMod.rva && eu4::kHookProvReadMember.rva) {
+            const bool add_ok  = InstallHookSpec(eu4::kHookProvAddTempMod, &Hook_ProvAddTempMod, &g_orig_prov_add_temp);
+            const bool read_ok = InstallHookSpec(eu4::kHookProvReadMember, &Hook_ProvReadMember, &g_orig_prov_read_mem);
+            g_prune_barriers_ok = (add_ok && read_ok);
+        }
     }
     if (cfg.trade_route_clear) {
         g_trdclr_installed = InstallHookSpec(eu4::kProbeCtryTrdRouteClr, &Hook_UpdateTradeRouteClear, &g_orig_trd_clr);
@@ -3388,6 +3498,7 @@ void ShutdownSimCache(bool process_terminating) {
     g_fort_installed         = false;
     g_winter_installed       = false;
     g_prune_installed        = false;
+    g_prune_barriers_ok      = false;
     g_trdclr_installed       = false;
     g_bdist_installed        = false;
     g_rebel_installed        = false;

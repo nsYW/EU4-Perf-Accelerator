@@ -17,6 +17,7 @@
 #include "frame_governor.h"
 #include "thread_pool_accel.h"
 #include "sim_cache.h"
+#include "path_range_accel.h"
 #include "calcmod_accel.h"
 #include "render_accel.h"
 #include "parser_accel.h"
@@ -35,6 +36,7 @@ bool g_initialized = false;
 
 struct ActiveSubsystems {
     bool sim_cache    = false;
+    bool path_range   = false;
     bool var_accel    = false;
     bool parser_accel = false;
     bool rk_accel     = false;
@@ -316,6 +318,7 @@ void InitPlugin(HMODULE hMod) {
                 const auto& scaps = sig_rep.caps;
                 const sig_engine::AnchorContract eu4_cap_contracts[] = {
                     { "sim_core",     sig_engine::EngineCapability::SimCore,          sig_engine::DeterminismProof::BitExact,                 true, true, false },
+                    { "path_range",   sig_engine::EngineCapability::AiExactPrune,     sig_engine::DeterminismProof::BitExact,                 true, true, true  },
                     { "script_jit",   sig_engine::EngineCapability::ScriptJit,        sig_engine::DeterminismProof::BitExact,                 true, true, true  },
                     { "save_zip",     sig_engine::EngineCapability::SaveParallelShard,sig_engine::DeterminismProof::BitExact,                 true, true, true  },
                     { "mp_transfer",  sig_engine::EngineCapability::MpTransfer,       sig_engine::DeterminismProof::IoOnlyChecksumNeutral,    true, true, true  },
@@ -324,6 +327,7 @@ void InitPlugin(HMODULE hMod) {
                 };
                 const bool eu4_cap_resolved[] = {
                     scaps.core_engine,
+                    scaps.path_range,
                     scaps.bytecode_effects && scaps.bytecode_triggers,
                     scaps.zip_accel,
                     scaps.mp_transfer,
@@ -481,6 +485,19 @@ void InitPlugin(HMODULE hMod) {
             strncpy_s(scfg.log_path, acfg.log_path, _TRUNCATE);
             g_active.sim_cache = eu4_simcache::InitSimCache(eu4_base, scfg);
 
+            eu4_pathrange::PathRangeConfig prcfg{};
+            const bool pr_cap_ok = (!used_dyn_sigs || sig_rep.caps.path_range);
+            const bool pr_on     = pr_cap_ok && (GetPrivateProfileIntA("universal", "fast_path_range", 1, ini) != 0);
+            prcfg.enabled            = pr_on;
+            prcfg.range_witness      = pr_on;
+            prcfg.port_table_hoist   = pr_on;
+            prcfg.army_search_memo   = pr_on;
+            prcfg.rough_travel_isqrt = pr_on;
+            prcfg.ets_teb_fastpath   = pr_on;
+            prcfg.verify_mode        = acfg.verify_rk;
+            strncpy_s(prcfg.log_path, acfg.log_path, _TRUNCATE);
+            g_active.path_range = eu4_pathrange::InitPathRangeAccel(eu4_base, prcfg);
+
             const bool legacy_deep_probes = (GetPrivateProfileIntA("accel", "deep_probes", 0, ini) != 0);
             eu4_calcmod::CalcModAccelConfig cmcfg{};
             const bool fast_cm_slots = (GetPrivateProfileIntA("universal", "fast_calcmod_slots", 1, ini) != 0) &&
@@ -599,6 +616,7 @@ void ShutdownPlugin(bool process_terminating) {
         if (g_active.mt_custom)    mt_custom::ShutdownMtCustom();
         if (g_active.render)       eu4_render::ShutdownRenderAccel(process_terminating);
         if (g_active.calcmod)      eu4_calcmod::ShutdownCalcModAccel(process_terminating);
+        if (g_active.path_range)   eu4_pathrange::ShutdownPathRangeAccel(process_terminating);
         if (g_active.sim_cache)    eu4_simcache::ShutdownSimCache(process_terminating);
         if (g_active.thread_pool || eu4_parpool::IsSharedSimPoolInitialized()) {
             eu4_parpool::ShutdownThreadPoolAccel(process_terminating);

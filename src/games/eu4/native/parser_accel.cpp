@@ -34,6 +34,7 @@ bool         g_vfs_installed   = false;
 bool         g_vfs_open_installed = false;
 bool         g_vfs_exists_installed = false;
 bool         g_checksum_installed = false;
+bool         g_checksum_defer_installed = false;
 bool         g_meta_installed  = false;
 bool         g_isspace_is_ascii_std = false;
 eu4_parser_simd::SimdLevel g_simd_level = eu4_parser_simd::SimdLevel::Scalar;
@@ -54,6 +55,9 @@ using FnPhysfsExists    = int(__fastcall*)(const char* fname);
 using FnPhysfsReadBytes = int64_t(__fastcall*)(void* physfs_file, void* buf, uint32_t obj_sz, uint32_t obj_cnt);
 using FnMd5Update       = void(__fastcall*)(void* md5_ctx, const void* data, uint32_t len);
 using FnChecksumHash    = int64_t(__fastcall*)(void** file_ptr, void* hasher);
+using FnChecksumInvoke  = void(__fastcall*)(void* buffer);
+using FnDatabaseLoad    = void(__fastcall*)(void* app);
+using FnMenuChecksumPoll = bool(__fastcall*)(void* app);
 using FnPhysfsFtToUnix  = int64_t(__fastcall*)(const FILETIME* ft);
 using FnPhysfsSetErr    = void(__fastcall*)(int32_t err);
 using FnPhysfsWinErrMap = int32_t(__fastcall*)(uint32_t win_err);
@@ -68,6 +72,49 @@ FnReadFixed       g_orig_read_fixed      = nullptr;
 FnCrtIsspace      g_fn_crt_isspace       = nullptr;
 FnPhysfsStat      g_orig_physfs_stat     = nullptr;
 FnPhysfsOpenRead  g_orig_physfs_open     = nullptr;
+FnChecksumInvoke  g_orig_checksum_invoke = nullptr;
+FnDatabaseLoad    g_orig_database_load   = nullptr;
+FnMenuChecksumPoll g_orig_menu_checksum  = nullptr;
+HANDLE            g_db_load_done_evt     = nullptr;
+std::atomic<bool> g_menu_checksum_logged{false};
+LARGE_INTEGER     g_checksum_qpc_freq{};
+
+void __fastcall DetourChecksumTaskInvoke(void* buffer) {
+    LARGE_INTEGER t0{}, t1{}, t2{};
+    QueryPerformanceCounter(&t0);
+    DWORD wait_res = WAIT_OBJECT_0;
+    if (g_db_load_done_evt) {
+        wait_res = WaitForSingleObject(g_db_load_done_evt, 120000u);
+    }
+    QueryPerformanceCounter(&t1);
+    g_orig_checksum_invoke(buffer);
+    QueryPerformanceCounter(&t2);
+    if (g_checksum_qpc_freq.QuadPart > 0) {
+        const double inv_ms = 1000.0 / static_cast<double>(g_checksum_qpc_freq.QuadPart);
+        const double wait_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * inv_ms;
+        const double run_ms  = static_cast<double>(t2.QuadPart - t1.QuadPart) * inv_ms;
+        char msg[192];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "  [ChecksumDefer] waited=%.1f ms%s, hashed=%.1f ms",
+                    wait_ms, (wait_res == WAIT_TIMEOUT) ? " (TIMEOUT)" : "", run_ms);
+        eu4_log::AppendLinePath(g_cfg.log_path, msg);
+    }
+}
+
+void __fastcall DetourDatabaseLoad(void* app) {
+    g_orig_database_load(app);
+    if (g_db_load_done_evt) {
+        SetEvent(g_db_load_done_evt);
+    }
+}
+
+bool __fastcall DetourMenuChecksumPoll(void* app) {
+    const bool ready = g_orig_menu_checksum(app);
+    if (ready && !g_menu_checksum_logged.exchange(true, std::memory_order_acq_rel)) {
+        eu4_log::AppendLinePath(g_cfg.log_path, "  [ChecksumDefer] Main menu acquired startup checksum.");
+    }
+    return ready;
+}
 FnPhysfsExists    g_orig_physfs_exists   = nullptr;
 FnChecksumHash    g_orig_checksum_hash   = nullptr;
 FnPhysfsReadBytes g_fn_physfs_read_bytes = nullptr;
@@ -1707,9 +1754,61 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                     reinterpret_cast<void*>(&DetourCalcChecksumHashFile),
                     reinterpret_cast<void**>(&g_orig_checksum_hash));
             }
-            sprintf_s(buf, "  [P5C v2.1] AVX2 Zero-Copy CRLF CalcChecksum_HashFile (512KB chunk): %s",
+            sprintf_s(buf, "  [P5C] AVX2 Zero-Copy CRLF CalcChecksum_HashFile (512KB chunk): %s",
                       g_checksum_installed ? "OK" : "OFF");
             AppendLog(buf);
+
+            if (eu4::kHookChecksumTaskInvoke.rva && eu4::kHookDatabaseLoad.rva && eu4::kHookMenuChecksumPoll.rva) {
+                QueryPerformanceFrequency(&g_checksum_qpc_freq);
+                g_menu_checksum_logged.store(false, std::memory_order_relaxed);
+                if (!g_db_load_done_evt) {
+                    g_db_load_done_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                } else {
+                    ResetEvent(g_db_load_done_evt);
+                }
+                if (g_db_load_done_evt &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookChecksumTaskInvoke.rva,
+                                             eu4::kHookChecksumTaskInvoke.prologue,
+                                             eu4::kHookChecksumTaskInvoke.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookDatabaseLoad.rva,
+                                             eu4::kHookDatabaseLoad.prologue,
+                                             eu4::kHookDatabaseLoad.len) &&
+                    perf_hook::CheckPrologue(eu4_base + eu4::kHookMenuChecksumPoll.rva,
+                                             eu4::kHookMenuChecksumPoll.prologue,
+                                             eu4::kHookMenuChecksumPoll.len)) {
+                    const bool h1 = perf_hook::InstallHookNear5(
+                        eu4::kHookChecksumTaskInvoke.name,
+                        eu4_base + eu4::kHookChecksumTaskInvoke.rva,
+                        eu4::kHookChecksumTaskInvoke.prologue,
+                        eu4::kHookChecksumTaskInvoke.len,
+                        eu4::kHookChecksumTaskInvoke.near_len,
+                        reinterpret_cast<void*>(&DetourChecksumTaskInvoke),
+                        reinterpret_cast<void**>(&g_orig_checksum_invoke));
+                    const bool h2 = perf_hook::InstallHookNear5(
+                        eu4::kHookDatabaseLoad.name,
+                        eu4_base + eu4::kHookDatabaseLoad.rva,
+                        eu4::kHookDatabaseLoad.prologue,
+                        eu4::kHookDatabaseLoad.len,
+                        eu4::kHookDatabaseLoad.near_len,
+                        reinterpret_cast<void*>(&DetourDatabaseLoad),
+                        reinterpret_cast<void**>(&g_orig_database_load));
+                    const bool h3 = perf_hook::InstallHookNear5(
+                        eu4::kHookMenuChecksumPoll.name,
+                        eu4_base + eu4::kHookMenuChecksumPoll.rva,
+                        eu4::kHookMenuChecksumPoll.prologue,
+                        eu4::kHookMenuChecksumPoll.len,
+                        eu4::kHookMenuChecksumPoll.near_len,
+                        reinterpret_cast<void*>(&DetourMenuChecksumPoll),
+                        reinterpret_cast<void**>(&g_orig_menu_checksum));
+                    g_checksum_defer_installed = (h1 && h2 && h3);
+                    if (!g_checksum_defer_installed) {
+                        SetEvent(g_db_load_done_evt);
+                    }
+                }
+                sprintf_s(buf, "  [ChecksumDefer] Defer startup checksum until DB load completes: %s",
+                          g_checksum_defer_installed ? "OK" : "OFF");
+                AppendLog(buf);
+            }
         }
     }
 
@@ -1785,8 +1884,16 @@ void OnStartupPhaseDone() {
 }
 
 void ShutdownParserAccel(bool process_terminating) {
+    if (g_db_load_done_evt) {
+        SetEvent(g_db_load_done_evt);
+    }
     g_startup_prefetch.shutdown(process_terminating);
     if (!process_terminating) {
+        if (g_db_load_done_evt) {
+            CloseHandle(g_db_load_done_evt);
+            g_db_load_done_evt = nullptr;
+        }
+        g_checksum_defer_installed = false;
         OnStartupPhaseDone();
         AcquireSRWLockExclusive(&g_tok_build_lock);
         TokTable* cur = g_active_tok_tbl.exchange(nullptr, std::memory_order_acq_rel);

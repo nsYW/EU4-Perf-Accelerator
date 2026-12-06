@@ -12,7 +12,7 @@ A native Windows x64 C++ performance plugin for **Europa Universalis IV Steam `1
 It eliminates algorithmic, threading, script-interpreter, rendering-coupling, I/O, memory-allocation, and MP save-transfer bottlenecks inside the Clausewitz engine and script-heavy total conversions (**MEIOU & Taxes 3.0**, **Anbennar**, **Fengyun 2000**, **Voltaire's Nightmare**, and **Vanilla**), under strict compatibility guarantees:
 - Does not modify any base-game or mod `.txt` script files.
 - Does not skip simulation days, simplify AI evaluation, or alter save formats / checksums.
-- Preserves 100% deterministic execution order, verified with **>2.9 billion** live `verify_rk = 1` shadow checks across **M&T 3.0 (>1.7B checks incl. 591M pure 0-RVA checks, 0 mismatches)** and **Anbennar (>1.2B checks incl. 430M triggers, 0 mismatches)** plus full dual-save consistency audits yielding **0 systematic discrepancies**.
+- Preserves 100% deterministic execution order, verified with **>3.5 billion** live `verify_rk = 1` shadow checks across **M&T 3.0 (>2.3B checks incl. 1.25B pure 0-RVA checks, 0 mismatches)** and **Anbennar (>1.2B checks incl. 430M triggers, 0 mismatches)** plus full dual-save consistency audits yielding **0 systematic discrepancies**.
 
 ---
 
@@ -77,58 +77,64 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
 6. **120-Slot `CalcMod_Pass2` Dispatcher & Duplicate Modifier Reset Guard**
    - **Paradox Limitation**: `CountryCalcMod` and `Pass2` destroy and reconstruct the 28 KB `CCountryModifiers` object twice in 50 instructions (and monthly on dead tags), while province modifier passes pay heavy branch overhead across 36+ slots.
    - **Improvement**: Guards redundant resets with a 3-field clean check and accelerates hot province/country modifier passes via a 120-slot inline dispatcher plus seqlock-ring slot caches (`5.44×` `ProvCalcMod`).
-7. **Lock-Free `SimCache` Suite (14 Epoch-Stamped Caches)**
-   - **Paradox Limitation**: Daily and late-game AI ticks recompute identical `ProvDev`, `Unrest`, `TradePower`, `FortLevel`, `Winter`, `BorderDist`, `ProvPrune`, `MilAccess`, `RelStrength`, `LoyaltyEquil`, `OpinProv`, `IsInSameFederation`, `CalcBaseWarScoreCost`, `IsWithinAdjacentDepth`, and `CalcAiProvDesireWeight` queries tens of millions of times within the same state epoch.
-   - **Improvement**: Memoizes all 14 pure queries in epoch-validated seqlock rings, `AtomicEpochBitCache` (256K wait-free slots), and scoped buckets with exact write-barrier invalidation (`WarScore` `83%` hit, late-game M&T `1810→1820` `-14.1%` / `AI_FM -22.5%`, `0` mismatches).
-8. **AI Province Scoring, Diplomatic AI Memoization & Frameless Leaf Fast-Paths**
-   - **Paradox Limitation**: `CalcProvinceValue` dispatches TBB across ~7,000 tiles (`99.9%` returning 0) with an `O(P²)` harmonize scan, `AI_ForeignMinister` re-evaluates `ROOT`-invariant conditions per target, and 5 diplomatic/estate helpers build stack frames before hitting empty lists.
-   - **Improvement**: Prefilters static land/owned/discovered tiles with `O(1)` harmonize lookup (`-94.8%` calls), memoizes `ROOT`-invariant diplomatic checks (`-29.8%`), and installs frameless leaf fast-paths for empty targets.
-9. **Clausewitz `MT19937` PRNG Inline Fast-Path**
-   - **Paradox Limitation**: Every random roll incurs a full function call and state indirection into the 624-word Mersenne Twister buffer even though `99.84%` of calls only temper one word.
-   - **Improvement**: Inlines the 6-instruction bit-exact tempering directly (`0-CALL` for 623/624 rolls) and bridges the `0.16%` twist step to an 8-wide AVX2 kernel.
+7. **Lock-Free `SimCache` Suite (14 Epoch-Stamped Caches + O(1) `TimedModifierSkip`)**
+   - **Paradox Limitation**: Daily and late-game AI ticks recompute identical `ProvDev`, `Unrest`, `TradePower`, `FortLevel`, `Winter`, `BorderDist`, `MilAccess`, `RelStrength`, `LoyaltyEquil`, `OpinProv`, `IsInSameFederation`, `CalcBaseWarScoreCost`, `IsWithinAdjacentDepth`, and `CalcAiProvDesireWeight` queries tens of millions of times within the same state epoch, and linearly scan every province's timed-modifier vector every day even when nothing expires.
+   - **Improvement**: Memoizes all 14 pure queries in epoch-validated seqlock rings and 256K-slot wait-free bit caches (`WarScore` `85%` hit, late-game M&T `1810→1820` `-14.1%` / `AI_FM -22.5%`), and upgrades `ProvPruneMods` to O(1) interval-bound expiry pruning (`99.9%` hit) guarded by add/load seqlocks.
+8. **Range Witness Cache, Nearest-Port Hoist, Army Path Memo & Pure-Integer A\* Heuristic**
+   - **Paradox Limitation**: `IsProvinceInRange` rescans all owned and fleet-basing provinces on every trade/colonial/coring check, `UpdateNearestPortTable` re-walks port and relation lists inside the outer map-province loop, army pathfinding rebuilds ZoC/speed modifier lists on every step, and `RoughTravelEstimate` runs a multi-`idiv` Newton loop per A\* node.
+   - **Improvement**: Answers `IsProvinceInRange` in O(1) via a lock-free thread-local `WitnessCache` (`84.7%` fast path), hoists port collection into one flat SoA pass per rebuild, memoizes army ZoC/speed modifiers in a 64-slot L1 `PathMemoCache` (`81.1%` hit), and replaces `RoughTravelEstimate` with pure-integer `isqrt64` (zero FPU/MXCSR stalls).
+9. **Lock-Free TEB `tbb::ets` Probe & State-First Country Cached Modifiers**
+   - **Paradox Limitation**: `CCountry::GetCachedModifiers` unconditionally builds a `0x150`-byte stack frame and invokes `tbb::ets_base::table_lookup` (crossing into `tbb.dll` for `GetCurrentThreadId`) even though `100%` of steady-state calls are not mid-recalculation.
+   - **Improvement**: Checks the cached modifier state flag directly in 3 instructions before touching ETS (`100.0%` fast path across `85.8M` calls) and probes the TBB ETS root table lock-free via TEB `__readgsdword(0x48)` (`100.0%` fast path across `107.2M` calls).
+10. **AI Province Scoring, Diplomatic AI Memoization & Frameless Leaf Fast-Paths**
+    - **Paradox Limitation**: `CalcProvinceValue` dispatches TBB across ~7,000 tiles (`99.9%` returning 0) with an `O(P²)` harmonize scan, `AI_ForeignMinister` re-evaluates `ROOT`-invariant conditions per target, and 5 diplomatic/estate helpers build stack frames before hitting empty lists.
+    - **Improvement**: Prefilters static land/owned/discovered tiles with `O(1)` harmonize lookup (`-94.8%` calls), memoizes `ROOT`-invariant diplomatic checks (`-29.8%`), and installs frameless leaf fast-paths for empty targets.
+11. **Clausewitz `MT19937` PRNG Inline Fast-Path**
+    - **Paradox Limitation**: Every random roll incurs a full function call and state indirection into the 624-word Mersenne Twister buffer even though `99.84%` of calls only temper one word.
+    - **Improvement**: Inlines the 6-instruction bit-exact tempering directly (`0-CALL` for 623/624 rolls) and bridges the `0.16%` twist step to an 8-wide AVX2 kernel.
 
 ### 2. Script Engine, x64 JIT, Indexing & Modifiers
-10. **Interned `FlatTable` Variable Store & `FastSaveLoad` (`Read` + `FastSaveWrite`)**
+12. **Interned `FlatTable` Variable Store & `FastSaveLoad` (`Read` + `FastSaveWrite`)**
     - **Paradox Limitation**: `CVariables` stores every variable in a heap-allocated `std::map<std::string, CFixedPoint>` red-black tree, turning script math and saving/loading 12M variables into pointer chasing and tree rebalancing.
     - **Improvement**: Interns AST names to `uint16_t` IDs in chunked `O(1)` `FlatTable` arrays with zero-heap `variable_arithmetic_trigger` stack overlays and direct sorted save streaming (`12M` vars in `~185–230 ms`).
-11. **Micro-IR Bytecode & Tiered Native x64 JIT Compiler (W^X)**
+13. **Micro-IR Bytecode & Tiered Native x64 JIT Compiler (W^X)**
     - **Paradox Limitation**: Evaluating deeply nested `if / while / AND / OR / NOT` script ASTs incurs heavy virtual dispatch, repeated scope lookups, and slow software fixed-point division/rounding.
     - **Improvement**: Lowers hot trigger/effect trees and whole loops into `MicroOp[]` IR and compiles them onto dual-mapped `PAGE_EXECUTE_READ` x64 slabs with Z3-proved Granlund-Montgomery magic division, `FixedSqrt`, and zero-frame native trigger evaluators.
-12. **Multi-Dimensional K-SWI 256-Bit Bitset Indexes (13D/20D/24D) & 1-Witness Event Shortcut**
+14. **Multi-Dimensional K-SWI 256-Bit Bitset Indexes (13D/20D/24D) & 1-Witness Event Shortcut**
     - **Paradox Limitation**: Every tick linearly evaluates hundreds of mercenaries, triggered modifiers, estate privileges, government names, disasters, and province MTTH events whose conditions are already falsified by static state.
     - **Improvement**: Indexes all candidate pools with Z3-proved AVX2 256-bit inverted bitmasks (`K-SWI`) and a 1-witness event short-circuit, skipping `85%–99%` of impossible evaluations before entering script ASTs.
-13. **L1 Dense Flag Bitsets, `GeoSemiJoin` Pushdown & `MsvcStringMapMirror` Geo Triggers**
+15. **L1 Dense Flag Bitsets, `GeoSemiJoin` Pushdown & `MsvcStringMapMirror` Geo Triggers**
     - **Paradox Limitation**: `every_province` / `any_province` loops scan all 5,650–7,038 provinces for sparse flags or regions, while geo triggers (`region`/`superregion`/`area`/`continent`/`province_group`) repeatedly walk `CMapDatabase` hash maps and get mutated in place by `trigger_switch`.
     - **Improvement**: Maintains live L1 dense bitsets (`99.99%` hit rate) scanned via `_BitScanForward64`, pushes static geo/`OR`-union filters into `GeoSemiJoin` candidate lists, and resolves all 5 map databases via string-keyed lock-free `MsvcStringMapMirror` tables.
-14. **17-Kind `O(1)` `TriggerSwitch` Dispatch & Strict-Barrier Modifier Coalescing**
+16. **17-Kind `O(1)` `TriggerSwitch` Dispatch & Strict-Barrier Modifier Coalescing**
     - **Paradox Limitation**: Large `trigger_switch` blocks linearly mutate and re-evaluate a single trigger object per branch, while batched script modifier edits trigger cascading `RecalcEstateModifiers` and `CountryCalcMod` storms.
     - **Improvement**: Compiles 17 high-frequency `trigger_switch` trigger types into `O(1)` table/hash dispatch and coalesces redundant modifier and estate recalculations behind strict read/write barriers.
 
 ### 3. Multi-Core, Memory, Startup I/O, Compression, Render & MP Transfer
-15. **P-Core / X3D Affinity & Zero-QPC Lock-Free `DeterministicPool` (`ParallelFor`)**
+17. **P-Core / X3D Affinity & Zero-QPC Lock-Free `DeterministicPool` (`ParallelFor`)**
     - **Paradox Limitation**: Windows hybrid schedulers trap EU4's main thread on E-cores under EcoQoS, while TBB and naive QPC spin-waits waste massive CPU time on lock contention and timer polls.
     - **Improvement**: Pins simulation threads to P-cores/X3D CCDs with EcoQoS disabled and replaces worker dispatch with a zero-alloc, deterministic `WaitOnAddress` pool with pure-pause spin (`-94.4%` spin overhead, deterministic MXCSR).
-16. **Startup VFS Dir-Stat Cache (`P3`), Parallel OS Page-Cache Prefetch, Linear Metascript Expander (`P4`) & AVX2 Lexer / Parser (`P1 + P2`)**
-    - **Paradox Limitation**: Launch issues `~2M` locked `GetFileAttributesExW` syscalls and cold sequential reads, copies full script strings 5× per macro parameter (`O(M·L)`), and runs byte-by-byte virtual/CRT-locked lexing and double `sscanf` fixed-point parsing on both boot and save load.
-    - **Improvement**: Caches read-only mod directories in one `FindFirstFileExW` pass (auto-reclaimed at Main Menu), auto-learns a playset-keyed startup manifest to warm the OS page cache in parallel on subsequent launches, expands macros in a single `O(L)` pass, and scans `CMemoryStream` with 32B/step AVX2 lexing, Umbra-12B `TokenMap`, and inline ASCII fixed-point parsing (`2.22×` faster Anbennar boot).
-17. **8-Thread Parallel ZIP Save/Load (`zlib-ng` + `libdeflate`)**
+18. **Startup VFS Cache (`P3`), Parallel OS Prefetch, Deferred Checksum, Linear Metascript (`P4`) & AVX2 Lexer / Parser (`P1 + P2`)**
+    - **Paradox Limitation**: Launch issues `~2M` locked `GetFileAttributesExW` syscalls, contends between database loading and checksum hashing on PhysFS locks, copies full script strings 5× per macro parameter (`O(M·L)`), and runs byte-by-byte locked lexing and double `sscanf` fixed-point parsing.
+    - **Improvement**: Caches read-only mod directories in one `FindFirstFileExW` pass (auto-reclaimed at Main Menu), prefetches learned playset files into the OS page cache in parallel, defers checksum hashing until database load finishes (with AVX2 CRLF stripping), expands macros in `O(L)`, and scans `CMemoryStream` with 32B/step AVX2 lexing and Umbra-12B `TokenMap`.
+19. **8-Thread Parallel ZIP Save/Load (`zlib-ng` + `libdeflate`)**
     - **Paradox Limitation**: Saving and loading compressed `.eu4` archives runs single-threaded stock `zlib` at `~145 MB/s`, stalling large M&T saves for `1.6s+`.
     - **Improvement**: Replaces deflate with 8-thread `zlib-ng v2.2.4` (`5.9×–9.6×` faster, up to `1,392 MB/s`) and inflate with `libdeflate v1.23` (`600–898 MB/s`), producing 100% CRC32-identical Ironman/vanilla ZIPs.
-18. **Wire-Compatible MP Savefile & Hotjoin Transfer Accelerator (`M1–M5`)**
+20. **Wire-Compatible MP Savefile & Hotjoin Transfer Accelerator (`M1–M5`)**
     - **Paradox Limitation**: EU4 transfers MP saves stop-and-wait (`W=1`), hits a `1 MB` packet-loss cliff on saves `>74 MB`, suffers Steam/Nakama Nagle/flush stalls, decodes Base64 blobs in $O(N^2)$, and sends `HotJoinData` uncompressed.
     - **Improvement**: Adds a bounded sliding window with backpressure backoff, adaptive transport-aware chunk sizing, zero-Nagle immediate flush, `O(N)` Base64 blob reading, and vanilla-compatible PKZIP 2.0 parallel `HotJoinData` compression (`_bCompressed=1`).
-19. **Input-First Speed-5 Frame Governor, 4-HUD Skip & D3D9 State Shadowing**
+21. **Input-First Speed-5 Frame Governor, 4-HUD Skip & D3D9 State Shadowing**
     - **Paradox Limitation**: At Speed 5, the main thread renders redundant intermediate frames and rebuilds Alert/TopBar/HRE/Outliner HUD widgets and D3D9 states every single game day, while camera panning stalls behind heavy ticks.
     - **Improvement**: Throttles idle Speed-5 rendering to ~15 FPS with `0ms` Input-First camera wake and smooth pacing (100% SP/MP safe), skips `46%–61%` of transient HUD rebuilds under 6 Ironman/MP/device guards, and deduplicates D3D9 state calls via 0-byte `.text` shadowing.
-20. **Lock-Free `mimalloc v2.1.9` Allocator Shield**
+22. **Lock-Free `mimalloc v2.1.9` Allocator Shield**
     - **Paradox Limitation**: High-frequency script, modifier, and parser heap allocations contend heavily on Windows CRT heap locks.
     - **Improvement**: Routes `eu4.exe`'s 4 heap IAT slots to lock-free Microsoft `mimalloc v2.1.9` behind an `ntdll!Rtl*Heap` cross-DLL shield with `<=8 GB` low-RAM safeguards.
 
 ### 4. Platform Compatibility, Dynamic Signatures & Safety
-21. **Pure 0-RVA Dynamic PE Signature Engine (`SigEngine`) & Steam/GOG Dual Support**
+23. **Pure 0-RVA Dynamic PE Signature Engine (`SigEngine`) & Steam/GOG Dual Support**
     - **Paradox Limitation**: Hardcoded RVAs break across Steam/GOG executables, extended-PE mods, and minor patches.
-    - **Improvement**: Defaults to pure 0-RVA dynamic resolution (`use_dynamic_sigs = 1`) via CTFI reflection, `.pdata` anchors, call-graph walks, capability contracts, and disk caching (`653/653` symbols, `11/11` offsets, `141/141` hooks in `~2 ms` warm) with per-subsystem graceful degradation across Steam `1.37.5.0` and GOG `1.37.5.2`.
-22. **Tiered W^X Hook Engine, Third-Party Compat Shield, No-Restart Menu Guard & Win7-Clean Architecture**
+    - **Improvement**: Defaults to pure 0-RVA dynamic resolution (`use_dynamic_sigs = 1`) via CTFI reflection, `.pdata` anchors, call-graph walks, capability contracts, and disk caching (`676/676` symbols, `11/11` offsets, `156/156` hooks in `~1.2–2 ms` warm) with per-subsystem graceful degradation across Steam `1.37.5.0` and GOG `1.37.5.2`.
+24. **Tiered W^X Hook Engine, Third-Party Compat Shield, No-Restart Menu Guard & Win7-Clean Architecture**
     - **Paradox Limitation**: Naive inline detours collide with localization/third-party plugins, leave stale caches when returning to the main menu without restarting, or crash older CPUs and Windows 7 via stray AVX2 or Win8+ imports.
     - **Improvement**: Uses atomic `.rdata` VTable swaps + thread-suspended 5-byte near-jumps under `PAGE_EXECUTE_READ`, atomically falls back on non-ASCII/foreign hooks, resets session caches automatically via a world-pointer sentinel for seamless compatibility with no-restart menu patches (such as `EU4-Menu-Patch`), isolates `/arch:AVX2` to 2 runtime-dispatched TUs, and enforces zero Win8+ static imports.
 
@@ -196,13 +202,13 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
 
 ## Verification
 
-- **Live Shadow Verification (`verify_rk = 1`, >2.9 Billion checks → `0 mismatches`)**: Verified zero mismatches across both **M&T 3.0** (`>1.7B` live checks incl. `591M` pure 0-RVA checks: `375.8M` AVX2 lexing, `36.7M` triggers, `21.7M` fixed-point, `10.8M` `RefreshKnowledge`, `10.2M` relation loops, `135.3M` native caches/memoization) and **Anbennar** (`>1.2B` live checks incl. `430.2M` triggers, `652.2M` native caches, `65.2M` `RefreshKnowledge`, `125.6M` relation loops, `84.7M` lexing, `ZipAccel` exact CRC32, and `ThreadPoolAccel` `0` fallbacks).
+- **Live Shadow Verification (`verify_rk = 1`, >3.5 Billion checks → `0 mismatches`)**: Verified zero mismatches across both **M&T 3.0** (`>2.3B` live checks incl. `1.25B` pure 0-RVA checks: `107.2M` TEB ETS lookups, `85.8M` cached country modifiers, `930.7K` army path memo, `35.2K` integer `RoughTravel`, `29.2K` range witness, `659` full port-table rebuilds, `682.8M` AVX2 lexing, `63.6M` triggers, `33.5M` fixed-point, `19.6M` `RefreshKnowledge`, `17.8M` relation loops, `240.9M` native caches) and **Anbennar** (`>1.2B` live checks incl. `430.2M` triggers, `652.2M` native caches, `65.2M` `RefreshKnowledge`, `125.6M` relation loops, `84.7M` lexing, `ZipAccel` exact CRC32, and `ThreadPoolAccel` `0` fallbacks).
 - **Full-World Dual-Save Consistency Audits (OFF vs ON)**:
   - **M&T 3.0**: Audited all **5,657 provinces** (`11,151,793` province variables, `138,606` province flags, `105,891` province modifiers) and **1,327 countries** (`Demesne_in_*`, `Cores_on_*`, economy/population/CE variables) → **0 systematic discrepancies**.
   - **Anbennar**: Audited all **7,038 provinces** (racial minorities, province flags/modifiers/variables, ownership/dev) and **1,872 countries** (`58,133` country variables, `7,280` modifiers) → **0 systematic discrepancies**.
 - **5 Automated Offline & Formal Gates (100% Green)**:
-  - `test_engines_standalone.exe` & `test_offline.exe`: Standalone 4-engine tests (incl. `AtomicEpochBitCache` 4-thread stress), `653/653` Dynamic SigEngine resolution (`Steam 1.37.5.0` & `GOG 1.37.5.2`), `108,028` JIT checks, AVX2 guard-page/CRLF fuzzing, 500K fixed-point fuzzing, 8T `zlib-ng`/`libdeflate` & PKZIP 2.0 hotjoin round-trips, MP sliding-window state machine, 16-thread `mimalloc` stress, and all `17` `version.dll` proxy exports.
-  - `tools/audit_hook_boundaries.py`: Capstone x64 disassembly audit of all **`141/141`** production inline `HookSpec` entries (`0` misaligned lengths, `0` RIP-relative/branch hazards).
+  - `test_engines_standalone.exe` & `test_offline.exe`: Standalone 4-engine tests (incl. `AtomicEpochBitCache` 4-thread stress), `676/676` Dynamic SigEngine resolution (`Steam 1.37.5.0` & `GOG 1.37.5.2`), `108,028` JIT checks, AVX2 guard-page/CRLF fuzzing, 500K fixed-point fuzzing, 8T `zlib-ng`/`libdeflate` & PKZIP 2.0 hotjoin round-trips, MP sliding-window state machine, 16-thread `mimalloc` stress, and all `17` `version.dll` proxy exports.
+  - `tools/audit_hook_boundaries.py`: Capstone x64 disassembly audit of all **`156/156`** production inline `HookSpec` entries (`0` misaligned lengths, `0` RIP-relative/branch hazards).
   - `tools/verify_formal_z3.py`: Z3 SMT `QF_BV` (**8/8 PROVED**) formal proofs for fixed-point arithmetic, 256-bit K-SWI zero-false-negative masks, bit-packing injectivity, and `FixedSqrt`.
   - `tools/audit_pe_imports.py`: Verifies **0 Win8+ static imports** across all built DLLs (Windows 7 SP1 x64 safe).
 

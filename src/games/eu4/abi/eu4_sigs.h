@@ -18,6 +18,7 @@ struct SubsystemCaps {
     bool frame_governor    = false;
     bool speed5_decouple   = false;
     bool sim_cache         = false;
+    bool path_range        = false;
     bool calcmod_accel     = false;
     bool render_accel      = false;
     bool rk_accel          = false;

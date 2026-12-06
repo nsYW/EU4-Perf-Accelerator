@@ -1267,6 +1267,32 @@ void WriteAccelSummary() {
                         static_cast<unsigned long long>(sc.w3_aiw_hits), static_cast<unsigned long long>(sc.w3_aiw_calls),
                         static_cast<unsigned long long>(sc.w3_mismatches));
             }
+            {
+                const auto pr = eu4_pathrange::GetPathRangeStats();
+                const uint64_t pr_mm = pr.range_mismatches + pr.port_mismatches + pr.army_mod_mismatches +
+                                       pr.rough_mismatches + pr.ets_mismatches + pr.ctry_mods_mismatches;
+                if (pr.range_calls > 0 || pr.port_calls > 0 || pr.army_mod_calls > 0 ||
+                    pr.rough_calls > 0 || pr.ets_calls > 0 || pr.ctry_mods_calls > 0 || pr_mm > 0) {
+                    fprintf(f, "  PathRange+ETS Live   : RangeWit=%.1f%%(%llu+%llu/%llu) PortTbl=%llu/%llu ArmyMemo=%.1f%%(%llu/%llu) Rough=%llu EtsTeb=%.1f%%(%llu/%llu) CtryMods=%.1f%%(%llu/%llu) mm=%llu\n",
+                            pr.range_calls ? (100.0 * static_cast<double>(pr.range_witness_hits + pr.range_fast_outs) / static_cast<double>(pr.range_calls)) : 0.0,
+                            static_cast<unsigned long long>(pr.range_witness_hits),
+                            static_cast<unsigned long long>(pr.range_fast_outs),
+                            static_cast<unsigned long long>(pr.range_calls),
+                            static_cast<unsigned long long>(pr.port_fast),
+                            static_cast<unsigned long long>(pr.port_calls),
+                            pr.army_mod_calls ? (100.0 * static_cast<double>(pr.army_mod_hits) / static_cast<double>(pr.army_mod_calls)) : 0.0,
+                            static_cast<unsigned long long>(pr.army_mod_hits),
+                            static_cast<unsigned long long>(pr.army_mod_calls),
+                            static_cast<unsigned long long>(pr.rough_calls),
+                            pr.ets_calls ? (100.0 * static_cast<double>(pr.ets_fast) / static_cast<double>(pr.ets_calls)) : 0.0,
+                            static_cast<unsigned long long>(pr.ets_fast),
+                            static_cast<unsigned long long>(pr.ets_calls),
+                            pr.ctry_mods_calls ? (100.0 * static_cast<double>(pr.ctry_mods_fast) / static_cast<double>(pr.ctry_mods_calls)) : 0.0,
+                            static_cast<unsigned long long>(pr.ctry_mods_fast),
+                            static_cast<unsigned long long>(pr.ctry_mods_calls),
+                            static_cast<unsigned long long>(pr_mm));
+                }
+            }
             uint64_t tot_pcm_cyc = 0;
             int idx_pcm[36];
             for (int i = 0; i < 36; ++i) { tot_pcm_cyc += sc.pcm_slot_cyc[i]; idx_pcm[i] = i; }
