@@ -1,4 +1,4 @@
-# EU4 Performance Accelerator `v3.1.1` (Steam `1.37.5.0` / GOG `1.37.5.2` x64)
+# EU4 Performance Accelerator `v3.1.2` (Steam `1.37.5.0` / GOG `1.37.5.2` x64)
 
 **English** | [简体中文](README_CN.md)
 
@@ -12,7 +12,7 @@ A native Windows x64 C++ performance plugin for **Europa Universalis IV Steam `1
 It eliminates algorithmic, threading, script-interpreter, rendering-coupling, I/O, memory-allocation, and MP save-transfer bottlenecks inside the Clausewitz engine and script-heavy total conversions (**MEIOU & Taxes 3.0**, **Anbennar**, **Fengyun 2000**, **Voltaire's Nightmare**, and **Vanilla**), under strict compatibility guarantees:
 - Does not modify any base-game or mod `.txt` script files.
 - Does not skip simulation days, simplify AI evaluation, or alter save formats / checksums.
-- Preserves 100% deterministic execution order, verified with **>2.3 billion** live `verify_rk = 1` shadow checks across **M&T 3.0 (>1.1B checks, 0 mismatches)** and **Anbennar (>1.2B checks incl. 430M triggers, 0 mismatches)** plus full dual-save consistency audits yielding **0 systematic discrepancies**.
+- Preserves 100% deterministic execution order, verified with **>2.9 billion** live `verify_rk = 1` shadow checks across **M&T 3.0 (>1.7B checks incl. 591M pure 0-RVA checks, 0 mismatches)** and **Anbennar (>1.2B checks incl. 430M triggers, 0 mismatches)** plus full dual-save consistency audits yielding **0 systematic discrepancies**.
 
 ---
 
@@ -54,7 +54,7 @@ All measurements were recorded at Speed 5 on identical hardware via `QueryPerfor
 
 ---
 
-## Complete Optimization Catalog (`v3.1.1`)
+## Complete Optimization Catalog (`v3.1.2`)
 
 Every optimization targets a verified Clausewitz bottleneck under strict **100% bit-exact** equivalence.
 
@@ -77,7 +77,7 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
 6. **120-Slot `CalcMod_Pass2` Dispatcher & Duplicate Modifier Reset Guard**
    - **Paradox Limitation**: `CountryCalcMod` and `Pass2` destroy and reconstruct the 28 KB `CCountryModifiers` object twice in 50 instructions (and monthly on dead tags), while province modifier passes pay heavy branch overhead across 36+ slots.
    - **Improvement**: Guards redundant resets with a 3-field clean check and accelerates hot province/country modifier passes via a 120-slot inline dispatcher plus seqlock-ring slot caches (`5.44×` `ProvCalcMod`).
-7. **Lock-Free `SimCache` Suite (14 Epoch-Stamped Caches, incl. Late-Game `AI_FM` Wave 3)**
+7. **Lock-Free `SimCache` Suite (14 Epoch-Stamped Caches)**
    - **Paradox Limitation**: Daily and late-game AI ticks recompute identical `ProvDev`, `Unrest`, `TradePower`, `FortLevel`, `Winter`, `BorderDist`, `ProvPrune`, `MilAccess`, `RelStrength`, `LoyaltyEquil`, `OpinProv`, `IsInSameFederation`, `CalcBaseWarScoreCost`, `IsWithinAdjacentDepth`, and `CalcAiProvDesireWeight` queries tens of millions of times within the same state epoch.
    - **Improvement**: Memoizes all 14 pure queries in epoch-validated seqlock rings, `AtomicEpochBitCache` (256K wait-free slots), and scoped buckets with exact write-barrier invalidation (`WarScore` `83%` hit, late-game M&T `1810→1820` `-14.1%` / `AI_FM -22.5%`, `0` mismatches).
 8. **AI Province Scoring, Diplomatic AI Memoization & Frameless Leaf Fast-Paths**
@@ -108,29 +108,29 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
 15. **P-Core / X3D Affinity & Zero-QPC Lock-Free `DeterministicPool` (`ParallelFor`)**
     - **Paradox Limitation**: Windows hybrid schedulers trap EU4's main thread on E-cores under EcoQoS, while TBB and naive QPC spin-waits waste massive CPU time on lock contention and timer polls.
     - **Improvement**: Pins simulation threads to P-cores/X3D CCDs with EcoQoS disabled and replaces worker dispatch with a zero-alloc, deterministic `WaitOnAddress` pool with pure-pause spin (`-94.4%` spin overhead, deterministic MXCSR).
-16. **Startup VFS Dir-Stat Cache (`P3`), Linear Metascript Expander (`P4`) & AVX2 Lexer / Parser (`P1 + P2`)**
-    - **Paradox Limitation**: Launch issues `~2M` locked `GetFileAttributesExW` syscalls, copies full script strings 5× per macro parameter (`O(M·L)`), and runs byte-by-byte virtual/CRT-locked lexing and double `sscanf` fixed-point parsing on both boot and save load.
-    - **Improvement**: Caches read-only mod directories in one `FindFirstFileExW` pass (auto-reclaimed at Main Menu), expands macros in a single `O(L)` pass, and scans `CMemoryStream` with 32B/step AVX2 lexing, Umbra-12B `TokenMap`, and inline ASCII fixed-point parsing (`2.22×` faster Anbennar boot).
+16. **Startup VFS Dir-Stat Cache (`P3`), Parallel OS Page-Cache Prefetch, Linear Metascript Expander (`P4`) & AVX2 Lexer / Parser (`P1 + P2`)**
+    - **Paradox Limitation**: Launch issues `~2M` locked `GetFileAttributesExW` syscalls and cold sequential reads, copies full script strings 5× per macro parameter (`O(M·L)`), and runs byte-by-byte virtual/CRT-locked lexing and double `sscanf` fixed-point parsing on both boot and save load.
+    - **Improvement**: Caches read-only mod directories in one `FindFirstFileExW` pass (auto-reclaimed at Main Menu), auto-learns a playset-keyed startup manifest to warm the OS page cache in parallel on subsequent launches, expands macros in a single `O(L)` pass, and scans `CMemoryStream` with 32B/step AVX2 lexing, Umbra-12B `TokenMap`, and inline ASCII fixed-point parsing (`2.22×` faster Anbennar boot).
 17. **8-Thread Parallel ZIP Save/Load (`zlib-ng` + `libdeflate`)**
     - **Paradox Limitation**: Saving and loading compressed `.eu4` archives runs single-threaded stock `zlib` at `~145 MB/s`, stalling large M&T saves for `1.6s+`.
     - **Improvement**: Replaces deflate with 8-thread `zlib-ng v2.2.4` (`5.9×–9.6×` faster, up to `1,392 MB/s`) and inflate with `libdeflate v1.23` (`600–898 MB/s`), producing 100% CRC32-identical Ironman/vanilla ZIPs.
 18. **Wire-Compatible MP Savefile & Hotjoin Transfer Accelerator (`M1–M5`)**
     - **Paradox Limitation**: EU4 transfers MP saves stop-and-wait (`W=1`), hits a `1 MB` packet-loss cliff on saves `>74 MB`, suffers Steam/Nakama Nagle/flush stalls, decodes Base64 blobs in $O(N^2)$, and sends `HotJoinData` uncompressed.
     - **Improvement**: Adds a bounded sliding window with backpressure backoff, adaptive transport-aware chunk sizing, zero-Nagle immediate flush, `O(N)` Base64 blob reading, and vanilla-compatible PKZIP 2.0 parallel `HotJoinData` compression (`_bCompressed=1`).
-19. **Foreground Speed-5 Adaptive Render Decoupling, 4-HUD Skip & D3D9 State Shadowing**
-    - **Paradox Limitation**: At Speed 5, the main thread renders redundant intermediate frames and rebuilds Alert/TopBar/HRE/Outliner HUD widgets and D3D9 states every single game day.
-    - **Improvement**: Throttles idle Speed-5 rendering to ~15 FPS with `0ms` input wake, skips `46%–61%` of transient HUD rebuilds under 6 Ironman/MP/device guards, and deduplicates D3D9 state calls via 0-byte `.text` shadowing.
+19. **Input-First Speed-5 Frame Governor, 4-HUD Skip & D3D9 State Shadowing**
+    - **Paradox Limitation**: At Speed 5, the main thread renders redundant intermediate frames and rebuilds Alert/TopBar/HRE/Outliner HUD widgets and D3D9 states every single game day, while camera panning stalls behind heavy ticks.
+    - **Improvement**: Throttles idle Speed-5 rendering to ~15 FPS with `0ms` Input-First camera wake and smooth pacing (100% SP/MP safe), skips `46%–61%` of transient HUD rebuilds under 6 Ironman/MP/device guards, and deduplicates D3D9 state calls via 0-byte `.text` shadowing.
 20. **Lock-Free `mimalloc v2.1.9` Allocator Shield**
     - **Paradox Limitation**: High-frequency script, modifier, and parser heap allocations contend heavily on Windows CRT heap locks.
     - **Improvement**: Routes `eu4.exe`'s 4 heap IAT slots to lock-free Microsoft `mimalloc v2.1.9` behind an `ntdll!Rtl*Heap` cross-DLL shield with `<=8 GB` low-RAM safeguards.
 
 ### 4. Platform Compatibility, Dynamic Signatures & Safety
-21. **Dynamic PE Signature Engine (`SigEngine`) & Steam/GOG Dual Support**
-    - **Paradox Limitation**: Hardcoded RVAs break across Steam/GOG executables and minor patches.
-    - **Improvement**: Resolves 650+ symbols dynamically via CTFI reflection, `.pdata` anchors, call-graph walks, and disk caching (`~19 ms` cold / `0.24 ms` warm) with per-subsystem graceful degradation across Steam `1.37.5.0` and GOG `1.37.5.2`.
-22. **Tiered W^X Hook Engine, Third-Party Compat Shield & Win7-Clean Architecture**
-    - **Paradox Limitation**: Naive inline detours collide with localization/third-party plugins, break on non-ASCII bytes, or crash older CPUs and Windows 7 via stray AVX2 or Win8+ imports.
-    - **Improvement**: Uses atomic `.rdata` VTable swaps + thread-suspended 5-byte near-jumps under `PAGE_EXECUTE_READ`, atomically falls back on non-ASCII/foreign hooks, isolates `/arch:AVX2` strictly to 2 runtime-dispatched TUs, and enforces zero Win8+ static imports.
+21. **Pure 0-RVA Dynamic PE Signature Engine (`SigEngine`) & Steam/GOG Dual Support**
+    - **Paradox Limitation**: Hardcoded RVAs break across Steam/GOG executables, extended-PE mods, and minor patches.
+    - **Improvement**: Defaults to pure 0-RVA dynamic resolution (`use_dynamic_sigs = 1`) via CTFI reflection, `.pdata` anchors, call-graph walks, capability contracts, and disk caching (`653/653` symbols, `11/11` offsets, `141/141` hooks in `~2 ms` warm) with per-subsystem graceful degradation across Steam `1.37.5.0` and GOG `1.37.5.2`.
+22. **Tiered W^X Hook Engine, Third-Party Compat Shield, No-Restart Menu Guard & Win7-Clean Architecture**
+    - **Paradox Limitation**: Naive inline detours collide with localization/third-party plugins, leave stale caches when returning to the main menu without restarting, or crash older CPUs and Windows 7 via stray AVX2 or Win8+ imports.
+    - **Improvement**: Uses atomic `.rdata` VTable swaps + thread-suspended 5-byte near-jumps under `PAGE_EXECUTE_READ`, atomically falls back on non-ASCII/foreign hooks, resets session caches automatically via a world-pointer sentinel for seamless compatibility with no-restart menu patches (such as `EU4-Menu-Patch`), isolates `/arch:AVX2` to 2 runtime-dispatched TUs, and enforces zero Win8+ static imports.
 
 ---
 
@@ -196,7 +196,7 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
 
 ## Verification
 
-- **Live Shadow Verification (`verify_rk = 1`, >2.3 Billion checks → `0 mismatches`)**: Verified zero mismatches across both **M&T 3.0** (`>1.1B` live checks) and **Anbennar** (`>1.2B` live checks including `430.2M` triggers, `293.3M` Wave 1, `352.8M` Wave 2, `6.1M` Wave 3, `65.2M` `RefreshKnowledge`, `125.6M` N3/N5 relation loops, `84.7M` lexing, `ZipAccel` exact CRC32, and `ThreadPoolAccel` `0` fallbacks).
+- **Live Shadow Verification (`verify_rk = 1`, >2.9 Billion checks → `0 mismatches`)**: Verified zero mismatches across both **M&T 3.0** (`>1.7B` live checks incl. `591M` pure 0-RVA checks: `375.8M` AVX2 lexing, `36.7M` triggers, `21.7M` fixed-point, `10.8M` `RefreshKnowledge`, `10.2M` relation loops, `135.3M` native caches/memoization) and **Anbennar** (`>1.2B` live checks incl. `430.2M` triggers, `652.2M` native caches, `65.2M` `RefreshKnowledge`, `125.6M` relation loops, `84.7M` lexing, `ZipAccel` exact CRC32, and `ThreadPoolAccel` `0` fallbacks).
 - **Full-World Dual-Save Consistency Audits (OFF vs ON)**:
   - **M&T 3.0**: Audited all **5,657 provinces** (`11,151,793` province variables, `138,606` province flags, `105,891` province modifiers) and **1,327 countries** (`Demesne_in_*`, `Cores_on_*`, economy/population/CE variables) → **0 systematic discrepancies**.
   - **Anbennar**: Audited all **7,038 provinces** (racial minorities, province flags/modifiers/variables, ownership/dev) and **1,872 countries** (`58,133` country variables, `7,280` modifiers) → **0 systematic discrepancies**.

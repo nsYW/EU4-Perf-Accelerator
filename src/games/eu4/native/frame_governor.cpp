@@ -2,6 +2,7 @@
 #include <windows.h>
 #include "frame_governor.h"
 #include "frame_governor_core.h"
+#include "sim_cache.h"
 #include "eu4_rvas.h"
 #include "eu4_helpers.h"
 #include "eu4_version.h"
@@ -150,6 +151,15 @@ bool ShouldSkipForegroundVisuals(void* idler, double now_ms) {
     if (!CheckForegroundVisualSafetyInvariants(idler)) {
         return false;
     }
+    const uint64_t now_us = (now_ms > 0.0) ? static_cast<uint64_t>(now_ms * 1000.0) : 0ULL;
+    if (g_gov.GetInputIdleMs() < 60u) {
+        g_gov.notify_camera_input(now_us);
+    }
+    if (g_gov.is_camera_interactive(now_us)) {
+        (void)g_gov.recommended_present_interval_ms(
+            now_us, static_cast<uint32_t>(g_cfg.fg_speed5_render_ms), 16u);
+        return false;
+    }
     return g_gov.ShouldSkipForegroundVisuals(now_ms);
 }
 
@@ -267,8 +277,21 @@ void __fastcall Hook_AppUpdateOneFrame(void* app, uint8_t unfocused) {
         return;
     }
 
+    if (g_eu4_base && eu4::RVA_g_GameState) {
+        uintptr_t cur_gs = 0;
+        if (eu4::SafeReadPod(g_eu4_base + eu4::RVA_g_GameState, cur_gs) && cur_gs != 0) {
+            eu4_simcache::PollWorldInstanceChange(cur_gs);
+        }
+    }
+
     auto* app_bytes = reinterpret_cast<uint8_t*>(app);
     const auto ws = g_gov.UpdateWindowState(app_bytes[eu4::OFF_App_Minimized] != 0);
+    if (!ws.minimized && !ws.unfocused && (g_gov.HasPendingUserInputMessage() || g_gov.GetInputIdleMs() < 60u)) {
+        const double now_ms = g_gov.NowMs();
+        if (now_ms > 0.0) {
+            g_gov.notify_camera_input(static_cast<uint64_t>(now_ms * 1000.0));
+        }
+    }
 
     uint8_t saved_bg = app_bytes[eu4::OFF_App_RunInBackground];
     bool forced_bg = false;
@@ -448,9 +471,10 @@ void NotifyFgOutlinerSkipped() {
 void DumpFrameGovernorStats() {
     if (!g_cfg.log_path[0]) return;
     const FrameGovernorStats s = GetFrameGovernorStats();
-    char buf[384];
+    const auto p = g_gov.pacing_telemetry();
+    char buf[448];
     _snprintf_s(buf, sizeof(buf), _TRUNCATE,
-        EU4_PERF_LOG_PREFIX " [FrameGovernor] Stats: yield=%llu (skip=%llu) | render=%llu (fgSkip=%llu, bgSkip=%llu) | fgHudSkip(Alert=%llu, TopBar=%llu, HRE=%llu, Outliner=%llu) | multiTick=%llu | bgUnthrottled=%llu",
+        EU4_PERF_LOG_PREFIX " [FrameGovernor] Stats: yield=%llu (skip=%llu) | render=%llu (fgSkip=%llu, bgSkip=%llu) | fgHudSkip(Alert=%llu, TopBar=%llu, HRE=%llu, Outliner=%llu) | multiTick=%llu | bgUnthrottled=%llu | pacingV2(camEv=%llu, interFr=%llu)",
         static_cast<unsigned long long>(s.yield_calls),
         static_cast<unsigned long long>(s.yield_skipped),
         static_cast<unsigned long long>(s.render_calls),
@@ -461,7 +485,9 @@ void DumpFrameGovernorStats() {
         static_cast<unsigned long long>(s.fg_hrestrip_skipped),
         static_cast<unsigned long long>(s.fg_outliner_skipped),
         static_cast<unsigned long long>(s.multi_tick_batched),
-        static_cast<unsigned long long>(s.bg_unthrottled_frames));
+        static_cast<unsigned long long>(s.bg_unthrottled_frames),
+        static_cast<unsigned long long>(p.camera_events),
+        static_cast<unsigned long long>(p.interactive_frames));
     eu4_log::AppendLinePath(g_cfg.log_path, buf);
 }
 

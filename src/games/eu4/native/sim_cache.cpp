@@ -148,6 +148,7 @@ std::atomic<int32_t>  g_mil_mut_depth{0};
 std::atomic<uint32_t> g_mil_epoch{2};
 std::atomic<uint64_t> g_ai_fm_epoch{1};
 std::atomic<uint64_t> g_session_epoch{1};
+std::atomic<uintptr_t> g_observed_world_ptr{0};
 std::atomic<uint32_t> g_trade_power_epoch{1};
 
 constexpr size_t kMaxSessionResetCbs = 16;
@@ -2178,6 +2179,12 @@ uint64_t __fastcall Hook_InitSavegame(uint64_t a1, uint64_t a2, uint64_t a3, uin
     BeginMilAccessMutation();
     uint64_t r = g_orig_init_save(a1, a2, a3, a4);
     EndMilAccessMutation();
+    if (g_eu4_base && eu4::RVA_g_GameState) {
+        uintptr_t cur_gs = 0;
+        if (eu4::SafeReadPod(g_eu4_base + eu4::RVA_g_GameState, cur_gs) && cur_gs != 0) {
+            g_observed_world_ptr.store(cur_gs, std::memory_order_release);
+        }
+    }
     InvalidateSimCachesGlobal();
     NotifySessionReset();
     return r;
@@ -3073,6 +3080,26 @@ void NotifySessionReset() {
     }
 }
 
+void PollWorldInstanceChange(uintptr_t cur_world_ptr) {
+    if (cur_world_ptr == 0) return;
+    uintptr_t prev = g_observed_world_ptr.load(std::memory_order_acquire);
+    if (prev == cur_world_ptr) return;
+    if (g_observed_world_ptr.compare_exchange_strong(prev, cur_world_ptr, std::memory_order_acq_rel)) {
+        if (prev != 0) {
+            InvalidateSimCachesGlobal();
+            NotifySessionReset();
+            if (g_cfg.log_path[0]) {
+                char buf[200];
+                _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+                    EU4_PERF_LOG_PREFIX " [SessionReset] In-process world replaced (0x%llX -> 0x%llX); flushed all session caches.",
+                    static_cast<unsigned long long>(prev),
+                    static_cast<unsigned long long>(cur_world_ptr));
+                eu4_log::AppendLinePath(g_cfg.log_path, buf);
+            }
+        }
+    }
+}
+
 void BeginMilAccessMutation() {
     if (g_mil_mut_depth.fetch_add(1, std::memory_order_acq_rel) == 0) {
         g_mil_epoch.fetch_add(1u, std::memory_order_acq_rel);
@@ -3377,6 +3404,7 @@ void ShutdownSimCache(bool process_terminating) {
     g_w1_ctry_prune_installed = false;
     g_w1_trust_installed      = false;
     g_w1_opinion_installed    = false;
+    g_observed_world_ptr.store(0u, std::memory_order_release);
     ShutdownWave2Hooks(process_terminating);
     ShutdownWave3Hooks(process_terminating);
     if (!process_terminating) {

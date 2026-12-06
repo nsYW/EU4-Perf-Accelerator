@@ -3053,6 +3053,8 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     ok &= InstallNear5Typed(eu4::kHookProvReset, &DetourProvReset, &g_orig_prov_reset);
     ok &= InstallNear5Typed(eu4::kHookCountryCalcMod, &DetourCalcModXRay, &g_orig_country_calc_mod);
     eu4_simcache::RegisterSessionResetCallback([]() {
+        InvalidateAllCountryTables();
+        InvalidateAllProvinceTables();
         InvalidateProvFlagIndex();
         InvalidateCountryFlagIndex();
         g_global_flag_epoch.fetch_add(1u, std::memory_order_release);

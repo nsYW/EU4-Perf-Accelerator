@@ -138,6 +138,7 @@ void BeginUpdEstatesScope();
 void EndUpdEstatesScope();
 void BumpDiploMemoEpoch();
 void NotifySessionReset();
+void PollWorldInstanceChange(uintptr_t cur_world_ptr);
 void RegisterSessionResetCallback(void (*cb)());
 void RecordMonCtryRkQpc(int64_t dt_qpc);
 void RecordMonCtryCmQpc(int64_t dt_qpc);

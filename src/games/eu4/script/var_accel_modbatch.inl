@@ -1509,6 +1509,7 @@ bool SafeReadDateNext(uintptr_t gs, eu4::DecodedDate& out) {
 }
 
 uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3, uint64_t a4) {
+    eu4_simcache::PollWorldInstanceChange(static_cast<uintptr_t>(gs));
     eu4_frame::NotifySimulationActive();
     eu4_simcache::InvalidateSimCachesGlobal();
     eu4_calcmod::NotifyCalcModDayTick();

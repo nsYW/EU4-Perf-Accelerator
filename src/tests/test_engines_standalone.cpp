@@ -33,6 +33,19 @@
 #include "physfs_vfs_cache.h"
 #include "metascript_expander.h"
 #include "mp_transfer.h"
+#include "witness_cache.h"
+#include "interval_bound_pruner.h"
+#include "parallel_save_arena.h"
+#include "async_commit_spool.h"
+#include "epoch_read_snapshot.h"
+#include "asset_meta_cache.h"
+#include "gfx_dx9_shadow.h"
+#include "save_pipeline_bridge.h"
+#include "startup_prefetch.h"
+#include "path_memo_cache.h"
+#include "vfs_dir_index.h"
+#include "deferred_checksum.h"
+#include "modifier_pool_reuse.h"
 
 #include <atomic>
 #include <cstdio>
@@ -1135,6 +1148,191 @@ void TestAtomicEpochBitCacheMultiThread() {
                 static_cast<unsigned long long>(mismatches.load()));
 }
 
+void TestSixEngineNextGenPrimitives() {
+    // 1. algo_core: WitnessCache + IntervalBoundPruner
+    {
+        algo::WitnessCache<uint32_t, uint32_t, 256u> wc;
+        uint32_t active_witness = 77u;
+        const bool ok1 = wc.query(10u,
+            [&](uint32_t w) { return w == active_witness; },
+            [&]() -> std::optional<uint32_t> { return active_witness; });
+        const bool ok2 = wc.query_verified(10u,
+            [&](uint32_t w) { return w == active_witness; },
+            [&]() -> std::optional<uint32_t> { return active_witness; });
+        CHECK(ok1 && ok2 && wc.stats().hits >= 1 && wc.stats().verify_mismatches == 0,
+              "WitnessCache positive hit & double-blind zero-mismatch");
+
+        algo::IntervalBoundPruner pruner;
+        const algo::BoundInterval bounds{ -100, 50 };
+        bool called = false;
+        CHECK(pruner.decide_ge(200, bounds, 100, [&]() { called = true; return 0LL; }) == true && !called,
+              "IntervalBoundPruner exact accept skips expensive eval");
+        CHECK(pruner.decide_ge(40, bounds, 100, [&]() { called = true; return 0LL; }) == false && !called,
+              "IntervalBoundPruner exact reject skips expensive eval");
+        CHECK(pruner.decide_ge_verified(80, bounds, 100, [&]() { return 25LL; }) == true &&
+              pruner.stats().verify_mismatches == 0,
+              "IntervalBoundPruner double-blind verifier exact");
+    }
+
+    // 2. engine_core + clausewitz_kit: ParallelSaveArena + SavePipelineBridge (Async + SyncDirect Hotjoin)
+    {
+        auto serialize_ent = [](uint32_t id, eng::save::ShardByteWriter& w) {
+            w.write_str("E=");
+            w.write_dec_u64(id);
+            w.write_char('\n');
+        };
+        auto p1 = eng::save::ParallelSaveArena::serialize_entities(1000u, 1u, serialize_ent);
+        auto p4 = eng::save::ParallelSaveArena::serialize_entities(1000u, 4u, serialize_ent);
+        std::vector<uint8_t> b1, b4;
+        p1.flatten_into(b1);
+        p4.flatten_into(b4);
+        CHECK(b1 == b4 && !b1.empty(), "ParallelSaveArena 1-thread vs 4-thread 100% byte-identical");
+
+        ckit::SavePipelineBridge bridge;
+        ckit::save::SaveZipOptions zopts{};
+        zopts.entry_name        = "gamestate";
+        zopts.serialize_threads = 4u;
+        zopts.compression_level = 3;
+        std::vector<uint8_t> hotjoin_zip;
+        const bool hj_ok = bridge.commit_sharded_zip(
+            ckit::save::SaveContext::MultiplayerHotjoin,
+            L"", 256u, serialize_ent, zopts,
+            [&](bool ok, uint64_t bytes) { CHECK(ok && bytes > 0, "Hotjoin SyncDirect callback ok"); },
+            [&](const std::vector<uint8_t>& buf) { hotjoin_zip = buf; return !buf.empty(); });
+        CHECK(hj_ok && !hotjoin_zip.empty() && !bridge.is_worker_running(),
+              "MultiplayerHotjoin uses SyncDirect without spawning async worker");
+
+        wchar_t tmp_dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        std::wstring save_path = std::wstring(tmp_dir) + L"ckit_standalone_test.eu4";
+        const bool sp_ok = bridge.commit_sharded_zip(
+            ckit::save::SaveContext::MultiplayerLocal,
+            save_path, 256u, serialize_ent, zopts);
+        bridge.barrier_flush();
+        bridge.shutdown();
+        CHECK(sp_ok && GetFileAttributesW(save_path.c_str()) != INVALID_FILE_ATTRIBUTES,
+              "MultiplayerLocal AsyncBackground atomic zip commit verified");
+        DeleteFileW(save_path.c_str());
+    }
+
+    // 3. clausewitz_kit: EpochReadSnapshot + AssetMetaCache + LocDedupIndex + GfxUploadCoalescer + FrameGovernor v2
+    {
+        ckit::EpochReadSnapshot<uint32_t> snap;
+        snap.rebuild(32u, [](size_t i) { return static_cast<uint32_t>(i * 7u); });
+        CHECK(snap.is_fresh() && snap.at(5u) == 35u &&
+              (reinterpret_cast<uintptr_t>(snap.data()) % 64u) == 0u,
+              "EpochReadSnapshot 64B aligned & deterministic");
+        snap.bump_epoch();
+        CHECK(!snap.is_fresh(), "EpochReadSnapshot invalidates on bump_epoch");
+
+        ckit::LocDedupIndex loc;
+        loc.register_candidate("l_english/core.yml", "base/core.yml", 0u, 100u, 1u);
+        loc.register_candidate("l_english/core.yml", "mod/core.yml", 5u, 200u, 2u);
+        const auto winners = loc.finalize_winning_set();
+        CHECK(winners.files.size() == 1u && winners.duplicate_count_skipped == 1u &&
+              loc.should_parse("l_english/core.yml", "mod/core.yml") &&
+              !loc.should_parse("l_english/core.yml", "base/core.yml"),
+              "LocDedupIndex picks winning load order cleanly");
+
+        ckit::gfx_dx9::TextureDescCache tcache;
+        tcache.store(0x1000u, 0x2000u, { 512u, 512u, 21u, 1u });
+        ckit::gfx_dx9::TextureLevel0Desc td{};
+        CHECK(tcache.lookup(0x1000u, 0x2000u, td) && td.width == 512u, "TextureDescCache hit");
+        tcache.on_device_reset();
+        CHECK(!tcache.lookup(0x1000u, 0x2000u, td), "TextureDescCache clears on device reset");
+
+        ckit::gfx_dx9::GfxUploadCoalescer coal;
+        uint8_t px[16]{};
+        for (int i = 0; i < 5; ++i) { px[0] = static_cast<uint8_t>(i); coal.stage(0xABCDu, px, sizeof(px), 2u, 2u); }
+        uint32_t dispatches = 0;
+        coal.flush([&](const ckit::gfx_dx9::GfxUploadRegion& r) { ++dispatches; CHECK(r.pixels[0] == 4u, "Coalesced latest bytes"); });
+        CHECK(dispatches == 1u && coal.stats().coalesced_overwrites == 4u, "GfxUploadCoalescer collapses 5 writes to 1");
+
+        ckit::frame::GovernorCore gov;
+        gov.notify_camera_input(1'000'000ULL);
+        CHECK(gov.is_camera_interactive(1'100'000ULL) &&
+              gov.recommended_present_interval_ms(1'100'000ULL, 66u, 16u) == 16u &&
+              gov.recommended_present_interval_ms(1'500'000ULL, 66u, 16u) == 66u,
+              "FrameGovernor v2 Input-First Pacing verified");
+    }
+
+    // 4. sig_engine: CapabilityAuditSummary
+    {
+        const sig_engine::AnchorContract contracts[] = {
+            { "save_shard",  sig_engine::EngineCapability::SaveParallelShard, sig_engine::DeterminismProof::BitExact,                true,  true, false },
+            { "ai_prune",    sig_engine::EngineCapability::AiExactPrune,      sig_engine::DeterminismProof::BitExact,                true,  true, false },
+            { "vfs_meta",    sig_engine::EngineCapability::VfsAssetMeta,      sig_engine::DeterminismProof::IoOnlyChecksumNeutral,   true,  true, false },
+            { "gfx_coal",    sig_engine::EngineCapability::GfxUploadCoalesce, sig_engine::DeterminismProof::VisualOnlyRenderIsolated,true,  true, false },
+        };
+        const uint32_t rvas[] = { 0x1000u, 0x2000u, 0x3000u, 0x4000u };
+        const auto summary = sig_engine::CapabilityAuditSummary::AuditFromRvas(contracts, rvas, 4u);
+        CHECK(summary.IsAllRequiredResolved() &&
+              summary.IsCapabilityMpReady(sig_engine::EngineCapability::SaveParallelShard) &&
+              summary.IsCapabilityMpReady(sig_engine::EngineCapability::AiExactPrune) &&
+              summary.IsCapabilityMpReady(sig_engine::EngineCapability::VfsAssetMeta) &&
+              summary.IsCapabilityMpReady(sig_engine::EngineCapability::GfxUploadCoalesce),
+              "sig_engine CapabilityAuditSummary MP-ready across all 4 new capabilities");
+    }
+
+    // 5. Overtake primitives: StartupPrefetchEngine + PathMemoCache + VfsDirectoryIndex + DeferredChecksumPipeline + ModifierResetBuffer/SharedModifierTable
+    {
+        algo::PathMemoCache<uint64_t, int64_t, 256u> pm;
+        const int64_t d0 = algo::ExactGridDistance::dist_fixed_1e3(0, 0, 3, 4);
+        CHECK(d0 == 5000LL && algo::ExactGridDistance::isqrt64(1000000ULL) == 1000ULL,
+              "ExactGridDistance pure-integer isqrt64 & dist_fixed_1e3 exact");
+        int calls = 0;
+        const int64_t v1 = pm.lookup_or_compute(42ULL, [&]() { ++calls; return d0; });
+        const int64_t v2 = pm.lookup_or_compute_verified(42ULL, [&]() { return d0; });
+        CHECK(v1 == 5000LL && v2 == 5000LL && calls == 1 && pm.stats().verify_mismatches == 0,
+              "PathMemoCache hit & double-blind zero-mismatch");
+
+        ckit::ModifierResetBuffer<int32_t> mrb(128u);
+        mrb.touch(5u) = 123;
+        mrb.touch(99u) = -45;
+        mrb.reset_in_place();
+        CHECK(mrb[5u] == 0 && mrb[99u] == 0, "ModifierResetBuffer O(active) in-place reset exact");
+
+        ckit::SharedModifierTable<std::string, int32_t> smt;
+        smt.insert("marketplace", 500);
+        smt.freeze();
+        const int32_t* mv = smt.get(std::string_view("marketplace"));
+        CHECK(mv != nullptr && *mv == 500, "SharedModifierTable zero-copy frozen lookup");
+
+        ckit::DeferredChecksumPipeline dcp;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            std::vector<uint8_t> buf(64u, static_cast<uint8_t>(i + 1u));
+            dcp.enqueue_buffer(15u - i, std::move(buf));
+        }
+        auto fnv_hash = [](uint32_t, const uint8_t* p, size_t n, uint8_t out32[32], uint32_t& out_len) -> bool {
+            uint64_t h = 14695981039346656037ULL;
+            for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+            std::memcpy(out32, &h, 8);
+            out_len = 8u;
+            return true;
+        };
+        CHECK(dcp.start_async(fnv_hash, 4u), "DeferredChecksumPipeline start_async ok");
+        uint32_t seen = 0;
+        CHECK(dcp.finalize_ordered([&](uint32_t idx, const uint8_t*, uint32_t len) {
+            CHECK(idx == seen && len == 8u, "DeferredChecksumPipeline strict ascending order");
+            ++seen;
+        }) && seen == 16u, "DeferredChecksumPipeline finalized all 16 entries in exact order");
+
+        eng::io::StartupPrefetchEngine sp(64u);
+        CHECK(sp.record_access(L"common\\defines.lua", 1024u) &&
+              !sp.record_access(L"save games\\ironman.eu4", 4096u) &&
+              sp.recorded_count() == 1u,
+              "StartupPrefetchEngine records static files & filters dynamic save paths");
+
+        ckit::VfsDirectoryIndex vdi;
+        vdi.freeze();
+        ckit::vfs::VfsEntryMeta vm{};
+        CHECK(vdi.query("save games/test.eu4", vm) == ckit::vfs::VfsLookupResult::BypassDynamic,
+              "VfsDirectoryIndex bypasses mutable save games subtree");
+    }
+
+    std::printf("[PASS] 6-Engine Next-Gen Primitives (WitnessCache + IntervalBoundPruner + ParallelSaveArena + SavePipelineBridge + EpochReadSnapshot + LocDedupIndex + GfxUploadCoalescer + FrameGovernorV2 + CapabilityAudit + StartupPrefetch + PathMemo + VfsDirIndex + DeferredChecksum + ModifierReuse) verified\n");
+}
+
 }
 
 int main() {
@@ -1151,6 +1349,7 @@ int main() {
     TestMpTransferEngine();
     TestWave1Avx2Mt19937AndJitV3();
     TestV304AppendedEngineComponents();
+    TestSixEngineNextGenPrimitives();
 
     if (g_failures > 0) {
         std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);

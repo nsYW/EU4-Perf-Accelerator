@@ -6,6 +6,7 @@
 #include "umbra_map.h"
 #include "fixed_point.h"
 #include "physfs_vfs_cache.h"
+#include "startup_prefetch.h"
 #include "metascript_expander.h"
 #include "eu4_rvas.h"
 #include "eu4_version.h"
@@ -158,6 +159,74 @@ std::atomic<uint64_t> g_vfs_verified{0};
 std::atomic<uint64_t> g_vfs_mismatches{0};
 std::atomic<uint32_t> g_vfs_mismatch_logged{0};
 std::atomic<uint64_t> g_meta_calls{0};
+std::string g_eu4_dir_lower;
+std::string g_userdir_lower;
+eng::io::StartupPrefetchEngine g_startup_prefetch{16384u};
+std::wstring                   g_prefetch_manifest_path;
+uint64_t                       g_prefetch_playset_hash = 0u;
+std::vector<std::wstring>      g_prefetch_pending_paths;
+std::atomic<bool>              g_prefetch_launch_armed{false};
+std::atomic<bool>              g_prefetch_learning{false};
+
+uint64_t ComputePlaysetManifestHash() {
+    uint64_t h = 14695981039346656037ULL;
+    auto feed = [&](const void* ptr, size_t len) {
+        const auto* b = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    if (!g_eu4_dir_lower.empty()) feed(g_eu4_dir_lower.data(), g_eu4_dir_lower.size());
+    if (!g_userdir_lower.empty()) {
+        std::string dlc_path = g_userdir_lower + "dlc_load.json";
+        HANDLE hf = CreateFileA(dlc_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            char buf[4096];
+            DWORD rd = 0;
+            while (ReadFile(hf, buf, sizeof(buf), &rd, nullptr) && rd > 0) {
+                feed(buf, rd);
+            }
+            CloseHandle(hf);
+        }
+    }
+    return h ? h : 1ULL;
+}
+
+void PrepareStartupPrefetchManifest() {
+    if (!g_cfg.log_path[0]) return;
+    std::string log_str(g_cfg.log_path);
+    const size_t slash = log_str.find_last_of("\\/");
+    std::string dir_a = (slash != std::string::npos) ? log_str.substr(0, slash + 1) : std::string();
+    std::string mpath_a = dir_a + "eu4_startup_manifest.bin";
+    int wlen = MultiByteToWideChar(CP_ACP, 0, mpath_a.c_str(), -1, nullptr, 0);
+    if (wlen <= 1) return;
+    g_prefetch_manifest_path.assign(static_cast<size_t>(wlen - 1), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, mpath_a.c_str(), -1, g_prefetch_manifest_path.data(), wlen);
+
+    g_prefetch_playset_hash = ComputePlaysetManifestHash();
+    g_prefetch_pending_paths.clear();
+    if (eng::io::StartupPrefetchEngine::load_manifest(
+            g_prefetch_manifest_path, g_prefetch_playset_hash, g_prefetch_pending_paths) &&
+        !g_prefetch_pending_paths.empty()) {
+        g_startup_prefetch.stop_recording();
+        g_prefetch_learning.store(false, std::memory_order_release);
+        g_prefetch_launch_armed.store(true, std::memory_order_release);
+    } else {
+        g_startup_prefetch.reset_recording(true);
+        g_prefetch_learning.store(true, std::memory_order_release);
+        g_prefetch_launch_armed.store(false, std::memory_order_release);
+    }
+}
+
+void MaybeLaunchDeferredPrefetch() {
+    if (g_prefetch_launch_armed.exchange(false, std::memory_order_acq_rel)) {
+        // Launches outside DllMain Loader Lock on the first post-attach VFS call.
+        g_startup_prefetch.launch_prefetch(
+            std::move(g_prefetch_pending_paths), 4u, 512ULL * 1024ULL * 1024ULL, nullptr);
+    }
+}
 std::atomic<uint64_t> g_meta_fast_hits{0};
 std::atomic<uint64_t> g_meta_verified{0};
 std::atomic<uint64_t> g_meta_mismatches{0};
@@ -165,8 +234,7 @@ std::atomic<uint32_t> g_meta_mismatch_logged{0};
 thread_local int32_t  t_in_lex_verify = 0;
 
 ckit::vfs::PhysfsVfsCache g_vfs_cache;
-std::string g_eu4_dir_lower;
-std::string g_userdir_lower;
+// g_eu4_dir_lower / g_userdir_lower declared above for startup prefetch manifest hashing.
 
 #define PARSER_HOT_INC(atom_var) do { \
     thread_local uint32_t tl_p_ = 0; \
@@ -1039,6 +1107,7 @@ int __fastcall DetourPhysfsPlatformStat(const char* fname, PhysfsStat* st, int f
     if (g_vfs_cache.IsStartupDone()) {
         return g_orig_physfs_stat(fname, st, follow_sym);
     }
+    MaybeLaunchDeferredPrefetch();
     PARSER_HOT_INC(g_vfs_calls);
 
     PhysfsStat fast_st{};
@@ -1152,6 +1221,11 @@ HANDLE __fastcall DetourPhysfsPlatformOpenRead(const char* fname, DWORD access, 
                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
                     nullptr);
                 if (h != INVALID_HANDLE_VALUE) {
+                    if (g_prefetch_learning.load(std::memory_order_relaxed)) {
+                        g_startup_prefetch.record_access(
+                            std::wstring_view(wpath, len),
+                            (fast_st.filesize > 0) ? static_cast<uint64_t>(fast_st.filesize) : 0ULL);
+                    }
                     return h;
                 }
             }
@@ -1583,6 +1657,7 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
                 reinterpret_cast<void**>(&g_orig_physfs_stat));
         }
         if (g_vfs_installed && !cfg.verify_parser) {
+            PrepareStartupPrefetchManifest();
             if (perf_hook::CheckPrologue(eu4_base + eu4::kHookPhysfsPlatformOpenRead.rva,
                                          eu4::kHookPhysfsPlatformOpenRead.prologue,
                                          eu4::kHookPhysfsPlatformOpenRead.len)) {
@@ -1677,16 +1752,40 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
 
 void OnStartupPhaseDone() {
     if (g_vfs_cache.IsStartupDone()) return;
+    g_prefetch_launch_armed.store(false, std::memory_order_release);
+    g_startup_prefetch.stop_recording();
+    g_startup_prefetch.cancel_and_join();
+    if (g_prefetch_learning.exchange(false, std::memory_order_acq_rel) &&
+        !g_prefetch_manifest_path.empty() && g_startup_prefetch.recorded_count() >= 16u) {
+        if (g_startup_prefetch.save_manifest(g_prefetch_manifest_path, g_prefetch_playset_hash)) {
+            char pbuf[180];
+            sprintf_s(pbuf, "  [Prefetch] Learned startup manifest: %zu files saved.",
+                      g_startup_prefetch.recorded_count());
+            AppendLog(pbuf);
+        }
+    } else {
+        const auto pst = g_startup_prefetch.stats();
+        if (pst.files_scheduled > 0) {
+            char pbuf[200];
+            sprintf_s(pbuf, "  [Prefetch] Warm OS page-cache prefetch: %llu/%llu files (%.1f MB, %.1f ms).",
+                      static_cast<unsigned long long>(pst.files_prefetched),
+                      static_cast<unsigned long long>(pst.files_scheduled),
+                      static_cast<double>(pst.bytes_prefetched) / (1024.0 * 1024.0),
+                      static_cast<double>(pst.elapsed_us) / 1000.0);
+            AppendLog(pbuf);
+        }
+    }
     const uint32_t reclaimed = g_vfs_cache.CachedDirCount();
     g_vfs_cache.ReclaimAfterStartup();
     if (reclaimed > 0) {
         char buf[160];
-        sprintf_s(buf, "  [P3 v2.0] Startup phase complete: reclaimed %u cached VFS directories.", reclaimed);
+        sprintf_s(buf, "  [P3] Startup phase complete: reclaimed %u cached VFS directories.", reclaimed);
         AppendLog(buf);
     }
 }
 
 void ShutdownParserAccel(bool process_terminating) {
+    g_startup_prefetch.shutdown(process_terminating);
     if (!process_terminating) {
         OnStartupPhaseDone();
         AcquireSRWLockExclusive(&g_tok_build_lock);

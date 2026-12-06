@@ -10,6 +10,7 @@
 #include "async_log.h"
 #include "compat_shield.h"
 #include "eu4_sigs.h"
+#include "sig_capability.h"
 #include "os_tune.h"
 #include "zip_accel.h"
 #include "mp_transfer_accel.h"
@@ -125,47 +126,52 @@ void InitPlugin(HMODULE hMod) {
     eu4_log::InitAsyncLogger();
     eu4_ostune::InitOsTune();
     auto pe_id = eu4_compat::InitCompatShield(eu4_base, reinterpret_cast<uintptr_t>(hMod), "eu4_perf_accel.dll");
-    eu4::Storefront sf = pe_id.valid_pe
-        ? eu4::InitRvaTableForPe(pe_id.size_of_image, pe_id.timestamp)
-        : eu4::Storefront::Unknown;
-    if (pe_id.valid_pe && sf == eu4::Storefront::Unknown) {
-        uint32_t t_va = 0, t_vs = 0, r_va = 0, r_vs = 0, d_va = 0;
-        if (ProbeCorePeSections(eu4_base, t_va, t_vs, r_va, r_vs, d_va)) {
-            sf = eu4::InitRvaTableForExtendedPe(pe_id.size_of_image, pe_id.timestamp, t_va, t_vs, r_va, r_vs, d_va);
-        }
-    }
-    if (pe_id.valid_pe && sf != eu4::Storefront::Unknown && pe_id.size_of_image > 0x2000000u) {
-        const bool is_ext = (sf == eu4::Storefront::Steam_13750_Extended || sf == eu4::Storefront::Gog_13752_Extended);
-        if (is_ext) {
-            static constexpr uint8_t kGovMechPrefix[16] = {
-                'g','o','v','e','r','n','m','e','n','t','_','m','e','c','h','a'
-            };
-            const eu4_compat::PeAnchorSpec ext_anchors[3] = {
-                { eu4::kHookDailyUpdate.rva, eu4::kHookDailyUpdate.prologue, 5, true },
-                { eu4::kHookSetVariable.rva, eu4::kHookSetVariable.prologue, 5, true },
-                { eu4::RVA_Str_GovMechBg,    kGovMechPrefix,                 16, false },
-            };
-            pe_id.anchors_ok = eu4_compat::VerifyPeAnchors(eu4_base, ext_anchors, 3);
-            if (!pe_id.anchors_ok) {
-                eu4::g_active_storefront = eu4::Storefront::Unknown;
-                sf = eu4::Storefront::Unknown;
+
+    // Default to dynamic 0-RVA resolution; set [general] use_dynamic_sigs=0 for static presets.
+    const bool use_dyn_default = (GetPrivateProfileIntA("general", "use_dynamic_sigs", 1, ini) != 0);
+    const bool force_dyn       = (GetPrivateProfileIntA("general", "force_dynamic_sigs", 0, ini) != 0);
+
+    eu4::Storefront sf = eu4::Storefront::Unknown;
+    if (pe_id.valid_pe && !use_dyn_default && !force_dyn) {
+        sf = eu4::InitRvaTableForPe(pe_id.size_of_image, pe_id.timestamp);
+        if (sf == eu4::Storefront::Unknown) {
+            uint32_t t_va = 0, t_vs = 0, r_va = 0, r_vs = 0, d_va = 0;
+            if (ProbeCorePeSections(eu4_base, t_va, t_vs, r_va, r_vs, d_va)) {
+                sf = eu4::InitRvaTableForExtendedPe(pe_id.size_of_image, pe_id.timestamp, t_va, t_vs, r_va, r_vs, d_va);
             }
-        } else {
-            const eu4_compat::PeAnchorSpec anchors[2] = {
-                { eu4::kHookDailyUpdate.rva, eu4::kHookDailyUpdate.prologue, 5, true },
-                { eu4::kHookSetVariable.rva, eu4::kHookSetVariable.prologue, 5, true },
-            };
-            pe_id.anchors_ok = eu4_compat::VerifyPeAnchors(eu4_base, anchors, 2);
         }
-        if (pe_id.anchors_ok) {
-            eu4_compat::ProbeForeignLexerHooks(eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
+        if (sf != eu4::Storefront::Unknown && pe_id.size_of_image > 0x2000000u) {
+            const bool is_ext = (sf == eu4::Storefront::Steam_13750_Extended || sf == eu4::Storefront::Gog_13752_Extended);
+            if (is_ext) {
+                static constexpr uint8_t kGovMechPrefix[16] = {
+                    'g','o','v','e','r','n','m','e','n','t','_','m','e','c','h','a'
+                };
+                const eu4_compat::PeAnchorSpec ext_anchors[3] = {
+                    { eu4::kHookDailyUpdate.rva, eu4::kHookDailyUpdate.prologue, 5, true },
+                    { eu4::kHookSetVariable.rva, eu4::kHookSetVariable.prologue, 5, true },
+                    { eu4::RVA_Str_GovMechBg,    kGovMechPrefix,                 16, false },
+                };
+                pe_id.anchors_ok = eu4_compat::VerifyPeAnchors(eu4_base, ext_anchors, 3);
+                if (!pe_id.anchors_ok) {
+                    eu4::g_active_storefront = eu4::Storefront::Unknown;
+                    sf = eu4::Storefront::Unknown;
+                }
+            } else {
+                const eu4_compat::PeAnchorSpec anchors[2] = {
+                    { eu4::kHookDailyUpdate.rva, eu4::kHookDailyUpdate.prologue, 5, true },
+                    { eu4::kHookSetVariable.rva, eu4::kHookSetVariable.prologue, 5, true },
+                };
+                pe_id.anchors_ok = eu4_compat::VerifyPeAnchors(eu4_base, anchors, 2);
+            }
+            if (pe_id.anchors_ok) {
+                eu4_compat::ProbeForeignLexerHooks(eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
+            }
         }
     }
     FormatPeSummary(pe_id, sf);
-    const bool force_dyn = (GetPrivateProfileIntA("general", "force_dynamic_sigs", 0, ini) != 0);
     bool used_dyn_sigs = false;
     eu4_sigs::SigResolveReport sig_rep{};
-    if (pe_id.valid_pe && (force_dyn || eu4::g_active_storefront == eu4::Storefront::Unknown || !pe_id.anchors_ok)) {
+    if (pe_id.valid_pe && (use_dyn_default || force_dyn || eu4::g_active_storefront == eu4::Storefront::Unknown || !pe_id.anchors_ok)) {
         wchar_t wdir[MAX_PATH] = {};
         if (MultiByteToWideChar(CP_ACP, 0, dir, -1, wdir, MAX_PATH) > 0) {
             used_dyn_sigs = true;
@@ -308,6 +314,31 @@ void InitPlugin(HMODULE hMod) {
                 _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [SigEngine] %s", sig_rep.summary);
                 eu4_log::AppendLinePath(acfg.log_path, pbuf);
                 const auto& scaps = sig_rep.caps;
+                const sig_engine::AnchorContract eu4_cap_contracts[] = {
+                    { "sim_core",     sig_engine::EngineCapability::SimCore,          sig_engine::DeterminismProof::BitExact,                 true, true, false },
+                    { "script_jit",   sig_engine::EngineCapability::ScriptJit,        sig_engine::DeterminismProof::BitExact,                 true, true, true  },
+                    { "save_zip",     sig_engine::EngineCapability::SaveParallelShard,sig_engine::DeterminismProof::BitExact,                 true, true, true  },
+                    { "mp_transfer",  sig_engine::EngineCapability::MpTransfer,       sig_engine::DeterminismProof::IoOnlyChecksumNeutral,    true, true, true  },
+                    { "vfs_parser",   sig_engine::EngineCapability::VfsAssetMeta,     sig_engine::DeterminismProof::IoOnlyChecksumNeutral,    true, true, true  },
+                    { "gfx_pacing",   sig_engine::EngineCapability::GfxUploadCoalesce,sig_engine::DeterminismProof::VisualOnlyRenderIsolated, true, true, true  },
+                };
+                const bool eu4_cap_resolved[] = {
+                    scaps.core_engine,
+                    scaps.bytecode_effects && scaps.bytecode_triggers,
+                    scaps.zip_accel,
+                    scaps.mp_transfer,
+                    scaps.parser_accel,
+                    scaps.render_accel || scaps.frame_governor,
+                };
+                const auto cap_audit = sig_engine::CapabilityAuditSummary::Audit(
+                    eu4_cap_contracts, eu4_cap_resolved, std::size(eu4_cap_contracts));
+                _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE,
+                    EU4_PERF_LOG_PREFIX " [CapabilityAudit] 0-RVA=ON resolved=%u/%u mp_safe=%s ironman=%s cap_mask=0x%X",
+                    cap_audit.resolved_anchors, cap_audit.total_anchors,
+                    cap_audit.all_mp_safe ? "OK" : "FAIL",
+                    cap_audit.all_ironman_safe ? "OK" : "FAIL",
+                    cap_audit.mp_ready_cap_mask);
+                eu4_log::AppendLinePath(acfg.log_path, pbuf);
                 if (!scaps.var_accel) { acfg.fast_variables = false; acfg.fast_save_load = false; acfg.fast_localvar = false; }
                 if (!scaps.flag_accel) { acfg.simd_flags = false; }
                 if (!scaps.bytecode_effects) { acfg.bytecode_effects = false; acfg.x64_jit = false; acfg.fast_while_loop = false; }
