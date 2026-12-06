@@ -391,7 +391,7 @@ struct CalcModVerifySnapshot {
                 char msg[200];
                 sprintf_s(msg, "[CalcMod VERIFY MISMATCH %s #%u] mod_id=%d fast=%d orig=%d",
                           slot_name, n, bad_id, bad_fast, bad_orig);
-                eu4_log::AppendLinePath(g_cfg.log_path, msg);
+                eng::log::AppendLinePath(g_cfg.log_path, msg);
             }
         }
     }
@@ -1541,7 +1541,7 @@ void __fastcall Hook_ProvCalcS12(ProvCalcCtx* ctx) {
                 char msg[200];
                 sprintf_s(msg, "[CalcModAccel VERIFY MISMATCH ProvCalcS12] pid=%d added=%zu refs",
                           pid, static_cast<size_t>((ref_end_after - ref_end_before) >> 3));
-                eu4_log::AppendLinePath(g_cfg.log_path, msg);
+                eng::log::AppendLinePath(g_cfg.log_path, msg);
             }
         }
     }
@@ -1598,7 +1598,7 @@ void __fastcall Hook_ProvCalcS21(ProvCalcCtx* ctx) {
                                 char msg[200];
                                 sprintf_s(msg, "[CalcModAccel VERIFY MISMATCH ProvCalcS21] key=%d before=%d after=%d",
                                           k, before_vals[k], av);
-                                eu4_log::AppendLinePath(g_cfg.log_path, msg);
+                                eng::log::AppendLinePath(g_cfg.log_path, msg);
                             }
                             break;
                         }
@@ -1788,7 +1788,7 @@ struct ProvSlotVerifySnapshot {
             if (g_cfg.log_path[0] && g_verify_logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
                 char msg[260];
                 sprintf_s(msg, "[CalcModAccel VERIFY MISMATCH %s] pid=%d %s", slot_name, pid, detail);
-                eu4_log::AppendLinePath(g_cfg.log_path, msg);
+                eng::log::AppendLinePath(g_cfg.log_path, msg);
             }
         }
     }
@@ -2436,7 +2436,7 @@ bool InitCalcModAccel(uintptr_t eu4_base, const CalcModAccelConfig& cfg) {
                   g_prov_s12_installed ? "OK" : "OFF", g_prov_s15_installed ? "OK" : "OFF",
                   g_prov_s21_installed ? "OK" : "OFF", g_prov_s22_installed ? "OK" : "OFF",
                   cfg.verify_mode ? 1 : 0);
-        eu4_log::AppendLinePath(cfg.log_path, buf);
+        eng::log::AppendLinePath(cfg.log_path, buf);
     }
     return true;
 }

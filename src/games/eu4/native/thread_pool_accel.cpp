@@ -74,8 +74,8 @@ inline bool TryEnterParForGate() noexcept {
 
 void __fastcall Hook_ThreadPoolInit(void* self, int32_t num_threads) {
     if (g_cfg.cap_native_pools && num_threads > 0) {
-        const auto& topo = eu4_ostune::GetTopologyInfo();
-        uint32_t perf_cores = (eu4_ostune::IsAsymmetricTopology() && topo.perf_cpu_set_count > 0)
+        const auto& topo = eng::os::GetTopologyInfo();
+        uint32_t perf_cores = (eng::os::IsAsymmetricTopology() && topo.perf_cpu_set_count > 0)
             ? topo.perf_cpu_set_count
             : topo.logical_cpus;
         int32_t cap = static_cast<int32_t>(perf_cores);
@@ -98,7 +98,7 @@ uint32_t __fastcall Hook_ThreadPoolWorker(void* worker_ctx) {
         const uintptr_t low_prio_addr = g_eu4_base + eu4::RVA_g_ThreadPoolLowPrio;
         const uintptr_t pool_ptr = *reinterpret_cast<const uintptr_t*>(worker_ctx);
         if (pool_ptr == low_prio_addr || reinterpret_cast<uintptr_t>(worker_ctx) == low_prio_addr) {
-            eu4_ostune::SteerBackgroundThreadToEfficiencyCores();
+            eng::os::SteerBackgroundThreadToEfficiencyCores();
             g_lowprio_e_steers.fetch_add(1u, std::memory_order_relaxed);
         }
     }
@@ -130,7 +130,7 @@ void __fastcall Hook_ParallelFor(void* self, int32_t unused_edx, int32_t start, 
 
     if (g_cfg.fix_main_thread_affinity && !g_main_steered_once.load(std::memory_order_relaxed)) {
         if (!g_main_steered_once.exchange(true, std::memory_order_relaxed)) {
-            eu4_ostune::SteerSimThreadToPerfCores(g_cfg.hard_pin_perf_cores);
+            eng::os::SteerSimThreadToPerfCores(g_cfg.hard_pin_perf_cores);
         }
     }
 
@@ -180,7 +180,7 @@ void LogSummaryStats() {
         static_cast<unsigned long long>(g_lowprio_e_steers.load(std::memory_order_relaxed)),
         g_pool.ActiveWorkers(),
         g_pool.UsingWaitOnAddress() ? "WaitOnAddress" : "SRW+CV");
-    eu4_log::AppendLinePath(g_cfg.log_path, buf);
+    eng::log::AppendLinePath(g_cfg.log_path, buf);
 }
 
 }
@@ -195,7 +195,7 @@ bool InitThreadPoolAccel(uintptr_t eu4_base, const ThreadPoolAccelConfig& cfg) {
         return false;
     }
 
-    eu4_ostune::InitOsTune();
+    eng::os::InitOsTune();
 
     eng::par::PoolConfig pcfg{};
     pcfg.max_threads         = cfg.max_threads;
@@ -207,8 +207,8 @@ bool InitThreadPoolAccel(uintptr_t eu4_base, const ThreadPoolAccelConfig& cfg) {
     g_pool_cfg_state.store(2u, std::memory_order_release);
 
     if (cfg.fix_main_thread_affinity) {
-        g_apprun_fixed = eu4_ostune::PatchAppRunAffinityCall(eu4_base, eu4::RVA_AppRun_SetAffinityCall);
-        eu4_ostune::SteerSimThreadToPerfCores(cfg.hard_pin_perf_cores);
+        g_apprun_fixed = eng::os::PatchAppRunAffinityCall(eu4_base, eu4::RVA_AppRun_SetAffinityCall);
+        eng::os::SteerSimThreadToPerfCores(cfg.hard_pin_perf_cores);
     }
 
     if (cfg.cap_native_pools) {
@@ -238,14 +238,14 @@ bool InitThreadPoolAccel(uintptr_t eu4_base, const ThreadPoolAccelConfig& cfg) {
             EU4_PERF_LOG_PREFIX " [ThreadPoolAccel] AppRunFix=%s (HardPin=%d PerfMask=0x%llX) | ParFor=%s (Wait2=%s, TargetThreads=%u, VerifySerial=%d) | NativeCap=%s (WorkerE=%s)",
             g_apprun_fixed ? "OK" : (cfg.fix_main_thread_affinity ? "SKIP" : "OFF"),
             cfg.hard_pin_perf_cores ? 1 : 0,
-            static_cast<unsigned long long>(eu4_ostune::GetPerfAffinityMask()),
+            static_cast<unsigned long long>(eng::os::GetPerfAffinityMask()),
             parfor_active ? "OK" : "OFF",
             g_parwait2_hooked ? "OK" : "OFF",
             target_w + 1u,
             cfg.single_thread_verify ? 1 : 0,
             g_tp_init_hooked ? "OK" : "OFF",
             g_tp_worker_hooked ? "OK" : "OFF");
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 
     return g_apprun_fixed || g_tp_init_hooked || g_tp_worker_hooked || parfor_active;
@@ -254,7 +254,7 @@ bool InitThreadPoolAccel(uintptr_t eu4_base, const ThreadPoolAccelConfig& cfg) {
 void PreUnhookThreadPoolAccel(bool process_terminating) {
     g_parfor_gate.fetch_or(kGateShutdown, std::memory_order_acq_rel);
     if (!process_terminating && g_apprun_fixed) {
-        eu4_ostune::RestoreAppRunAffinityCall();
+        eng::os::RestoreAppRunAffinityCall();
         g_apprun_fixed = false;
     }
 }
@@ -281,7 +281,7 @@ void ShutdownThreadPoolAccel(bool process_terminating) {
     g_pool.Shutdown(false);
 
     if (g_apprun_fixed) {
-        eu4_ostune::RestoreAppRunAffinityCall();
+        eng::os::RestoreAppRunAffinityCall();
         g_apprun_fixed = false;
     }
 
@@ -310,7 +310,7 @@ eng::par::DeterministicPool& GetSharedSimPool() {
     if (g_pool_cfg_state.load(std::memory_order_acquire) != 2u) {
         uint32_t exp = 0u;
         if (g_pool_cfg_state.compare_exchange_strong(exp, 1u, std::memory_order_acq_rel)) {
-            eu4_ostune::InitOsTune();
+            eng::os::InitOsTune();
             eng::par::PoolConfig pcfg{};
             pcfg.max_threads         = 0;
             pcfg.hard_pin_perf_cores = false;

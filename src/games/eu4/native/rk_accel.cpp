@@ -262,7 +262,7 @@ std::vector<ColonialRegionBucket> g_col_buckets;
 uint32_t g_total_col_provs = 0;
 
 void AppendLog(const char* line) {
-    eu4_log::AppendLinePath(g_cfg.log_path, line);
+    eng::log::AppendLinePath(g_cfg.log_path, line);
 }
 
 int32_t GetReligGroupIdx(uintptr_t rg_ptr) {

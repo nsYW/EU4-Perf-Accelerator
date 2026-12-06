@@ -717,7 +717,7 @@ FnExportEval g_fn_export_eval2 = nullptr;
 alignas(64) uint8_t g_empty_cmod[0xD0]{};
 
 void LogLine(const char* path, const char* line) {
-    eu4_log::AppendLinePath(path, line);
+    eng::log::AppendLinePath(path, line);
 }
 
 void ReportMismatch(const char* where, const char* var_name, int32_t flat_v, int32_t native_v, uintptr_t cv) {
@@ -830,8 +830,8 @@ std::atomic<uint32_t> g_parallel_active_cnt{0};
 __forceinline bool SimdScanU16Array(const uint16_t* beg, const uint16_t* end, uint16_t flag_id) {
     if (!beg || beg >= end) return false;
     ptrdiff_t n = end - beg;
-    if (n >= 16 && eu4_var_simd::HasVarSimdAvx2()) {
-        return eu4_var_simd::ScanU16ArrayAvx2(beg, end, flag_id);
+    if (n >= 16 && algo::bitset_simd::HasVarSimdAvx2()) {
+        return algo::bitset_simd::ScanU16ArrayAvx2(beg, end, flag_id);
     }
     if (n >= 8) {
         __m128i needle = _mm_set1_epi16(static_cast<short>(flag_id));
@@ -2166,7 +2166,7 @@ bool TryExecuteParallelPureProvLoop(CompiledBlock* blk, const int32_t* pids, uin
     if (!jfn) {
         uint8_t expected = 0;
         if (blk->jit_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-            jfn = eu4_jit::CompileBlockToX64(blk->ops, blk->count);
+            jfn = ckit::jit::CompileBlockToX64(blk->ops, blk->count);
             blk->jit_fn.store(jfn, std::memory_order_release);
             blk->jit_state.store(2, std::memory_order_release);
         } else {

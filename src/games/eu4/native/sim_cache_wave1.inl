@@ -60,7 +60,7 @@ __forceinline int32_t FindPairI32KeyFast(const int32_t* pairs, int32_t count, in
         }
         return -1;
     }
-    return eu4_var_simd::FindPairI32KeyAvx2(pairs, count, needle);
+    return algo::bitset_simd::FindPairI32KeyAvx2(pairs, count, needle);
 }
 
 __forceinline void AppendModSrcPtr(uint8_t* dst, const void* src_void) noexcept {
@@ -157,8 +157,8 @@ void* __fastcall Hook_CModAdd(void* dst_void, const void* src_void) {
             }
             int32_t idx_buf[2048];
             const int32_t n_act = g_w1_has_avx2
-                ? eu4_var_simd::ExtractNonSentinelPairIndicesAvx2(src_pairs, src_cnt, kModSentinel, idx_buf)
-                : eu4_var_simd::ExtractNonSentinelPairIndicesScalar(src_pairs, src_cnt, kModSentinel, idx_buf);
+                ? algo::bitset_simd::ExtractNonSentinelPairIndicesAvx2(src_pairs, src_cnt, kModSentinel, idx_buf)
+                : algo::bitset_simd::ExtractNonSentinelPairIndicesScalar(src_pairs, src_cnt, kModSentinel, idx_buf);
             for (int32_t k = 0; k < n_act; ++k) {
                 const int32_t idx = idx_buf[k];
                 const int32_t id  = src_pairs[static_cast<size_t>(idx) * 2u];
@@ -200,8 +200,8 @@ void* __fastcall Hook_CModAdd(void* dst_void, const void* src_void) {
         }
         int32_t idx_buf[2048];
         const int32_t n_act = g_w1_has_avx2
-            ? eu4_var_simd::ExtractNonSentinelPairIndicesAvx2(src_pairs, src_cnt, kModSentinel, idx_buf)
-            : eu4_var_simd::ExtractNonSentinelPairIndicesScalar(src_pairs, src_cnt, kModSentinel, idx_buf);
+            ? algo::bitset_simd::ExtractNonSentinelPairIndicesAvx2(src_pairs, src_cnt, kModSentinel, idx_buf)
+            : algo::bitset_simd::ExtractNonSentinelPairIndicesScalar(src_pairs, src_cnt, kModSentinel, idx_buf);
         for (int32_t k = 0; k < n_act; ++k) {
             const int32_t idx = idx_buf[k];
             const int32_t id  = src_pairs[static_cast<size_t>(idx) * 2u];
@@ -837,7 +837,7 @@ void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
 }
 
 void InitWave1Hooks(uintptr_t eu4_base) {
-    g_w1_has_avx2 = eu4_var_simd::HasVarSimdAvx2();
+    g_w1_has_avx2 = algo::bitset_simd::HasVarSimdAvx2();
     if (eu4::RVA_Fn_GetDateYear != 0) {
         g_fn_w1_get_date_year = reinterpret_cast<FnGetDateYear>(eu4_base + eu4::RVA_Fn_GetDateYear);
     }
@@ -883,6 +883,6 @@ void InitWave1Hooks(uintptr_t eu4_base) {
                   g_w1_ctry_prune_installed ? "OK" : "OFF",
                   g_w1_trust_installed      ? "OK" : "OFF",
                   g_w1_opinion_installed    ? "OK" : "OFF");
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 }

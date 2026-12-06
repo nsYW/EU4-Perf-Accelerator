@@ -84,7 +84,7 @@ void LogMismatch(std::atomic<uint64_t>& ctr, const char* tag, const char* detail
         _snprintf_s(buf, sizeof(buf), _TRUNCATE,
                     EU4_PERF_LOG_PREFIX " [PathRange][VERIFY-MISMATCH #%llu] %s: %s",
                     static_cast<unsigned long long>(n), tag, detail);
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 }
 
@@ -1046,7 +1046,7 @@ bool InitPathRangeAccel(uintptr_t eu4_base, const PathRangeConfig& cfg) {
                     g_ets_installed ? "OK" : "OFF",
                     g_ctry_mods_installed ? "OK" : "OFF",
                     cfg.verify_mode ? 1 : 0);
-        eu4_log::AppendLinePath(cfg.log_path, buf);
+        eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
     return g_range_installed || g_port_installed || g_army_installed ||

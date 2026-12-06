@@ -37,7 +37,7 @@ bool         g_checksum_installed = false;
 bool         g_checksum_defer_installed = false;
 bool         g_meta_installed  = false;
 bool         g_isspace_is_ascii_std = false;
-eu4_parser_simd::SimdLevel g_simd_level = eu4_parser_simd::SimdLevel::Scalar;
+algo::text_simd::SimdLevel g_simd_level = algo::text_simd::SimdLevel::Scalar;
 
 using PhysfsStat     = ckit::vfs::PhysfsStat;
 using MetaCondEntry  = ckit::meta::MetaCondEntry;
@@ -97,7 +97,7 @@ void __fastcall DetourChecksumTaskInvoke(void* buffer) {
         _snprintf_s(msg, sizeof(msg), _TRUNCATE,
                     "  [ChecksumDefer] waited=%.1f ms%s, hashed=%.1f ms",
                     wait_ms, (wait_res == WAIT_TIMEOUT) ? " (TIMEOUT)" : "", run_ms);
-        eu4_log::AppendLinePath(g_cfg.log_path, msg);
+        eng::log::AppendLinePath(g_cfg.log_path, msg);
     }
 }
 
@@ -111,7 +111,7 @@ void __fastcall DetourDatabaseLoad(void* app) {
 bool __fastcall DetourMenuChecksumPoll(void* app) {
     const bool ready = g_orig_menu_checksum(app);
     if (ready && !g_menu_checksum_logged.exchange(true, std::memory_order_acq_rel)) {
-        eu4_log::AppendLinePath(g_cfg.log_path, "  [ChecksumDefer] Main menu acquired startup checksum.");
+        eng::log::AppendLinePath(g_cfg.log_path, "  [ChecksumDefer] Main menu acquired startup checksum.");
     }
     return ready;
 }
@@ -289,7 +289,7 @@ ckit::vfs::PhysfsVfsCache g_vfs_cache;
 } while (0)
 
 void AppendLog(const char* line) {
-    eu4_log::AppendLinePath(g_cfg.log_path, line);
+    eng::log::AppendLinePath(g_cfg.log_path, line);
 }
 
 void InitCharTables() {
@@ -663,7 +663,7 @@ bool TryFastLexerGetNextToken(void* lexer_void, int32_t& out_ret, bool foreign_l
     int32_t pos       = *reinterpret_cast<int32_t*>(stream + 0x4C);
     if (pos < 0) return false;
 
-    const bool use_avx2 = (g_isspace_is_ascii_std && g_simd_level == eu4_parser_simd::SimdLevel::Avx2);
+    const bool use_avx2 = (g_isspace_is_ascii_std && g_simd_level == algo::text_simd::SimdLevel::Avx2);
 
     auto sync_stream = [&]() {
         *reinterpret_cast<int32_t*>(stream + 0x08) = line_num;
@@ -682,7 +682,7 @@ restart_token:
         if (use_avx2 && pos + 32 <= total) {
             if (last_char == 0x0Au) ++line_num;
             int32_t nl_add = 0;
-            pos = eu4_parser_simd::SkipWhitespaceAvx2(data, pos, total, nl_add);
+            pos = algo::text_simd::SkipWhitespaceAvx2(data, pos, total, nl_add);
             line_num += nl_add;
             if (pos < total) {
                 c = data[pos++];
@@ -754,7 +754,7 @@ restart_token:
             if (pos < total) {
                 int32_t nl_idx = -1;
                 if (use_avx2 && pos + 32 <= total) {
-                    nl_idx = eu4_parser_simd::FindNewlineAvx2(data, pos, total);
+                    nl_idx = algo::text_simd::FindNewlineAvx2(data, pos, total);
                 } else {
                     const void* nl = memchr(data + pos, '\n', static_cast<size_t>(total - pos));
                     if (nl) nl_idx = static_cast<int32_t>(reinterpret_cast<const uint8_t*>(nl) - data);
@@ -777,7 +777,7 @@ restart_token:
             int32_t lim = (total < start + 511) ? total : (start + 511);
             int32_t p = start;
             if (use_avx2 && p + 32 <= lim) {
-                p = eu4_parser_simd::ScanQuotedAvx2(data, p, lim, true);
+                p = algo::text_simd::ScanQuotedAvx2(data, p, lim, true);
             }
             while (p < lim) {
                 uint8_t ch = data[p];
@@ -836,7 +836,7 @@ restart_token:
 
     if (use_avx2) {
         int32_t scan_lim = total;
-        id_p = eu4_parser_simd::ScanIdentAvx2(data, id_p, scan_lim, true);
+        id_p = algo::text_simd::ScanIdentAvx2(data, id_p, scan_lim, true);
     }
     while (id_p < total) {
         uint8_t ch = data[id_p];
@@ -916,13 +916,13 @@ struct LexVerifyGuard {
 };
 
 __forceinline bool CheckForeignLexerActiveLazy() {
-    uint32_t ep = eu4_compat::g_dll_load_epoch.load(std::memory_order_acquire);
+    uint32_t ep = eng::compat::g_dll_load_epoch.load(std::memory_order_acquire);
     if (ep != g_last_probed_dll_epoch.load(std::memory_order_relaxed)) {
-        eu4_compat::ProbeForeignLexerHooks(g_eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
+        eng::compat::ProbeForeignLexerHooks(g_eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
         g_last_probed_dll_epoch.store(ep, std::memory_order_release);
     }
-    return eu4_compat::g_foreign_lexer_hooked.load(std::memory_order_relaxed) ||
-           eu4_compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed);
+    return eng::compat::g_foreign_lexer_hooked.load(std::memory_order_relaxed) ||
+           eng::compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed);
 }
 
 __declspec(noinline) int32_t VerifyTextLexerGnt(void* lexer_void) {
@@ -1300,7 +1300,7 @@ int64_t __fastcall DetourCalcChecksumHashFile(void** file_ptr, void* hasher) {
         norm_buf.resize(kChunkBytes + 4u);
     }
 
-    const bool use_avx2 = (g_simd_level == eu4_parser_simd::SimdLevel::Avx2);
+    const bool use_avx2 = (g_simd_level == algo::text_simd::SimdLevel::Avx2);
     int64_t total_bytes = 0;
     bool carry_cr = false;
 
@@ -1310,7 +1310,7 @@ int64_t __fastcall DetourCalcChecksumHashFile(void** file_ptr, void* hasher) {
 
         size_t chunk_len = static_cast<size_t>(n);
         if (use_avx2) {
-            size_t out_len = eu4_parser_simd::NormalizeCrLfAvx2(raw_buf.data(), chunk_len, norm_buf.data(), carry_cr);
+            size_t out_len = algo::text_simd::NormalizeCrLfAvx2(raw_buf.data(), chunk_len, norm_buf.data(), carry_cr);
             if (out_len == static_cast<size_t>(-1)) {
                 g_fn_md5_update(md5_ctx, raw_buf.data(), static_cast<uint32_t>(chunk_len));
                 total_bytes += static_cast<int64_t>(chunk_len);
@@ -1319,7 +1319,7 @@ int64_t __fastcall DetourCalcChecksumHashFile(void** file_ptr, void* hasher) {
                 total_bytes += static_cast<int64_t>(out_len);
             }
         } else {
-            size_t out_len = eu4_parser_simd::NormalizeCrLfScalar(raw_buf.data(), chunk_len, norm_buf.data(), carry_cr);
+            size_t out_len = algo::text_simd::NormalizeCrLfScalar(raw_buf.data(), chunk_len, norm_buf.data(), carry_cr);
             if (out_len > 0) {
                 g_fn_md5_update(md5_ctx, norm_buf.data(), static_cast<uint32_t>(out_len));
                 total_bytes += static_cast<int64_t>(out_len);
@@ -1467,7 +1467,7 @@ restart_t:
         if (use_avx2 && cur_pos + 32 <= total) {
             if (cur_last == 0x0Au) ++cur_line;
             int32_t nl_add = 0;
-            cur_pos = eu4_parser_simd::SkipWhitespaceAvx2(data, cur_pos, total, nl_add);
+            cur_pos = algo::text_simd::SkipWhitespaceAvx2(data, cur_pos, total, nl_add);
             cur_line += nl_add;
             if (cur_pos < total) {
                 c = data[cur_pos++];
@@ -1529,7 +1529,7 @@ restart_t:
     if (pt != 0u) {
         if (pt == 0xFEu) {
             if (cur_pos < total) {
-                int32_t nl_idx = use_avx2 ? eu4_parser_simd::FindNewlineAvx2(data, cur_pos, total) : -1;
+                int32_t nl_idx = use_avx2 ? algo::text_simd::FindNewlineAvx2(data, cur_pos, total) : -1;
                 if (!use_avx2) {
                     const void* nl = memchr(data + cur_pos, '\n', static_cast<size_t>(total - cur_pos));
                     if (nl) nl_idx = static_cast<int32_t>(reinterpret_cast<const uint8_t*>(nl) - data);
@@ -1552,7 +1552,7 @@ restart_t:
             int32_t lim = (total < start + 511) ? total : (start + 511);
             int32_t p = start;
             if (use_avx2 && p + 32 <= lim) {
-                p = eu4_parser_simd::ScanQuotedAvx2(data, p, lim, foreign_unicode_hook);
+                p = algo::text_simd::ScanQuotedAvx2(data, p, lim, foreign_unicode_hook);
             }
             while (p < lim) {
                 uint8_t ch = data[p];
@@ -1597,7 +1597,7 @@ restart_t:
     int32_t id_p = cur_pos;
     uint8_t stop_c = 0u;
     if (use_avx2) {
-        id_p = eu4_parser_simd::ScanIdentAvx2(data, id_p, total, foreign_unicode_hook);
+        id_p = algo::text_simd::ScanIdentAvx2(data, id_p, total, foreign_unicode_hook);
     }
     while (id_p < total) {
         uint8_t ch = data[id_p];
@@ -1645,12 +1645,12 @@ bool InitParserAccel(uintptr_t eu4_base, const ParserConfig& cfg) {
     g_fn_physfs_set_err    = reinterpret_cast<FnPhysfsSetErr>(eu4_base + eu4::RVA_Fn_PhysfsSetErr);
     g_fn_physfs_win_err    = reinterpret_cast<FnPhysfsWinErrMap>(eu4_base + eu4::RVA_Fn_PhysfsWinErrMap);
     g_fn_str_assign        = reinterpret_cast<FnMsvcStrAssign>(eu4_base + eu4::RVA_Fn_MsvcStrAssign);
-    g_simd_level           = eu4_parser_simd::DetectSimdLevel();
+    g_simd_level           = algo::text_simd::DetectSimdLevel();
     InitCharTables();
     InitEu4DirLower();
 
-    const char* simd_name = (g_simd_level == eu4_parser_simd::SimdLevel::Avx2)  ? "AVX2" :
-                            (g_simd_level == eu4_parser_simd::SimdLevel::Ssse3) ? "SSSE3" : "Scalar";
+    const char* simd_name = (g_simd_level == algo::text_simd::SimdLevel::Avx2)  ? "AVX2" :
+                            (g_simd_level == algo::text_simd::SimdLevel::Ssse3) ? "SSSE3" : "Scalar";
 
     bool ok = true;
     if (cfg.fast_lexer) {
@@ -1928,8 +1928,8 @@ ParserStats GetParserStats() {
     s.meta_active            = g_meta_installed;
     s.verify_mode            = g_cfg.verify_parser;
     s.simd_level             = static_cast<uint8_t>(g_simd_level);
-    s.unicode_coexist_active = eu4_compat::g_foreign_lexer_hooked.load(std::memory_order_relaxed) ||
-                               eu4_compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed);
+    s.unicode_coexist_active = eng::compat::g_foreign_lexer_hooked.load(std::memory_order_relaxed) ||
+                               eng::compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed);
     TokTable* tbl = g_active_tok_tbl.load(std::memory_order_acquire);
     s.tok_map_entries         = tbl ? tbl->entries.load(std::memory_order_relaxed) : 0;
     s.vfs_dirs_cached         = g_vfs_cache.CachedDirCount();

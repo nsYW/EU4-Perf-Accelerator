@@ -1065,7 +1065,7 @@ void WriteAccelSummary() {
             static_cast<unsigned long long>(g_while_fast_iters),
             static_cast<unsigned long long>(g_fast_has_prov_mod.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_fast_has_ctry_mod.load(std::memory_order_relaxed)));
-    auto ss = eu4_slab::GetSlabStats();
+    auto ss = eng::slab::GetSlabStats();
     if (ss.active) {
         fprintf(f, "  mimalloc v2.1.9 Alloc: zero-lock active (cross_dll=%llu, shielded=%llu, pass=%llu) commit=%llu MB (peak %llu MB)\n",
                 static_cast<unsigned long long>(ss.cross_dll_frees),
@@ -1086,11 +1086,11 @@ void WriteAccelSummary() {
             static_cast<unsigned long long>(g_bytecode_ops_executed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_vm_tier0_calls.load(std::memory_order_relaxed)));
     fprintf(f, "  Tiered x64 Effect JIT: %llu fns (%llu bytes total JIT, calls: %llu)\n",
-            static_cast<unsigned long long>(eu4_jit::GetJitCompiledCount()),
-            static_cast<unsigned long long>(eu4_jit::GetJitBytesEmitted()),
+            static_cast<unsigned long long>(ckit::jit::GetJitCompiledCount()),
+            static_cast<unsigned long long>(ckit::jit::GetJitBytesEmitted()),
             static_cast<unsigned long long>(g_jit_exec_calls.load(std::memory_order_relaxed)));
     fprintf(f, "  Tiered x64 Trig JIT  : %llu fns (compiled trigs: %llu, evals: %llu, jit calls: %llu)\n",
-            static_cast<unsigned long long>(eu4_jit::GetJitTrigCompiledCount()),
+            static_cast<unsigned long long>(ckit::jit::GetJitTrigCompiledCount()),
             static_cast<unsigned long long>(g_trigs_compiled.load()),
             static_cast<unsigned long long>(g_trigs_fused_executed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_trig_jit_calls.load(std::memory_order_relaxed)));
@@ -1542,8 +1542,8 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
     static bool s_startup_done_notified = false;
     if (!s_startup_done_notified) {
         s_startup_done_notified = true;
-        eu4_log::StartBackgroundDrainThread();
-        eu4_ostune::SteerSimThreadToPerfCores();
+        eng::log::StartBackgroundDrainThread();
+        eng::os::SteerSimThreadToPerfCores();
         eu4_parser::OnStartupPhaseDone();
     }
     if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("daily_pre", 0);
@@ -1633,7 +1633,7 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
         sprintf_s(ebuf, EU4_PERF_LOG_PREFIX " [AutoExit] Reached auto_exit_days=%u (total=%.2fs); flushing logs & exiting.",
                   g_cfg.auto_exit_days, g_bench.total_ms / 1000.0);
         LogLine(g_cfg.log_path, ebuf);
-        eu4_log::FlushAll();
+        eng::log::FlushAll();
         ExitProcess(0);
     }
     return ret;

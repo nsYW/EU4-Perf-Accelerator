@@ -470,7 +470,7 @@ bool SwapIatSlot(uintptr_t slot_addr, void* new_fn, void** out_orig) {
 }
 
 void AppendLog(const char* line) {
-    eu4_log::AppendLinePath(g_log_path, line);
+    eng::log::AppendLinePath(g_log_path, line);
 }
 
 void DumpTopVtbls(FILE* f, const char* title, const VtblEntry* tbl, size_t max_rows) {
@@ -552,7 +552,7 @@ bool InitDeepXRay(uintptr_t eu4_base, const char* report_path, const char* log_p
         }
     }
 
-    if (!eu4_slab::GetSlabStats().active) {
+    if (!eng::slab::GetSlabStats().active) {
         g_iat_alloc_hooked = SwapIatSlot(eu4_base + eu4::RVA_Iat_HeapAlloc,
                                          reinterpret_cast<void*>(&DetourHeapAlloc),
                                          reinterpret_cast<void**>(&g_orig_heap_alloc));

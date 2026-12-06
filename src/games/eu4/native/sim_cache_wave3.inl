@@ -456,7 +456,7 @@ void InitWave3Hooks(uintptr_t eu4_base) {
                   g_w3_ws_installed  ? "OK" : "OFF",
                   g_w3_adj_installed ? "OK" : "OFF",
                   g_w3_aiw_installed ? "OK" : "OFF");
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 }
 

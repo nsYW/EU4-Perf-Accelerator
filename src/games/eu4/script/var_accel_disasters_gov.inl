@@ -801,7 +801,7 @@ bool EnsureGovNameIndex(void* const* beg, uint32_t n, void* live_scope) {
         char buf[460];
         _snprintf_s(buf, sizeof(buf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [GovName K-SWI 10D] N=%u (valid=%u, tag=%u, gov=%u, ref=%u, subj=%u, rel=%u, rg=%u, cult=%u, cg=%u, cf=%u) | other=[%s]",
                     n, valid_cnt, tag_filt, gov_filt, ref_filt, subj_filt, rel_filt, rg_filt, cult_filt, cg_filt, cflag_filt, ubuf);
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
     return true;
 }
@@ -4781,7 +4781,7 @@ static ProvMtthIndex* EnsureProvMtthIndex(void* const* ev_arr, uint32_t n, void*
                     EU4_PERF_LOG_PREFIX " [ProvMTTH K-SWI] N=%u (valid=%u, with_mtth_mods=%u, owner_scope=%u, pids=%zu, rel=%zu, cult=%zu)",
                     n, valid_cnt, mtth_mod_cnt_stat, owner_sc_stat,
                     idx->pid_masks.size(), idx->relig_masks.size(), idx->cult_masks.size());
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
     return idx;
 }

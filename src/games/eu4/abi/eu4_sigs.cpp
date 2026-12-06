@@ -448,8 +448,8 @@ bool RunResolveInternal(uintptr_t module_base,
         view.enable_ctfi        = true;
         view.fn_create_effect   = kFnCreateEffect;
         view.fn_create_trigger  = kFnCreateTrigger;
-        view.effect_tok_reg     = eu4_ctfi::kRegR8;
-        view.trigger_tok_reg    = eu4_ctfi::kRegRdx;
+        view.effect_tok_reg     = ckit::ctfi::kRegR8;
+        view.trigger_tok_reg    = ckit::ctfi::kRegRdx;
         view.ctfi_kws           = reinterpret_cast<const ckit::sig::CtfiKwDesc*>(kCtfiKeywords);
         view.ctfi_kw_count      = std::size(kCtfiKeywords);
         view.ctfi_syms          = reinterpret_cast<const ckit::sig::CtfiSymDesc*>(kCtfiSymDescs);

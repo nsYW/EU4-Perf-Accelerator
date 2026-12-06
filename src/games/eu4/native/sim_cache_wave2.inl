@@ -414,7 +414,7 @@ void InitWave2Hooks(uintptr_t eu4_base) {
                   g_w2_area_installed   ? "A" : "-",
                   g_w2_region_installed ? "R" : "-",
                   g_w2_pgroup_installed ? "P" : "-");
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 }
 

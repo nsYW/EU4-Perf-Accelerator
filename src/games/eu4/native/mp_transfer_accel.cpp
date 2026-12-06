@@ -75,7 +75,7 @@ inline double NowSec() noexcept {
 }
 
 inline void LogMp(const char* msg) {
-    if (g_log_path[0]) eu4_log::AppendLinePath(g_log_path, msg);
+    if (g_log_path[0]) eng::log::AppendLinePath(g_log_path, msg);
 }
 
 struct MsvcRefCountBase {

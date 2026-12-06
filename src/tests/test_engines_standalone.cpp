@@ -189,9 +189,9 @@ void TestKSwiIndexAvx2VsScalar() {
         idx.Add(i, req);
     }
 
-    auto matcher = eu4_var_simd::HasVarSimdAvx2()
-        ? &eu4_var_simd::BitsetHasAll256Avx2
-        : &eu4_var_simd::BitsetHasAll256Scalar;
+    auto matcher = algo::bitset_simd::HasVarSimdAvx2()
+        ? &algo::bitset_simd::BitsetHasAll256Avx2
+        : &algo::bitset_simd::BitsetHasAll256Scalar;
 
     uint64_t total_matches = 0;
     for (int trial = 0; trial < 500; ++trial) {
@@ -199,10 +199,10 @@ void TestKSwiIndexAvx2VsScalar() {
         for (int w = 0; w < 4; ++w) state.w[w] = rng();
 
         std::vector<uint32_t> m_scalar, m_simd, m_inline;
-        idx.Query(state, &eu4_var_simd::BitsetHasAll256Scalar, [&](uint32_t id) { m_scalar.push_back(id); });
+        idx.Query(state, &algo::bitset_simd::BitsetHasAll256Scalar, [&](uint32_t id) { m_scalar.push_back(id); });
         idx.Query(state, matcher, [&](uint32_t id) { m_simd.push_back(id); });
         idx.QueryWith(state, [](const eng::algo::Bitset256& s, const eng::algo::Bitset256& r) noexcept {
-            return eu4_var_simd::BitsetHasAll256Scalar(s.w, r.w);
+            return algo::bitset_simd::BitsetHasAll256Scalar(s.w, r.w);
         }, [&](uint32_t id) { m_inline.push_back(id); });
         CHECK(m_scalar == m_simd && m_scalar == m_inline, "KSwiIndex AVX2 vs Scalar vs QueryWith bit-exact match");
         total_matches += m_simd.size();
@@ -796,9 +796,9 @@ void TestWave1Avx2Mt19937AndJitV3() {
             int32_t idx_ref = 0, idx_sca = 0, idx_avx = 0;
             for (int step = 0; step < 2000; ++step) {
                 const uint32_t r0 = ref_next(s_ref, &idx_ref);
-                const uint32_t r1 = eu4_var_simd::Mt19937NextClausewitzScalar(s_sca, &idx_sca);
-                const uint32_t r2 = eu4_var_simd::HasVarSimdAvx2()
-                    ? eu4_var_simd::Mt19937NextClausewitzAvx2(s_avx, &idx_avx)
+                const uint32_t r1 = algo::bitset_simd::Mt19937NextClausewitzScalar(s_sca, &idx_sca);
+                const uint32_t r2 = algo::bitset_simd::HasVarSimdAvx2()
+                    ? algo::bitset_simd::Mt19937NextClausewitzAvx2(s_avx, &idx_avx)
                     : r1;
                 if (r0 != r1 || r0 != r2 || idx_ref != idx_sca || idx_ref != idx_avx) {
                     mt_ok = false;
@@ -826,17 +826,17 @@ void TestWave1Avx2Mt19937AndJitV3() {
             }
             for (int32_t q = 0; q < 16; ++q) {
                 const int32_t needle = (q < len) ? pairs[static_cast<size_t>(q) * 2u] : static_cast<int32_t>(q * 17 + 3);
-                const int32_t p_sca = eu4_var_simd::FindPairI32KeyScalar(pairs.data(), len, needle);
-                const int32_t p_avx = eu4_var_simd::HasVarSimdAvx2()
-                    ? eu4_var_simd::FindPairI32KeyAvx2(pairs.data(), len, needle)
+                const int32_t p_sca = algo::bitset_simd::FindPairI32KeyScalar(pairs.data(), len, needle);
+                const int32_t p_avx = algo::bitset_simd::HasVarSimdAvx2()
+                    ? algo::bitset_simd::FindPairI32KeyAvx2(pairs.data(), len, needle)
                     : p_sca;
                 if (p_sca != p_avx) pair_ok = false;
             }
             idx_sca.resize(static_cast<size_t>(len));
             idx_avx.resize(static_cast<size_t>(len));
-            const int32_t n_sca = eu4_var_simd::ExtractNonSentinelPairIndicesScalar(pairs.data(), len, 0x286, idx_sca.data());
-            const int32_t n_avx = eu4_var_simd::HasVarSimdAvx2()
-                ? eu4_var_simd::ExtractNonSentinelPairIndicesAvx2(pairs.data(), len, 0x286, idx_avx.data())
+            const int32_t n_sca = algo::bitset_simd::ExtractNonSentinelPairIndicesScalar(pairs.data(), len, 0x286, idx_sca.data());
+            const int32_t n_avx = algo::bitset_simd::HasVarSimdAvx2()
+                ? algo::bitset_simd::ExtractNonSentinelPairIndicesAvx2(pairs.data(), len, 0x286, idx_avx.data())
                 : n_sca;
             if (n_sca != n_avx || std::memcmp(idx_sca.data(), idx_avx.data(), static_cast<size_t>(n_sca) * sizeof(int32_t)) != 0) {
                 pair_ok = false;
@@ -847,27 +847,27 @@ void TestWave1Avx2Mt19937AndJitV3() {
 
     {
         int32_t global_year = 1500;
-        eu4_accel::MicroOp ops[3]{};
-        ops[0].op        = eu4_accel::MOP_JZ_MEM_I32_EQ;
+        ckit::ir::MicroOp ops[3]{};
+        ops[0].op        = ckit::ir::MOP_JZ_MEM_I32_EQ;
         ops[0].lhs_id    = 0x28u;
         ops[0].direct_fn = nullptr;
         ops[0].imm       = 42;
         ops[0].target_ip = 4;
-        ops[1].op        = eu4_accel::MOP_JZ_MEM_I32_GE;
+        ops[1].op        = ckit::ir::MOP_JZ_MEM_I32_GE;
         ops[1].lhs_id    = 0u;
         ops[1].direct_fn = &global_year;
         ops[1].imm       = 1450;
         ops[1].target_ip = 4;
-        ops[2].op         = eu4_accel::MOP_JZ_DIRECT_BOOL2;
+        ops[2].op         = ckit::ir::MOP_JZ_DIRECT_BOOL2;
         ops[2].native_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(42));
         ops[2].direct_fn  = reinterpret_cast<void*>(&DummyBool2Trig);
         ops[2].target_ip  = 4;
 
-        eu4_accel::JitTrigFn jfn = eu4_jit::CompileTriggerToX64(ops, 3, false);
+        ckit::ir::JitTrigFn jfn = ckit::jit::CompileTriggerToX64(ops, 3, false);
         CHECK(jfn != nullptr, "JIT v3.0 CompileTriggerToX64 emits valid machine code");
         if (jfn) {
             alignas(16) uint8_t scope[0x60]{};
-            eu4_accel::JitRuntime rt{};
+            ckit::ir::JitRuntime rt{};
             *reinterpret_cast<int32_t*>(scope + 0x28) = 42;
             CHECK(jfn(nullptr, scope, &rt) == true, "JIT v3.0 trigger true when scope==42 && year>=1450");
             *reinterpret_cast<int32_t*>(scope + 0x28) = 41;
@@ -928,27 +928,27 @@ void TestV304AppendedEngineComponents() {
     }
 
     {
-        eu4_accel::FlatTable tbl{};
-        eu4_accel::VarChunk chunk{};
+        ckit::ir::FlatTable tbl{};
+        ckit::ir::VarChunk chunk{};
         tbl.chunks[0].store(&chunk, std::memory_order_release);
-        eu4_accel::MicroOp ops[3]{};
-        ops[0].op     = eu4_accel::MOP_SET_IMM;
+        ckit::ir::MicroOp ops[3]{};
+        ops[0].op     = ckit::ir::MOP_SET_IMM;
         ops[0].lhs_id = 1;
         ops[0].imm    = 10000;
-        ops[1].op        = eu4_accel::MOP_JZ_MEM_I32_EQ;
+        ops[1].op        = ckit::ir::MOP_JZ_MEM_I32_EQ;
         ops[1].lhs_id    = 0x28u;
         ops[1].imm       = 42;
         ops[1].target_ip = 3;
-        ops[2].op     = eu4_accel::MOP_ADD_IMM;
+        ops[2].op     = ckit::ir::MOP_ADD_IMM;
         ops[2].lhs_id = 1;
         ops[2].imm    = 5000;
 
-        eu4_accel::JitBlockFn bfn = eu4_jit::CompileBlockToX64(ops, 3);
+        ckit::ir::JitBlockFn bfn = ckit::jit::CompileBlockToX64(ops, 3);
         CHECK(bfn != nullptr, "JIT block with MOP_JZ_MEM_I32_EQ compiles cleanly");
         if (bfn) {
             alignas(16) uint8_t scope[0x60]{};
             *reinterpret_cast<int32_t*>(scope + 0x28) = 42;
-            eu4_accel::JitRuntime rt{};
+            ckit::ir::JitRuntime rt{};
             bfn(&tbl, &tbl, scope, 0, &rt);
             CHECK(chunk.val[1] == 15000, "JIT MOP_JZ_MEM_I32_EQ clears live_dst_var_id (no eax clobber corruption)");
         }
@@ -1022,7 +1022,7 @@ void TestV304AppendedEngineComponents() {
             s_avx[i] = s_sca[i];
         }
         bool rng_ok = true;
-        const bool has_avx2 = eu4_var_simd::HasVarSimdAvx2();
+        const bool has_avx2 = algo::bitset_simd::HasVarSimdAvx2();
         for (int n = 0; n < 1500; ++n) {
             if (eng::cw::Mt19937NextFast(s_sca, &i_sca, false) != eng::cw::Mt19937NextFast(s_avx, &i_avx, has_avx2)) {
                 rng_ok = false;
@@ -1462,7 +1462,7 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
 }
 
 int main() {
-    eu4_ostune::InitOsTune();
+    eng::os::InitOsTune();
     TestFixedPointAndJominiScale();
     TestUmbraAndBloom();
     TestSeqlockRingMultiThread();

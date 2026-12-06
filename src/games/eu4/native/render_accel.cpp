@@ -509,7 +509,7 @@ bool __fastcall Hook_DiploAddActiveGuard(void* mgr, void* rel, uint8_t flag) {
                     sprintf_s(buf, EU4_PERF_LOG_PREFIX " [DiploUAFGuard] Prevented vanilla EU4 dangling CRelation* UAF (type=%d, c1=%d, c2=%d, fixed=%u, total=%llu)",
                               rel_type, static_cast<int>(c1_id), static_cast<int>(c2_id), fixed,
                               static_cast<unsigned long long>(total));
-                    eu4_log::AppendLinePath(g_cfg.log_path, buf);
+                    eng::log::AppendLinePath(g_cfg.log_path, buf);
                 }
             }
         }
@@ -532,7 +532,7 @@ void __fastcall Hook_BookmarkDiploExec(void* cmd, uint8_t forward) {
             char buf[200];
             sprintf_s(buf, EU4_PERF_LOG_PREFIX " [BookmarkDiploUAFGuard] Blocked dangling history dep ptr (vt=0x%llX, total=%llu)",
                       static_cast<unsigned long long>(vt), static_cast<unsigned long long>(total));
-            eu4_log::AppendLinePath(g_cfg.log_path, buf);
+            eng::log::AppendLinePath(g_cfg.log_path, buf);
         }
         return;
     }
@@ -551,7 +551,7 @@ void __fastcall Hook_BookmarkDiploExec(void* cmd, uint8_t forward) {
             char buf[200];
             sprintf_s(buf, EU4_PERF_LOG_PREFIX " [BookmarkDiploUAFGuard] Nulled deleted history dep slot after failed AddDependency (total=%llu)",
                       static_cast<unsigned long long>(total));
-            eu4_log::AppendLinePath(g_cfg.log_path, buf);
+            eng::log::AppendLinePath(g_cfg.log_path, buf);
         }
     }
     tl_bookmark_diplo_target = prev_target;
@@ -651,7 +651,7 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                   g_govmech_guard_installed ? "OK" : "OFF",
                   g_diplo_uaf_guard_installed ? "OK" : "OFF",
                   g_bookmark_uaf_guard_installed ? "OK" : "OFF");
-        eu4_log::AppendLinePath(cfg.log_path, buf);
+        eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
     return g_d3d9_installed || g_outliner_installed || g_govmech_guard_installed || g_diplo_uaf_guard_installed;

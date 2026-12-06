@@ -11,6 +11,7 @@
 #include "jit_x64.h"
 #include "slab_alloc.h"
 #include "mod_detect.h"
+#include "eu4_helpers.h"
 #include "parser_accel.h"
 #include "parser_simd_avx2.h"
 #include "zip_accel.h"
@@ -63,23 +64,23 @@ static int g_div0_hits = 0;
 static int g_native_child_hits = 0;
 static bool g_flag_ret = true;
 
-static eu4_accel::VarChunk* __fastcall TestAllocChunk(eu4_accel::FlatTable* tbl, uint32_t ci) {
-    auto* c = new eu4_accel::VarChunk();
+static ckit::ir::VarChunk* __fastcall TestAllocChunk(ckit::ir::FlatTable* tbl, uint32_t ci) {
+    auto* c = new ckit::ir::VarChunk();
     memset(c, 0, sizeof(*c));
     tbl->chunks[ci].store(c, std::memory_order_release);
     return c;
 }
-static void __fastcall TestDivZero(void*, void*, uint64_t, eu4_accel::FlatTable*, eu4_accel::FlatTable*) {
+static void __fastcall TestDivZero(void*, void*, uint64_t, ckit::ir::FlatTable*, ckit::ir::FlatTable*) {
     ++g_div0_hits;
 }
-static void __fastcall TestNativeChild(void*, void*, uint64_t, eu4_accel::FlatTable*, eu4_accel::FlatTable*) {
+static void __fastcall TestNativeChild(void*, void*, uint64_t, ckit::ir::FlatTable*, ckit::ir::FlatTable*) {
     ++g_native_child_hits;
 }
 static bool __fastcall TestNativeTrig(void*, void*, void*) { return true; }
 static bool __fastcall TestFlagCb(void*, uint16_t) { return g_flag_ret; }
 
 static bool RunJitUnitTests() {
-    using namespace eu4_accel;
+    using namespace ckit::ir;
     JitRuntime rt = {&TestAllocChunk, &TestDivZero, &TestNativeChild, &TestNativeTrig, &TestFlagCb, &TestFlagCb};
 
     std::vector<MicroOp> ops(23);
@@ -108,7 +109,7 @@ static bool RunJitUnitTests() {
     ops[21].op = MOP_SET_IMM; ops[21].lhs_id = 600; ops[21].imm = 555;
     ops[22].op = MOP_NATIVE_CHILD;
 
-    JitBlockFn fn = eu4_jit::CompileBlockToX64(ops.data(), static_cast<uint32_t>(ops.size()));
+    JitBlockFn fn = ckit::jit::CompileBlockToX64(ops.data(), static_cast<uint32_t>(ops.size()));
     if (!fn) { printf("[FAIL] JIT compilation returned null!\n"); return false; }
 
     FlatTable tbl{};
@@ -143,7 +144,7 @@ static bool RunJitUnitTests() {
         tops[1].op = MOP_JZ_ISEQ_IMM;  tops[1].flags = 0; tops[1].lhs_id = 2; tops[1].imm = 500;  tops[1].target_ip = 5;
         tops[2].op = MOP_JZ_PROV_FLAG; tops[2].flags = 0; tops[2].lhs_id = 42;                    tops[2].target_ip = 5;
         tops[3].op = MOP_JMP;                                                                      tops[3].target_ip = 4;
-        JitTrigFn tfn = eu4_jit::CompileTriggerToX64(tops.data(), static_cast<uint32_t>(tops.size()));
+        JitTrigFn tfn = ckit::jit::CompileTriggerToX64(tops.data(), static_cast<uint32_t>(tops.size()));
         if (!tfn) { printf("[FAIL] CompileTriggerToX64 returned null!\n"); return false; }
 
         FlatTable tt{};
@@ -160,7 +161,7 @@ static bool RunJitUnitTests() {
         std::vector<MicroOp> tops2(1);
         memset(tops2.data(), 0, sizeof(MicroOp));
         tops2[0].op = MOP_JZ_CHECK_VAR; tops2[0].flags = MOP_FLAG_INVERT; tops2[0].lhs_id = 1; tops2[0].rhs_id = 2; tops2[0].target_ip = 2;
-        JitTrigFn tfn2 = eu4_jit::CompileTriggerToX64(tops2.data(), 1);
+        JitTrigFn tfn2 = ckit::jit::CompileTriggerToX64(tops2.data(), 1);
         if (!tfn2) { printf("[FAIL] CompileTriggerToX64 inverted var-vs-var returned null!\n"); return false; }
         tc->val[1] = 100; tc->val[2] = 200;
         if (!tfn2(&tt, nullptr, &rt)) { printf("[FAIL] TrigJIT inv var-vs-var (100 < 200) failed!\n"); return false; }
@@ -183,7 +184,7 @@ static bool RunJitUnitTests() {
         tops3[0].native_ptr = &darg;
         tops3[0].direct_fn = reinterpret_cast<void*>(fn_dir);
         tops3[0].target_ip = 2;
-        JitTrigFn tfn3 = eu4_jit::CompileTriggerToX64(tops3.data(), 1, true);
+        JitTrigFn tfn3 = ckit::jit::CompileTriggerToX64(tops3.data(), 1, true);
         if (!tfn3) { printf("[FAIL] CompileTriggerToX64 direct_native_calls returned null!\n"); return false; }
         if (!tfn3(nullptr, reinterpret_cast<void*>(uintptr_t(77)), &rt)) {
             printf("[FAIL] TrigJIT direct_native_calls (true case) failed!\n"); return false;
@@ -214,7 +215,7 @@ static bool RunJitUnitTests() {
         t_ops[6].op = MOP_MUL_VAR; t_ops[6].lhs_id = 4; t_ops[6].rhs_id = 2;
         t_ops[7].op = MOP_DIV_IMM; t_ops[7].lhs_id = 4; t_ops[7].imm = b;
 
-        JitBlockFn tfn = eu4_jit::CompileBlockToX64(t_ops.data(), static_cast<uint32_t>(t_ops.size()));
+        JitBlockFn tfn = ckit::jit::CompileBlockToX64(t_ops.data(), static_cast<uint32_t>(t_ops.size()));
         FlatTable ttbl{};
         tfn(&ttbl, &ttbl, nullptr, 0, &rt);
         VarChunk* c0 = ttbl.chunks[0].load();
@@ -234,18 +235,18 @@ static bool RunJitUnitTests() {
 }
 
 static bool RunJitV2FuzzAndWxTests() {
-    using namespace eu4_accel;
+    using namespace ckit::ir;
     JitRuntime rt = {&TestAllocChunk, &TestDivZero, &TestNativeChild, &TestNativeTrig, &TestFlagCb, &TestFlagCb};
 
     std::vector<MicroOp> check_ops(1);
     memset(check_ops.data(), 0, sizeof(MicroOp));
     check_ops[0].op = MOP_SET_IMM; check_ops[0].lhs_id = 1; check_ops[0].imm = 42000;
-    JitBlockFn wx_fn = eu4_jit::CompileBlockToX64(check_ops.data(), 1);
+    JitBlockFn wx_fn = ckit::jit::CompileBlockToX64(check_ops.data(), 1);
     if (!wx_fn) { printf("[FAIL] JIT v2 W^X compile failed!\n"); return false; }
-    uint32_t prot = eu4_jit::GetJitCodeProtectionForTest(reinterpret_cast<const void*>(wx_fn));
-    if (!eu4_jit::IsJitWxDualMapped() || prot != PAGE_EXECUTE_READ) {
+    uint32_t prot = ckit::jit::GetJitCodeProtectionForTest(reinterpret_cast<const void*>(wx_fn));
+    if (!ckit::jit::IsJitWxDualMapped() || prot != PAGE_EXECUTE_READ) {
         printf("[FAIL] JIT W^X check failed: dual=%d prot=0x%X (expected PAGE_EXECUTE_READ=0x20)\n",
-               eu4_jit::IsJitWxDualMapped() ? 1 : 0, prot);
+               ckit::jit::IsJitWxDualMapped() ? 1 : 0, prot);
         return false;
     }
 
@@ -275,7 +276,7 @@ static bool RunJitV2FuzzAndWxTests() {
         ops[5].op = MOP_MOD_IMM;   ops[5].lhs_id = 5; ops[5].imm    = d;
         ops[6].op = MOP_ROUND_IMM; ops[6].lhs_id = 1; ops[6].imm    = (d > 0) ? 1 : ((d < 0) ? -1 : 0);
 
-        JitBlockFn fn = eu4_jit::CompileBlockToX64(ops.data(), static_cast<uint32_t>(ops.size()));
+        JitBlockFn fn = ckit::jit::CompileBlockToX64(ops.data(), static_cast<uint32_t>(ops.size()));
         if (!fn) { printf("[FAIL] JIT v2 compile failed for d=%d\n", d); return false; }
 
         FlatTable tbl{};
@@ -315,7 +316,7 @@ static bool RunJitV2FuzzAndWxTests() {
         memset(rops.data(), 0, rops.size() * sizeof(MicroOp));
         rops[0].op = MOP_SET_VAR;   rops[0].lhs_id = 2; rops[0].rhs_id = 1;
         rops[1].op = MOP_ROUND_IMM; rops[1].lhs_id = 2; rops[1].imm = 0;
-        JitBlockFn rfn = eu4_jit::CompileBlockToX64(rops.data(), 2);
+        JitBlockFn rfn = ckit::jit::CompileBlockToX64(rops.data(), 2);
         FlatTable tbl{};
         VarChunk* c0 = TestAllocChunk(&tbl, 0);
         for (int32_t a : kEdgeA) {
@@ -337,7 +338,7 @@ static bool RunJitV2FuzzAndWxTests() {
         memset(qops.data(), 0, qops.size() * sizeof(MicroOp));
         qops[0].op = MOP_ADD_VAR; qops[0].lhs_id = 1; qops[0].rhs_id = 2;
         qops[1].op = MOP_SUB_VAR; qops[1].lhs_id = 3; qops[1].rhs_id = 4;
-        JitBlockFn qfn = eu4_jit::CompileBlockToX64(qops.data(), 2);
+        JitBlockFn qfn = ckit::jit::CompileBlockToX64(qops.data(), 2);
         FlatTable tbl{};
         VarChunk* c0 = TestAllocChunk(&tbl, 0);
         c0->val[1] = static_cast<int32_t>(0x80000000u);
@@ -361,7 +362,7 @@ static bool RunJitV2FuzzAndWxTests() {
         bops[0].op = MOP_JZ_CHECK_IMM; bops[0].lhs_id = vid; bops[0].imm = 10;    bops[0].target_ip = 3;
         bops[1].op = MOP_JZ_CHECK_IMM; bops[1].lhs_id = vid; bops[1].imm = 50000; bops[1].target_ip = 3;
         bops[2].op = MOP_SET_IMM;      bops[2].lhs_id = vid; bops[2].imm = 50000;
-        JitBlockFn bfn = eu4_jit::CompileBlockToX64(bops.data(), 3);
+        JitBlockFn bfn = ckit::jit::CompileBlockToX64(bops.data(), 3);
         if (!bfn) { printf("[FAIL] JIT v2 branch-to-epilogue compile failed\n"); return false; }
 
         // Case A: chunk 12 is null (v == 0 < 10) -> MUST skip without crashing or allocating or marking dirty!
@@ -392,8 +393,8 @@ static bool RunJitV2FuzzAndWxTests() {
 }
 
 static bool RunSimdParserGuardPageFuzzTests() {
-    auto level = eu4_parser_simd::DetectSimdLevel();
-    const bool has_avx2 = (level == eu4_parser_simd::SimdLevel::Avx2);
+    auto level = algo::text_simd::DetectSimdLevel();
+    const bool has_avx2 = (level == algo::text_simd::SimdLevel::Avx2);
 
     auto* pages = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!pages) { printf("[FAIL] Guard-page VirtualAlloc failed\n"); return false; }
@@ -419,9 +420,9 @@ static bool RunSimdParserGuardPageFuzzTests() {
             }
 
             int32_t nl_avx = 0, nl_sca = 0;
-            int32_t p_avx = eu4_parser_simd::SkipWhitespaceAvx2(buf, 0, len, nl_avx);
-            p_avx = eu4_parser_simd::SkipWhitespaceScalar(buf, p_avx, len, nl_avx);
-            int32_t p_sca = eu4_parser_simd::SkipWhitespaceScalar(buf, 0, len, nl_sca);
+            int32_t p_avx = algo::text_simd::SkipWhitespaceAvx2(buf, 0, len, nl_avx);
+            p_avx = algo::text_simd::SkipWhitespaceScalar(buf, p_avx, len, nl_avx);
+            int32_t p_sca = algo::text_simd::SkipWhitespaceScalar(buf, 0, len, nl_sca);
             if (p_avx != p_sca || nl_avx != nl_sca) {
                 printf("[FAIL] SkipWhitespace AVX2 != Scalar at iter=%d len=%d: pos=%d/%d nl=%d/%d\n",
                        iter, len, p_avx, p_sca, nl_avx, nl_sca);
@@ -431,17 +432,17 @@ static bool RunSimdParserGuardPageFuzzTests() {
 
             for (int rna = 0; rna < 2; ++rna) {
                 bool reject = (rna != 0);
-                int32_t qa = eu4_parser_simd::ScanQuotedAvx2(buf, 0, len, reject);
-                qa = eu4_parser_simd::ScanQuotedScalar(buf, qa, len, reject);
-                int32_t qs = eu4_parser_simd::ScanQuotedScalar(buf, 0, len, reject);
+                int32_t qa = algo::text_simd::ScanQuotedAvx2(buf, 0, len, reject);
+                qa = algo::text_simd::ScanQuotedScalar(buf, qa, len, reject);
+                int32_t qs = algo::text_simd::ScanQuotedScalar(buf, 0, len, reject);
                 if (qa != qs) {
                     printf("[FAIL] ScanQuoted AVX2 != Scalar at iter=%d len=%d rna=%d: %d/%d\n", iter, len, rna, qa, qs);
                     VirtualFree(pages, 0, MEM_RELEASE);
                     return false;
                 }
-                int32_t ia = eu4_parser_simd::ScanIdentAvx2(buf, 0, len, reject);
-                ia = eu4_parser_simd::ScanIdentScalar(buf, ia, len, reject);
-                int32_t is = eu4_parser_simd::ScanIdentScalar(buf, 0, len, reject);
+                int32_t ia = algo::text_simd::ScanIdentAvx2(buf, 0, len, reject);
+                ia = algo::text_simd::ScanIdentScalar(buf, ia, len, reject);
+                int32_t is = algo::text_simd::ScanIdentScalar(buf, 0, len, reject);
                 if (ia != is) {
                     printf("[FAIL] ScanIdent AVX2 != Scalar at iter=%d len=%d rna=%d: %d/%d\n", iter, len, rna, ia, is);
                     VirtualFree(pages, 0, MEM_RELEASE);
@@ -548,10 +549,10 @@ static bool RunAsyncLoggerStressTests() {
     sprintf_s(log_file, "%seu4_perf_v2_asynclog_test_%lu.log", tmp_dir, static_cast<unsigned long>(GetCurrentProcessId()));
     DeleteFileA(log_file);
 
-    eu4_log::InitAsyncLogger();
-    eu4_log::StartBackgroundDrainThread();
-    uint32_t ch = eu4_log::RegisterChannel(log_file);
-    if (ch == eu4_log::kInvalidChannel) {
+    eng::log::InitAsyncLogger();
+    eng::log::StartBackgroundDrainThread();
+    uint32_t ch = eng::log::RegisterChannel(log_file);
+    if (ch == eng::log::kInvalidChannel) {
         printf("[FAIL] AsyncLogger RegisterChannel failed\n");
         return false;
     }
@@ -564,13 +565,13 @@ static bool RunAsyncLoggerStressTests() {
             char line[96];
             for (int i = 0; i < kPerThread; ++i) {
                 sprintf_s(line, "T%02d_LINE_%05d_PAYLOAD_OK", t, i);
-                eu4_log::AppendLine(ch, line);
+                eng::log::AppendLine(ch, line);
             }
         });
     }
     for (auto& th : ths) th.join();
-    eu4_log::FlushAll();
-    eu4_log::ShutdownAsyncLogger(false);
+    eng::log::FlushAll();
+    eng::log::ShutdownAsyncLogger(false);
 
     FILE* f = nullptr;
     if (fopen_s(&f, log_file, "rb") != 0 || !f) {
@@ -600,7 +601,7 @@ static bool RunModDetectV2AndCompatTests() {
     {
         std::string json = R"({"enabled_mods":["mod/[CN] M&T [3.0] \"Test\".mod","mod/normal_mod.mod"]})";
         std::vector<std::string> mods;
-        eu4_detect::ParseDlcLoadJsonForTest(json, mods);
+        ckit::mod::ParseDlcLoadJson(json, mods);
         if (mods.size() != 2 || mods[0] != "mod/[CN] M&T [3.0] \"Test\".mod" || mods[1] != "mod/normal_mod.mod") {
             printf("[FAIL] ModDetect JSON ']' parser failed (count=%zu, m0='%s')\n",
                    mods.size(), mods.empty() ? "" : mods[0].c_str());
@@ -651,7 +652,7 @@ static bool RunModDetectV2AndCompatTests() {
         }
         uint32_t se_f = 0, sys_f = 0;
         uint64_t se_b = 0;
-        bool ok = eu4_detect::InspectZipArchiveForTest(zip_path, se_f, sys_f, se_b);
+        bool ok = ckit::mod::InspectZipArchive(zip_path, eu4::DefaultModProfileConfig(), se_f, sys_f, se_b);
         DeleteFileW(zip_path);
         if (!ok || se_f != 12 || sys_f != 12 || se_b != 12ULL * 250000ULL) {
             printf("[FAIL] ZIP EOCD reader failed: ok=%d se=%u sys=%u bytes=%llu\n",
@@ -662,8 +663,8 @@ static bool RunModDetectV2AndCompatTests() {
 
     {
         uint8_t clean_bytes[16] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xC3};
-        auto c_res = eu4_compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(clean_bytes), 0);
-        if (c_res.kind != eu4_compat::OwnerKind::Clean) {
+        auto c_res = eng::compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(clean_bytes), 0);
+        if (c_res.kind != eng::compat::OwnerKind::Clean) {
             printf("[FAIL] CompatShield misclassified clean bytes!\n");
             return false;
         }
@@ -671,8 +672,8 @@ static bool RunModDetectV2AndCompatTests() {
         jmp_ff25[0] = 0xFF; jmp_ff25[1] = 0x25;
         uint64_t sleep_addr = reinterpret_cast<uint64_t>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep"));
         memcpy(jmp_ff25 + 6, &sleep_addr, 8);
-        auto f_res = eu4_compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(jmp_ff25), 0);
-        if (f_res.kind != eu4_compat::OwnerKind::ForeignModule || !f_res.owner_mod[0]) {
+        auto f_res = eng::compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(jmp_ff25), 0);
+        if (f_res.kind != eng::compat::OwnerKind::ForeignModule || !f_res.owner_mod[0]) {
             printf("[FAIL] CompatShield failed to resolve FF 25 foreign module (kind=%u, mod='%s')\n",
                    static_cast<unsigned>(f_res.kind), f_res.owner_mod);
             return false;
@@ -681,15 +682,15 @@ static bool RunModDetectV2AndCompatTests() {
         jmp_abs12[0] = 0x48; jmp_abs12[1] = 0xB8;
         memcpy(jmp_abs12 + 2, &sleep_addr, 8);
         jmp_abs12[10] = 0xFF; jmp_abs12[11] = 0xE0;
-        auto f_res2 = eu4_compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(jmp_abs12), 0);
-        if (f_res2.kind != eu4_compat::OwnerKind::ForeignModule) {
+        auto f_res2 = eng::compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(jmp_abs12), 0);
+        if (f_res2.kind != eng::compat::OwnerKind::ForeignModule) {
             printf("[FAIL] CompatShield failed to resolve 48 B8 FF E0 foreign module!\n");
             return false;
         }
     }
 
-    eu4_ostune::InitOsTune();
-    const auto& topo = eu4_ostune::GetTopologyInfo();
+    eng::os::InitOsTune();
+    const auto& topo = eng::os::GetTopologyInfo();
     if (topo.logical_cpus == 0) {
         printf("[FAIL] OSTune reported 0 logical CPUs!\n");
         return false;
@@ -700,14 +701,14 @@ static bool RunModDetectV2AndCompatTests() {
 }
 
 static bool RunSlabStressTests() {
-    if (!eu4_slab::InitSlabArenaForTest()) {
+    if (!eng::slab::InitSlabArenaForTest()) {
         printf("[FAIL] InitSlabArenaForTest failed!\n");
         return false;
     }
 
     for (size_t sz = 0; sz <= 1024; ++sz) {
-        void* p = eu4_slab::TestSlabAlloc(sz, true);
-        if (!p || !eu4_slab::TestIsInSlabArena(p)) {
+        void* p = eng::slab::TestSlabAlloc(sz, true);
+        if (!p || !eng::slab::TestIsInSlabArena(p)) {
             printf("[FAIL] SlabAlloc(%zu) failed!\n", sz);
             return false;
         }
@@ -715,7 +716,7 @@ static bool RunSlabStressTests() {
             printf("[FAIL] SlabAlloc(%zu) NOT 16-byte aligned: %p!\n", sz, p);
             return false;
         }
-        size_t bsz = eu4_slab::TestSlabSize(p);
+        size_t bsz = eng::slab::TestSlabSize(p);
         if (bsz < (sz ? sz : 16) || (bsz & 15) != 0) {
             printf("[FAIL] SlabSize(%zu) invalid: %zu!\n", sz, bsz);
             return false;
@@ -726,15 +727,15 @@ static bool RunSlabStressTests() {
             bytes[i] = static_cast<uint8_t>((i ^ sz) & 0xFF);
         }
 
-        void* ip_same = eu4_slab::TestSlabReAlloc(p, bsz, false, true);
+        void* ip_same = eng::slab::TestSlabReAlloc(p, bsz, false, true);
         if (ip_same != p) { printf("[FAIL] ReAlloc IN_PLACE same failed at sz=%zu!\n", sz); return false; }
         if (bsz < 1024) {
-            void* ip_grow = eu4_slab::TestSlabReAlloc(p, bsz + 1, false, true);
+            void* ip_grow = eng::slab::TestSlabReAlloc(p, bsz + 1, false, true);
             if (ip_grow != nullptr) { printf("[FAIL] ReAlloc IN_PLACE grow should return null!\n"); return false; }
         }
 
         size_t new_sz = (sz <= 512) ? (sz + 177) : 1024;
-        void* p2 = eu4_slab::TestSlabReAlloc(p, new_sz, true, false);
+        void* p2 = eng::slab::TestSlabReAlloc(p, new_sz, true, false);
         if (!p2 || (reinterpret_cast<uintptr_t>(p2) & 15ULL) != 0) {
             printf("[FAIL] ReAlloc(%zu -> %zu) failed!\n", sz, new_sz);
             return false;
@@ -746,7 +747,7 @@ static bool RunSlabStressTests() {
                 return false;
             }
         }
-        eu4_slab::TestSlabFree(p2);
+        eng::slab::TestSlabFree(p2);
     }
 
     static constexpr int kThreads = 16;
@@ -767,7 +768,7 @@ static bool RunSlabStressTests() {
                 rng = rng * 1664525u + 1013904223u;
                 size_t sz = (rng % 1024u) + 1u;
                 uint8_t pat = static_cast<uint8_t>((rng >> 16) ^ t);
-                void* p = eu4_slab::TestSlabAlloc(sz, false);
+                void* p = eng::slab::TestSlabAlloc(sz, false);
                 if (!p || (reinterpret_cast<uintptr_t>(p) & 15ULL) != 0) {
                     failed.store(true, std::memory_order_relaxed);
                     return;
@@ -783,11 +784,11 @@ static bool RunSlabStressTests() {
                     }
 
                     if ((rng & 1u) == 0) {
-                        eu4_slab::TestSlabFree(local_ring[slot]);
+                        eng::slab::TestSlabFree(local_ring[slot]);
                     } else {
                         int cidx = static_cast<int>((rng >> 8) & (kCrossSlots - 1));
                         void* prev = cross_q[cidx].exchange(local_ring[slot], std::memory_order_acq_rel);
-                        if (prev) eu4_slab::TestSlabFree(prev);
+                        if (prev) eng::slab::TestSlabFree(prev);
                     }
                 }
                 local_ring[slot] = p;
@@ -795,24 +796,24 @@ static bool RunSlabStressTests() {
                 local_sz[slot] = sz;
             }
             for (int s = 0; s < 64; ++s) {
-                if (local_ring[s]) eu4_slab::TestSlabFree(local_ring[s]);
+                if (local_ring[s]) eng::slab::TestSlabFree(local_ring[s]);
             }
         });
     }
     for (auto& th : workers) th.join();
     for (int i = 0; i < kCrossSlots; ++i) {
         void* p = cross_q[i].exchange(nullptr, std::memory_order_acq_rel);
-        if (p) eu4_slab::TestSlabFree(p);
+        if (p) eng::slab::TestSlabFree(p);
     }
 
     for (int r = 0; r < 8; ++r) {
         std::thread([&failed]() {
             void* ptrs[256]{};
             for (int i = 0; i < 256; ++i) {
-                ptrs[i] = eu4_slab::TestSlabAlloc(64, true);
+                ptrs[i] = eng::slab::TestSlabAlloc(64, true);
                 if (!ptrs[i]) failed.store(true, std::memory_order_relaxed);
             }
-            for (int i = 0; i < 256; ++i) eu4_slab::TestSlabFree(ptrs[i]);
+            for (int i = 0; i < 256; ++i) eng::slab::TestSlabFree(ptrs[i]);
         }).join();
     }
 
@@ -820,8 +821,8 @@ static bool RunSlabStressTests() {
         printf("[FAIL] 16-thread Slab stress test detected corruption or alignment fault!\n");
         return false;
     }
-    auto ss = eu4_slab::GetSlabStats();
-    if (!eu4_slab::TestVerifyNtdllPrologues()) return false;
+    auto ss = eng::slab::GetSlabStats();
+    if (!eng::slab::TestVerifyNtdllPrologues()) return false;
     printf("[PASS] 16-Thread Microsoft mimalloc v2.1.9 Stress Test + ntdll Rtl*Heap Prologue Verify passed (commit=%llu MB, peak=%llu MB)!\n",
            static_cast<unsigned long long>(ss.current_commit_mb),
            static_cast<unsigned long long>(ss.peak_commit_mb));
@@ -830,7 +831,7 @@ static bool RunSlabStressTests() {
 
 bool RunV21ZipAndCrLfTests() {
     {
-        bool has_avx2 = (eu4_parser_simd::DetectSimdLevel() == eu4_parser_simd::SimdLevel::Avx2);
+        bool has_avx2 = (algo::text_simd::DetectSimdLevel() == algo::text_simd::SimdLevel::Avx2);
         const char* edge_cases[] = {
             "",
             "no_cr_at_all_pure_lf\nline2\nline3\n",
@@ -844,10 +845,10 @@ bool RunV21ZipAndCrLfTests() {
             size_t len = strlen(tc);
             std::vector<uint8_t> out_s(len + 4), out_a(len + 4);
             bool carry_s = false, carry_a = false;
-            size_t ns = eu4_parser_simd::NormalizeCrLfScalar(
+            size_t ns = algo::text_simd::NormalizeCrLfScalar(
                 reinterpret_cast<const uint8_t*>(tc), len, out_s.data(), carry_s);
             if (has_avx2) {
-                size_t na = eu4_parser_simd::NormalizeCrLfAvx2(
+                size_t na = algo::text_simd::NormalizeCrLfAvx2(
                     reinterpret_cast<const uint8_t*>(tc), len, out_a.data(), carry_a);
                 if (na == static_cast<size_t>(-1)) {
                     if (ns != len || carry_s || carry_a || (len > 0 && memcmp(out_s.data(), tc, len) != 0)) {
@@ -877,10 +878,10 @@ bool RunV21ZipAndCrLfTests() {
             rng = rng * 1664525u + 1013904223u;
             size_t step = (std::min)(stream.size() - pos, static_cast<size_t>((rng % 700u) + 1u));
             std::vector<uint8_t> bs(step + 4), ba(step + 4);
-            size_t ns = eu4_parser_simd::NormalizeCrLfScalar(stream.data() + pos, step, bs.data(), cs);
+            size_t ns = algo::text_simd::NormalizeCrLfScalar(stream.data() + pos, step, bs.data(), cs);
             full_s.insert(full_s.end(), bs.data(), bs.data() + ns);
             if (has_avx2) {
-                size_t na = eu4_parser_simd::NormalizeCrLfAvx2(stream.data() + pos, step, ba.data(), ca);
+                size_t na = algo::text_simd::NormalizeCrLfAvx2(stream.data() + pos, step, ba.data(), ca);
                 if (na == static_cast<size_t>(-1)) {
                     full_a.insert(full_a.end(), stream.data() + pos, stream.data() + pos + step);
                 } else {
@@ -1007,27 +1008,27 @@ bool RunV21ZipAndCrLfTests() {
             return false;
         }
 
-        std::vector<eu4_accel::MicroOp> ops(10);
-        ops[0].op = eu4_accel::MOP_SET_IMM;      ops[0].lhs_id = 1; ops[0].imm = 0;
-        ops[1].op = eu4_accel::MOP_SET_IMM;      ops[1].lhs_id = 2; ops[1].imm = 10000;
-        ops[2].op = eu4_accel::MOP_LOOP_INIT;    ops[2].imm = 100000;
-        ops[3].op = eu4_accel::MOP_JZ_CHECK_IMM; ops[3].lhs_id = 2; ops[3].imm = 1000; ops[3].target_ip = 7;
-        ops[4].op = eu4_accel::MOP_ADD_IMM;      ops[4].lhs_id = 1; ops[4].imm = 2000;
-        ops[5].op = eu4_accel::MOP_SUB_IMM;      ops[5].lhs_id = 2; ops[5].imm = 1000;
-        ops[6].op = eu4_accel::MOP_LOOP_DEC_JNZ; ops[6].target_ip = 3;
-        ops[7].op = eu4_accel::MOP_MUL_IMM;      ops[7].lhs_id = 1; ops[7].imm = 2000;
-        ops[8].op = eu4_accel::MOP_DIV_IMM;      ops[8].lhs_id = 1; ops[8].imm = 10000;
-        ops[9].op = eu4_accel::MOP_SQRT;         ops[9].lhs_id = 1;
+        std::vector<ckit::ir::MicroOp> ops(10);
+        ops[0].op = ckit::ir::MOP_SET_IMM;      ops[0].lhs_id = 1; ops[0].imm = 0;
+        ops[1].op = ckit::ir::MOP_SET_IMM;      ops[1].lhs_id = 2; ops[1].imm = 10000;
+        ops[2].op = ckit::ir::MOP_LOOP_INIT;    ops[2].imm = 100000;
+        ops[3].op = ckit::ir::MOP_JZ_CHECK_IMM; ops[3].lhs_id = 2; ops[3].imm = 1000; ops[3].target_ip = 7;
+        ops[4].op = ckit::ir::MOP_ADD_IMM;      ops[4].lhs_id = 1; ops[4].imm = 2000;
+        ops[5].op = ckit::ir::MOP_SUB_IMM;      ops[5].lhs_id = 2; ops[5].imm = 1000;
+        ops[6].op = ckit::ir::MOP_LOOP_DEC_JNZ; ops[6].target_ip = 3;
+        ops[7].op = ckit::ir::MOP_MUL_IMM;      ops[7].lhs_id = 1; ops[7].imm = 2000;
+        ops[8].op = ckit::ir::MOP_DIV_IMM;      ops[8].lhs_id = 1; ops[8].imm = 10000;
+        ops[9].op = ckit::ir::MOP_SQRT;         ops[9].lhs_id = 1;
 
-        auto jit_fn = eu4_jit::CompileBlockToX64(ops.data(), static_cast<uint32_t>(ops.size()));
+        auto jit_fn = ckit::jit::CompileBlockToX64(ops.data(), static_cast<uint32_t>(ops.size()));
         if (!jit_fn) {
             printf("[FAIL] v3.0 JIT failed to compile Whole-Loop + SQRT block!\n");
             return false;
         }
-        eu4_accel::FlatTable tbl{};
-        eu4_accel::VarChunk chunk{};
+        ckit::ir::FlatTable tbl{};
+        ckit::ir::VarChunk chunk{};
         tbl.chunks[0].store(&chunk, std::memory_order_relaxed);
-        eu4_accel::JitRuntime rt{};
+        ckit::ir::JitRuntime rt{};
         rt.sqrt_cb = [](int32_t x) -> int32_t { return eu4::FixedSqrt(x); };
         jit_fn(&tbl, &tbl, nullptr, 0, &rt);
         if (chunk.val[1] != 2000 || chunk.val[2] != 0) {
@@ -1036,7 +1037,7 @@ bool RunV21ZipAndCrLfTests() {
             return false;
         }
 
-        if (eu4_var_simd::HasVarSimdAvx2()) {
+        if (algo::bitset_simd::HasVarSimdAvx2()) {
             uint32_t rng = 0xC0FFEE99u;
             for (int t = 0; t < 1000; ++t) {
                 rng = rng * 1664525u + 1013904223u;
@@ -1047,8 +1048,8 @@ bool RunV21ZipAndCrLfTests() {
                     arr[i] = static_cast<uint16_t>(rng & 0x1FFu);
                 }
                 uint16_t needle = static_cast<uint16_t>((rng >> 16) & 0x1FFu);
-                bool rs = eu4_var_simd::ScanU16ArrayScalar(arr.data(), arr.data() + len, needle);
-                bool ra = eu4_var_simd::ScanU16ArrayAvx2(arr.data(), arr.data() + len, needle);
+                bool rs = algo::bitset_simd::ScanU16ArrayScalar(arr.data(), arr.data() + len, needle);
+                bool ra = algo::bitset_simd::ScanU16ArrayAvx2(arr.data(), arr.data() + len, needle);
                 if (rs != ra) {
                     printf("[FAIL] v3.0 ScanU16ArrayAvx2 mismatch (len=%zu, needle=%u)!\n", len, needle);
                     return false;
@@ -1062,8 +1063,8 @@ bool RunV21ZipAndCrLfTests() {
                     rng = rng * 1664525u + 1013904223u;
                     rq[w] = (t & 1) ? (st[w] & ((static_cast<uint64_t>(rng) << 16) | 0xFFULL)) : (static_cast<uint64_t>(rng) << 11);
                 }
-                bool bs = eu4_var_simd::BitsetHasAll256Scalar(st, rq);
-                bool ba = eu4_var_simd::BitsetHasAll256Avx2(st, rq);
+                bool bs = algo::bitset_simd::BitsetHasAll256Scalar(st, rq);
+                bool ba = algo::bitset_simd::BitsetHasAll256Avx2(st, rq);
                 if (bs != ba) {
                     printf("[FAIL] v3.0 BitsetHasAll256Avx2 mismatch!\n");
                     return false;
@@ -1108,7 +1109,7 @@ int main(int argc, char** argv) {
     if (!RunV21ZipAndCrLfTests()) return 1;
 
     {
-        auto det = eu4_detect::DetectActiveModProfile(nullptr);
+        auto det = ckit::mod::DetectActiveModProfile(nullptr, eu4::DefaultModProfileConfig());
         printf("[PASS] Smart Mod Auto-Detector ran cleanly: heavy_script=%d (%s%s%s)\n",
                det.is_heavy_script ? 1 : 0,
                det.matched_mod_name[0] ? det.matched_mod_name : "none",

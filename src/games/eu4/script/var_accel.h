@@ -5,6 +5,7 @@
 #include "micro_ir.h"
 
 namespace eu4_accel {
+using namespace ckit::ir;
 
 struct AccelConfig {
     bool verify_mode = false;

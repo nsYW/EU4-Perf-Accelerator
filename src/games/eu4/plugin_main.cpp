@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "eu4_rvas.h"
+#include "eu4_helpers.h"
 #include "eu4_version.h"
 #include "cpu_features.h"
 #include "hook_util.h"
@@ -96,14 +97,14 @@ bool ProbeCorePeSections(uintptr_t base,
     }
 }
 
-void FormatPeSummary(eu4_compat::PeIdentity& pe_id, eu4::Storefront sf) {
+void FormatPeSummary(eng::compat::PeIdentity& pe_id, eu4::Storefront sf) {
     _snprintf_s(pe_id.summary, sizeof(pe_id.summary), _TRUNCATE,
                 "PE(%s, img=0x%X, ts=0x%08X, anchors=%d) | foreign_dlls=[%s] | lexer_hooked=%d, qstr_hooked=%d",
                 eu4::StorefrontName(sf),
                 pe_id.size_of_image, pe_id.timestamp, pe_id.anchors_ok ? 1 : 0,
-                eu4_compat::GetDetectedForeignModsSummary(),
-                eu4_compat::g_foreign_lexer_hooked.load(std::memory_order_relaxed) ? 1 : 0,
-                eu4_compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed) ? 1 : 0);
+                eng::compat::GetDetectedForeignModsSummary(),
+                eng::compat::g_foreign_lexer_hooked.load(std::memory_order_relaxed) ? 1 : 0,
+                eng::compat::g_foreign_qstr_hooked.load(std::memory_order_relaxed) ? 1 : 0);
 }
 
 void InitPlugin(HMODULE hMod) {
@@ -125,9 +126,9 @@ void InitPlugin(HMODULE hMod) {
     uintptr_t eu4_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     if (!eu4_base) return;
 
-    eu4_log::InitAsyncLogger();
-    eu4_ostune::InitOsTune();
-    auto pe_id = eu4_compat::InitCompatShield(eu4_base, reinterpret_cast<uintptr_t>(hMod), "eu4_perf_accel.dll");
+    eng::log::InitAsyncLogger();
+    eng::os::InitOsTune();
+    auto pe_id = eng::compat::InitCompatShield(eu4_base, reinterpret_cast<uintptr_t>(hMod), "eu4_perf_accel.dll");
 
     // Default to dynamic 0-RVA resolution; set [general] use_dynamic_sigs=0 for static presets.
     const bool use_dyn_default = (GetPrivateProfileIntA("general", "use_dynamic_sigs", 1, ini) != 0);
@@ -148,25 +149,25 @@ void InitPlugin(HMODULE hMod) {
                 static constexpr uint8_t kGovMechPrefix[16] = {
                     'g','o','v','e','r','n','m','e','n','t','_','m','e','c','h','a'
                 };
-                const eu4_compat::PeAnchorSpec ext_anchors[3] = {
+                const eng::compat::PeAnchorSpec ext_anchors[3] = {
                     { eu4::kHookDailyUpdate.rva, eu4::kHookDailyUpdate.prologue, 5, true },
                     { eu4::kHookSetVariable.rva, eu4::kHookSetVariable.prologue, 5, true },
                     { eu4::RVA_Str_GovMechBg,    kGovMechPrefix,                 16, false },
                 };
-                pe_id.anchors_ok = eu4_compat::VerifyPeAnchors(eu4_base, ext_anchors, 3);
+                pe_id.anchors_ok = eng::compat::VerifyPeAnchors(eu4_base, ext_anchors, 3);
                 if (!pe_id.anchors_ok) {
                     eu4::g_active_storefront = eu4::Storefront::Unknown;
                     sf = eu4::Storefront::Unknown;
                 }
             } else {
-                const eu4_compat::PeAnchorSpec anchors[2] = {
+                const eng::compat::PeAnchorSpec anchors[2] = {
                     { eu4::kHookDailyUpdate.rva, eu4::kHookDailyUpdate.prologue, 5, true },
                     { eu4::kHookSetVariable.rva, eu4::kHookSetVariable.prologue, 5, true },
                 };
-                pe_id.anchors_ok = eu4_compat::VerifyPeAnchors(eu4_base, anchors, 2);
+                pe_id.anchors_ok = eng::compat::VerifyPeAnchors(eu4_base, anchors, 2);
             }
             if (pe_id.anchors_ok) {
-                eu4_compat::ProbeForeignLexerHooks(eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
+                eng::compat::ProbeForeignLexerHooks(eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
             }
         }
     }
@@ -181,7 +182,7 @@ void InitPlugin(HMODULE hMod) {
                 eu4::g_active_storefront = eu4::Storefront::DynamicResolved;
                 sf = eu4::Storefront::DynamicResolved;
                 pe_id.anchors_ok = true;
-                eu4_compat::ProbeForeignLexerHooks(eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
+                eng::compat::ProbeForeignLexerHooks(eu4_base, eu4::RVA_Fn_LexerGetNextToken, eu4::RVA_Fn_LexerQuotedStr);
                 FormatPeSummary(pe_id, sf);
             } else {
                 // ApplyAllResolvedToEu4 already zeroed unresolved globals; MUST force safe [ABORT]
@@ -199,15 +200,15 @@ void InitPlugin(HMODULE hMod) {
         _snprintf_s(msg, sizeof(msg), _TRUNCATE,
                     EU4_PERF_LOG_PREFIX " [ABORT] Unsupported EU4 binary (%s | sig=%s) — safe 0-patch no-op!",
                     pe_id.summary, used_dyn_sigs ? sig_rep.summary : "not_run");
-        eu4_log::AppendLinePath(log_path, msg);
+        eng::log::AppendLinePath(log_path, msg);
         return;
     }
 
     if (_stricmp(mode_str, "profile") == 0) {
         char log_path[MAX_PATH] = {};
         _snprintf_s(log_path, sizeof(log_path), _TRUNCATE, "%seu4_perf_accel.log", dir);
-        eu4_log::AppendLinePath(log_path, EU4_PERF_LOG_PREFIX " [Diag] mode=profile has been superseded by standalone pdx_xray.dll (Engine 5).");
-        eu4_log::FlushAll();
+        eng::log::AppendLinePath(log_path, EU4_PERF_LOG_PREFIX " [Diag] mode=profile has been superseded by standalone pdx_xray.dll (Engine 5).");
+        eng::log::FlushAll();
         return;
     }
 
@@ -223,7 +224,7 @@ void InitPlugin(HMODULE hMod) {
 
         bool use_custom = (_stricmp(profile_str, "custom") == 0);
         bool enable_heavy_script = false;
-        eu4_detect::ModDetectResult det{};
+        ckit::mod::ModDetectResult det{};
         const char* chosen_label = "CUSTOM";
 
         if (!use_custom) {
@@ -235,7 +236,7 @@ void InitPlugin(HMODULE hMod) {
                 chosen_label = "UNIVERSAL_NATIVE (forced)";
             } else {
 
-                det = eu4_detect::DetectActiveModProfile(exe_dir);
+                det = ckit::mod::DetectActiveModProfile(exe_dir, eu4::DefaultModProfileConfig());
                 enable_heavy_script = det.is_heavy_script;
                 chosen_label = enable_heavy_script ? "MT30 (auto-detected)" : "UNIVERSAL_NATIVE (auto-detected)";
             }
@@ -303,18 +304,18 @@ void InitPlugin(HMODULE hMod) {
 
         {
             char pbuf[512];
-            const auto& cf = eu4_cpu::GetCpuFeatures();
+            const auto& cf = eng::cpu::GetCpuFeatures();
             _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [CPU] Logical=%u, RAM=%lluMB (low_ram=%d), AVX2+BMI2+POPCNT=%d, SSSE3=%d",
                 cf.logical_cpus, static_cast<unsigned long long>(cf.total_phys_mb),
-                eu4_cpu::IsLowRamMachine() ? 1 : 0, cf.has_avx2_full ? 1 : 0, cf.has_ssse3 ? 1 : 0);
-            eu4_log::AppendLinePath(acfg.log_path, pbuf);
-            _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [OSTune] %s", eu4_ostune::GetTopologyInfo().summary);
-            eu4_log::AppendLinePath(acfg.log_path, pbuf);
+                eng::cpu::IsLowRamMachine() ? 1 : 0, cf.has_avx2_full ? 1 : 0, cf.has_ssse3 ? 1 : 0);
+            eng::log::AppendLinePath(acfg.log_path, pbuf);
+            _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [OSTune] %s", eng::os::GetTopologyInfo().summary);
+            eng::log::AppendLinePath(acfg.log_path, pbuf);
             _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [CompatShield] %s", pe_id.summary);
-            eu4_log::AppendLinePath(acfg.log_path, pbuf);
+            eng::log::AppendLinePath(acfg.log_path, pbuf);
             if (used_dyn_sigs) {
                 _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, EU4_PERF_LOG_PREFIX " [SigEngine] %s", sig_rep.summary);
-                eu4_log::AppendLinePath(acfg.log_path, pbuf);
+                eng::log::AppendLinePath(acfg.log_path, pbuf);
                 const auto& scaps = sig_rep.caps;
                 const sig_engine::AnchorContract eu4_cap_contracts[] = {
                     { "sim_core",     sig_engine::EngineCapability::SimCore,          sig_engine::DeterminismProof::BitExact,                 true, true, false },
@@ -342,7 +343,7 @@ void InitPlugin(HMODULE hMod) {
                     cap_audit.all_mp_safe ? "OK" : "FAIL",
                     cap_audit.all_ironman_safe ? "OK" : "FAIL",
                     cap_audit.mp_ready_cap_mask);
-                eu4_log::AppendLinePath(acfg.log_path, pbuf);
+                eng::log::AppendLinePath(acfg.log_path, pbuf);
                 if (!scaps.var_accel) { acfg.fast_variables = false; acfg.fast_save_load = false; acfg.fast_localvar = false; }
                 if (!scaps.flag_accel) { acfg.simd_flags = false; }
                 if (!scaps.bytecode_effects) { acfg.bytecode_effects = false; acfg.x64_jit = false; acfg.fast_while_loop = false; }
@@ -359,7 +360,7 @@ void InitPlugin(HMODULE hMod) {
             } else {
                 _snprintf_s(pbuf, sizeof(pbuf), _TRUNCATE, "[Profile] %s", chosen_label);
             }
-            eu4_log::AppendLinePath(acfg.log_path, pbuf);
+            eng::log::AppendLinePath(acfg.log_path, pbuf);
         }
 
         g_active = {};
@@ -531,7 +532,7 @@ void InitPlugin(HMODULE hMod) {
             g_active.render = eu4_render::InitRenderAccel(eu4_base, rcfg);
 
             if (legacy_deep_probes) {
-                eu4_log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] deep_probes has been superseded by standalone pdx_xray.dll + probes.ini (Engine 5).");
+                eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] deep_probes has been superseded by standalone pdx_xray.dll + probes.ini (Engine 5).");
             }
 
             {
@@ -546,7 +547,7 @@ void InitPlugin(HMODULE hMod) {
                     scfg.mil_access_cache ? 1 : 0, scfg.fort_level_cache ? 1 : 0,
                     cmcfg.enabled ? 1 : 0, rcfg.enabled ? 1 : 0,
                     zcfg.enabled ? 1 : 0, g_active.mp_transfer ? 1 : 0, fcfg.enabled ? 1 : 0);
-                eu4_log::AppendLinePath(acfg.log_path, sbuf);
+                eng::log::AppendLinePath(acfg.log_path, sbuf);
             }
 
             // Must initialize AFTER var_accel (chains kVHookAnyProvTrig SemiJoin)
@@ -569,7 +570,7 @@ void InitPlugin(HMODULE hMod) {
 
         if (var_ok && !is_verify) {
             if (acfg.fast_slab_alloc) {
-                eu4_slab::SlabBinding sb{};
+                eng::slab::SlabBinding sb{};
                 sb.host_base            = eu4_base;
                 sb.host_name            = "eu4.exe";
                 sb.log_tag              = EU4_PERF_VERSION_TAG;
@@ -578,23 +579,23 @@ void InitPlugin(HMODULE hMod) {
                 sb.rva_iat_heap_free    = eu4::RVA_Iat_HeapFree;
                 sb.rva_iat_heap_realloc = eu4::RVA_Iat_HeapReAlloc;
                 sb.rva_iat_heap_size    = eu4::RVA_Iat_HeapSize;
-                g_active.slab_alloc = eu4_slab::InitSlabAllocator(sb, acfg.log_path);
+                g_active.slab_alloc = eng::slab::InitSlabAllocator(sb, acfg.log_path);
             }
             if (acfg.deep_xray) {
                 g_active.deep_xray = eu4_xray::InitDeepXRay(eu4_base, acfg.xray_path, acfg.log_path, eu4_accel::GetQpcToMs());
             }
             if (legacy_startup_xray) {
-                eu4_log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] startup_xray has been superseded by standalone pdx_xray.dll (Engine 5).");
+                eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] startup_xray has been superseded by standalone pdx_xray.dll (Engine 5).");
             }
         }
-        eu4_log::FlushAll();
+        eng::log::FlushAll();
     }
 }
 
 void ShutdownPlugin(bool process_terminating) {
     if (!g_initialized) return;
     if (process_terminating) {
-        eu4_log::NotifyProcessTerminating();
+        eng::log::NotifyProcessTerminating();
     }
 
     if (g_run_mode == RunMode::Verify || g_run_mode == RunMode::Accel) {
@@ -603,7 +604,7 @@ void ShutdownPlugin(bool process_terminating) {
 
         if (!process_terminating) {
             if (g_active.deep_xray)   eu4_xray::PreUnhookDeepXRay(false);
-            if (g_active.slab_alloc)  eu4_slab::ShutdownSlabAllocator();
+            if (g_active.slab_alloc)  eng::slab::ShutdownSlabAllocator();
             if (g_active.render)      eu4_render::PreUnhookRenderAccel(false);
             if (g_active.thread_pool) eu4_parpool::PreUnhookThreadPoolAccel(false);
             perf_hook::UninstallAllHooks();
@@ -612,7 +613,7 @@ void ShutdownPlugin(bool process_terminating) {
         }
 
         if (g_active.deep_xray)    eu4_xray::ShutdownDeepXRay(process_terminating);
-        if (g_active.slab_alloc)   eu4_slab::ShutdownSlabAllocator();
+        if (g_active.slab_alloc)   eng::slab::ShutdownSlabAllocator();
         if (g_active.mt_custom)    mt_custom::ShutdownMtCustom();
         if (g_active.render)       eu4_render::ShutdownRenderAccel(process_terminating);
         if (g_active.calcmod)      eu4_calcmod::ShutdownCalcModAccel(process_terminating);
@@ -629,8 +630,8 @@ void ShutdownPlugin(bool process_terminating) {
         if (g_active.var_accel)    eu4_accel::ShutdownVarAccel(process_terminating);
     }
 
-    eu4_compat::ShutdownCompatShield(process_terminating);
-    eu4_log::ShutdownAsyncLogger(process_terminating);
+    eng::compat::ShutdownCompatShield(process_terminating);
+    eng::log::ShutdownAsyncLogger(process_terminating);
     g_active = {};
     g_initialized = false;
 }

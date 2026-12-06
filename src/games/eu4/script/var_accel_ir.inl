@@ -1210,7 +1210,7 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
         if (ec == thresh) {
             uint8_t expected = 0;
             if (blk->jit_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-                JitBlockFn compiled = eu4_jit::CompileBlockToX64(blk->ops, blk->count);
+                JitBlockFn compiled = ckit::jit::CompileBlockToX64(blk->ops, blk->count);
                 blk->jit_fn.store(compiled, std::memory_order_release);
                 blk->jit_state.store(2, std::memory_order_release);
                 if (compiled) {
@@ -1589,7 +1589,7 @@ bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope) {
             uint8_t expected = 0;
             if (ct->jit_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
                 const bool direct_calls = !eu4_xray::IsDeepXRayEnabled();
-                JitTrigFn compiled = eu4_jit::CompileTriggerToX64(ct->ops, ct->count, direct_calls);
+                JitTrigFn compiled = ckit::jit::CompileTriggerToX64(ct->ops, ct->count, direct_calls);
                 ct->jit_fn.store(compiled, std::memory_order_release);
                 ct->jit_state.store(2, std::memory_order_release);
                 if (compiled) {

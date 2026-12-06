@@ -243,7 +243,7 @@ __declspec(noinline) void LogSimVerifyMismatch(std::atomic<uint64_t>& counter, u
     va_end(ap);
     char msg[260];
     sprintf_s(msg, "[SimCache VERIFY MISMATCH #%u] %s", n, detail);
-    eu4_log::AppendLinePath(g_cfg.log_path, msg);
+    eng::log::AppendLinePath(g_cfg.log_path, msg);
 }
 
 #define SC_HOT_INC(atom_var) do { \
@@ -3199,7 +3199,7 @@ void PollWorldInstanceChange(uintptr_t cur_world_ptr) {
                     EU4_PERF_LOG_PREFIX " [SessionReset] In-process world replaced (0x%llX -> 0x%llX); flushed all session caches.",
                     static_cast<unsigned long long>(prev),
                     static_cast<unsigned long long>(cur_world_ptr));
-                eu4_log::AppendLinePath(g_cfg.log_path, buf);
+                eng::log::AppendLinePath(g_cfg.log_path, buf);
             }
         }
     }
@@ -3471,7 +3471,7 @@ bool InitSimCache(uintptr_t eu4_base, const SimCacheConfig& cfg) {
             g_daily_prov2_installed  ? "OK" : "OFF",
             cfg.verify_mode          ? 1 : 0,
             cfg.log_bench            ? 1 : 0);
-        eu4_log::AppendLinePath(cfg.log_path, buf);
+        eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
     return g_rel_installed || g_dev_installed || g_prov_tp_installed || g_mil_installed || g_fort_installed ||

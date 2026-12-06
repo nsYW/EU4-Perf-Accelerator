@@ -488,7 +488,7 @@ void DumpFrameGovernorStats() {
         static_cast<unsigned long long>(s.bg_unthrottled_frames),
         static_cast<unsigned long long>(p.camera_events),
         static_cast<unsigned long long>(p.interactive_frames));
-    eu4_log::AppendLinePath(g_cfg.log_path, buf);
+    eng::log::AppendLinePath(g_cfg.log_path, buf);
 }
 
 bool InitFrameGovernor(uintptr_t eu4_base, const FrameGovernorConfig& cfg) {
@@ -567,7 +567,7 @@ bool InitFrameGovernor(uintptr_t eu4_base, const FrameGovernorConfig& cfg) {
             g_app_hooked ? "OK" : "OFF",
             g_yield_hooked ? "OK" : "OFF",
             g_render_hooked ? "OK" : "OFF");
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 
     return g_app_hooked || g_yield_hooked || g_render_hooked ||

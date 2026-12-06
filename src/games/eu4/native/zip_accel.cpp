@@ -168,7 +168,7 @@ int32_t __fastcall Hook_DeflateStream(
             static_cast<double>(comp_buf.size()) / (1024.0 * 1024.0),
             100.0 * static_cast<double>(comp_buf.size()) / static_cast<double>(src_buf.size()),
             dt_ms, level, final_crc);
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 
     return static_cast<int32_t>(comp_buf.size());
@@ -296,7 +296,7 @@ bool __fastcall Hook_ExtractFile(
             static_cast<double>(comp_size) / (1024.0 * 1024.0),
             static_cast<double>(uncomp_size) / (1024.0 * 1024.0),
             dt_ms, expected_crc);
-        eu4_log::AppendLinePath(g_cfg.log_path, buf);
+        eng::log::AppendLinePath(g_cfg.log_path, buf);
     }
 
     return true;
@@ -373,8 +373,8 @@ bool InitZipAccel(uintptr_t eu4_base, const ZipAccelConfig& cfg) {
             g_installed_deflate ? "OK" : "OFF",
             g_installed_extract ? "OK" : "OFF",
             cfg.max_threads,
-            eu4_cpu::IsLowRamMachine() ? " (low-RAM cap=2)" : "");
-        eu4_log::AppendLinePath(cfg.log_path, buf);
+            eng::cpu::IsLowRamMachine() ? " (low-RAM cap=2)" : "");
+        eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
     return g_installed_deflate || g_installed_extract;
