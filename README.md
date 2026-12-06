@@ -1,13 +1,13 @@
-# EU4 Performance Accelerator `v3.1.2` (Steam `1.37.5.0` / GOG `1.37.5.2` x64)
+# EU4 Performance Accelerator `v3.1.2` (`1.37.5 x64`)
 
 **English** | [简体中文](README_CN.md)
 
 [![Build & Test](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml)
-[![EU4 Version](https://img.shields.io/badge/EU4-Steam%201.37.5.0%20%7C%20GOG%201.37.5.2-blue)](#installation)
+[![EU4 Version](https://img.shields.io/badge/EU4-1.37.5%20x64%20(0--RVA)-blue)](#installation)
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
-A native Windows x64 C++ performance plugin for **Europa Universalis IV Steam `1.37.5.0` & GOG `1.37.5.2` (Windows x64 / Steam Proton)**.
+A native Windows x64 C++ performance plugin for **Europa Universalis IV `1.37.5` (Windows x64 / Steam Proton — Steam, GOG, Epic, and Extended-PE builds via default Pure 0-RVA dynamic resolution)**.
 
 It eliminates algorithmic, threading, script-interpreter, rendering-coupling, I/O, memory-allocation, and MP save-transfer bottlenecks inside the Clausewitz engine and script-heavy total conversions (**MEIOU & Taxes 3.0**, **Anbennar**, **Fengyun 2000**, **Voltaire's Nightmare**, and **Vanilla**), under strict compatibility guarantees:
 - Does not modify any base-game or mod `.txt` script files.
