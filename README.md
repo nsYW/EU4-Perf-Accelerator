@@ -137,6 +137,12 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
 24. **Tiered W^X Hook Engine, Third-Party Compat Shield, No-Restart Menu Guard & Win7-Clean Architecture**
     - **Paradox Limitation**: Naive inline detours collide with localization/third-party plugins, leave stale caches when returning to the main menu without restarting, or crash older CPUs and Windows 7 via stray AVX2 or Win8+ imports.
     - **Improvement**: Uses atomic `.rdata` VTable swaps + thread-suspended 5-byte near-jumps under `PAGE_EXECUTE_READ`, atomically falls back on non-ASCII/foreign hooks, resets session caches automatically via a world-pointer sentinel for seamless compatibility with no-restart menu patches (such as `EU4-Menu-Patch`), isolates `/arch:AVX2` to 2 runtime-dispatched TUs, and enforces zero Win8+ static imports.
+25. **Vanilla EU4 1.37.5 Use-After-Free (UAF) & Crash Shields (4 Paradox Engine Bugs Fixed)**
+    - **Paradox Limitation**: Vanilla EU4 `1.37.5` contains latent heap Use-After-Free and null-dereference bugs in diplomacy/UI cleanup that can cause deterministic CTDs (especially under strict allocators such as `mimalloc` or macOS/Linux heaps):
+      - **`SupportIndepUAFGuard`** (`CDependency::OnDisable`, `relation.cpp:1247`): Iterates a subject's support-independence linked list while freeing & rebuilding that same list inside the loop, reading a freed `next` pointer and passing `NULL` to `CSupportIndependence::Cancel` whenever a subject supported by 2+ nations has its overlord annexed. Fixed via 0-RVA stack-snapshot draining and null guarding.
+      - **`DiploUAFGuard`** (`CDiplomacyManager::AddActiveRelation`): Leaves dangling `CRelation*` pointers inside both countries' diplomacy tables when a duplicate active relation is rejected and deleted. Fixed by replacing the dead pointer with the live `CRelation*` in both countries' tables.
+      - **`BookmarkDiploUAFGuard`** (`CBookmarkDiplomacyCommand`): Retains a freed `CDependency*` pointer in a history command slot after a failed `AddDependency`, causing UAF when switching bookmarks/start dates or returning to the lobby. Fixed by validating vtable ownership and nulling failed slots.
+      - **`ObsCrashGuard`** (`CGovernmentMechanicsView` in observe mode): Guards against vanilla null-pointer crashes when updating government mechanics UI panels in observer mode.
 
 ---
 

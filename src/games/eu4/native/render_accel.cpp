@@ -8,6 +8,9 @@
 #include "eu4_helpers.h"
 #include "eu4_version.h"
 #include "async_log.h"
+#include "sig_engine.h"
+#include "x64_len_dec.h"
+#include "hook_util.h"
 
 #include <atomic>
 #include <cstdio>
@@ -29,6 +32,13 @@ using FnOutlinerUpd  = void(__fastcall*)(void* outliner);
 using FnGovMechUi         = void(__fastcall*)(void* ui);
 using FnDiploAddAct       = bool(__fastcall*)(void* mgr, void* rel, uint8_t flag);
 using FnBookmarkDiploExec = void(__fastcall*)(void* cmd, uint8_t forward);
+using FnDepDisable        = void(__fastcall*)(void* dep, uint8_t a2, uint8_t cancel_sup);
+using FnSupCancel         = void(__fastcall*)(void* sup_rel);
+using FnSupDtor           = void(__fastcall*)(void* sup_rel);
+using FnOpDeleteSized     = void(__fastcall*)(void* ptr, size_t bytes);
+using FnCtryNotifyRel     = void(__fastcall*)(void* ctry, const char* src_loc);
+using FnUpdateDiploCache  = void(__fastcall*)(void* sub_obj, uint8_t a2, uint8_t a3);
+using FnUpdateCtry28C0    = void(__fastcall*)(void* sub_obj);
 
 RenderAccelConfig g_cfg{};
 uintptr_t         g_eu4_base = 0;
@@ -39,8 +49,10 @@ bool              g_outliner_installed = false;
 bool              g_govmech_guard_installed = false;
 bool              g_diplo_uaf_guard_installed = false;
 bool              g_bookmark_uaf_guard_installed = false;
+bool              g_sup_indep_guard_installed = false;
 std::atomic<uint64_t> g_diplo_uaf_repaired{0};
 std::atomic<uint64_t> g_bookmark_uaf_guarded{0};
+std::atomic<uint64_t> g_sup_indep_guarded{0};
 thread_local int32_t  tl_bookmark_diplo_depth  = 0;
 thread_local void*    tl_bookmark_diplo_target = nullptr;
 thread_local bool     tl_bookmark_diplo_failed = false;
@@ -57,6 +69,28 @@ FnOutlinerUpd       g_orig_outliner       = nullptr;
 FnGovMechUi         g_orig_govmech        = nullptr;
 FnDiploAddAct       g_orig_diplo_add      = nullptr;
 FnBookmarkDiploExec g_orig_bookmark_diplo = nullptr;
+FnDepDisable        g_orig_dep_disable    = nullptr;
+
+struct SupportIndepGuardSpec {
+    uint32_t           fn_rva          = 0u;
+    uint32_t           off_sup_list    = 0u; // CCountry::supporters_head (0x19A0)
+    uint32_t           off_rel_tbl     = 0u; // CCountry::rel_entries     (0x1510)
+    uint32_t           off_sup_arr     = 0u; // CDiplomacy::sup_indep_arr (0x170)
+    uint32_t           off_sup_cnt     = 0u; // CDiplomacy::sup_indep_cnt (0x17C)
+    uint32_t           off_diplo_cache = 0u; // CCountry::+0x23C8
+    uint32_t           off_28c0        = 0u; // CCountry::+0x28C0
+    uint32_t           sup_obj_size    = 0u; // sizeof(CSupportIndependence) = 0x40
+    FnSupCancel        fn_cancel       = nullptr;
+    FnSupDtor          fn_dtor         = nullptr;
+    FnOpDeleteSized    fn_delete       = nullptr;
+    FnCtryNotifyRel    fn_notify       = nullptr;
+    FnUpdateDiploCache fn_upd_cache    = nullptr;
+    FnUpdateCtry28C0   fn_upd_28c0     = nullptr;
+    const char*        str_1247        = nullptr;
+    const char*        str_1248        = nullptr;
+    bool               ready           = false;
+};
+SupportIndepGuardSpec g_sup_guard{};
 
 using ckit::gfx_dx9::VbShadow;
 using ckit::gfx_dx9::TexShadow;
@@ -558,6 +592,373 @@ void __fastcall Hook_BookmarkDiploExec(void* cmd, uint8_t forward) {
     tl_bookmark_diplo_failed = prev_failed;
 }
 
+// Pure 0-RVA resolver for vanilla EU4 CDependency::OnDisable (relation.cpp:1247/1248).
+// Vanilla iterates `[vassal + 0x19A0]` (support-independence linked list) while calling
+// `UpdateCachedDiplomaticLists` (0x442FE0) inside the loop body, freeing the current node
+// before `mov rax, [rbx + 0x10]` — a deterministic UAF + NULL-deref crash when >=2 nations
+// support a subject's independence and its overlord is annexed.
+bool ResolveSupportIndepGuard(uintptr_t eu4_base, SupportIndepGuardSpec& out) {
+    out = SupportIndepGuardSpec{};
+    if (!eu4_base || eu4::RVA_g_CountryMgr == 0u) return false;
+
+    sig_engine::PeView pe;
+    if (!pe.InitFromMappedImage(eu4_base, true)) return false;
+
+    const uint32_t str1247_rva = pe.FindUniqueStringSuffixRdata("source\\relation.cpp:1247", 24u);
+    if (!str1247_rva || !pe.text.ptr || pe.text.SpanSize() < 16u) return false;
+
+    const uint8_t* const tb = pe.text.ptr;
+    const uint32_t tva = pe.text.va;
+    const uint32_t tsz = pe.text.SpanSize();
+
+    uint32_t lea_rva = 0u;
+    uint32_t lea_hits = 0u;
+    for (uint32_t i = 0u; i + 7u <= tsz; ++i) {
+        if (tb[i] == 0x48u && tb[i + 1u] == 0x8Du && tb[i + 2u] == 0x15u) {
+            int32_t rel = 0;
+            std::memcpy(&rel, tb + i + 3u, 4u);
+            const int64_t tgt = static_cast<int64_t>(tva + i + 7u) + static_cast<int64_t>(rel);
+            if (tgt == static_cast<int64_t>(str1247_rva)) {
+                lea_rva = tva + i;
+                ++lea_hits;
+                if (lea_hits > 1u) return false;
+            }
+        }
+    }
+    if (lea_hits != 1u || !lea_rva) return false;
+
+    uint32_t fn_beg = 0u, fn_end = 0u;
+    if (!pe.LookupFunction(lea_rva, fn_beg, fn_end) || fn_beg >= lea_rva || (fn_end - fn_beg) < 0x200u) {
+        return false;
+    }
+
+    const uint32_t pre_len = lea_rva - fn_beg;
+    if (pre_len < 0x60u || pre_len > 0x200u) return false;
+    const uint8_t* const fn_p = pe.RvaToPtr(fn_beg, pre_len);
+    if (!fn_p) return false;
+
+    uint32_t off_sup_list = 0u;
+    uint32_t off_rel_tbl  = 0u;
+    uint32_t off_sup_arr  = 0u;
+    uint32_t off_sup_cnt  = 0u;
+    uint32_t cancel_rva   = 0u;
+
+    for (uint32_t i = 0u; i < pre_len; ) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn_p + i, pre_len - i);
+        if (ins.len == 0u) break;
+        if (!off_sup_list && ins.len == 7u &&
+            fn_p[i] == 0x48u && fn_p[i + 1u] == 0x8Bu && fn_p[i + 2u] == 0x9Eu) {
+            std::memcpy(&off_sup_list, fn_p + i + 3u, 4u);
+        } else if (!off_rel_tbl && ins.len == 7u &&
+                   fn_p[i] == 0x48u && fn_p[i + 1u] == 0x8Bu && fn_p[i + 2u] == 0x82u) {
+            std::memcpy(&off_rel_tbl, fn_p + i + 3u, 4u);
+        } else if (!off_sup_arr && ins.len == 7u &&
+                   fn_p[i] == 0x49u && fn_p[i + 1u] == 0x8Bu && fn_p[i + 2u] == 0x88u) {
+            std::memcpy(&off_sup_arr, fn_p + i + 3u, 4u);
+        } else if (!off_sup_cnt && ins.len == 7u &&
+                   fn_p[i] == 0x49u && fn_p[i + 1u] == 0x63u && fn_p[i + 2u] == 0x90u) {
+            std::memcpy(&off_sup_cnt, fn_p + i + 3u, 4u);
+        } else if (ins.len == 2u && fn_p[i] == 0x33u && fn_p[i + 1u] == 0xC9u && i + 7u <= pre_len &&
+                   fn_p[i + 2u] == 0xE8u) {
+            int32_t rel = 0;
+            std::memcpy(&rel, fn_p + i + 3u, 4u);
+            const int64_t tgt = static_cast<int64_t>(fn_beg + i + 7u) + static_cast<int64_t>(rel);
+            if (tgt > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt))) {
+                cancel_rva = static_cast<uint32_t>(tgt);
+            }
+        }
+        i += ins.len;
+    }
+    if (!off_sup_list || !off_rel_tbl || !off_sup_arr || off_sup_cnt != off_sup_arr + 0x0Cu || !cancel_rva) {
+        return false;
+    }
+
+    const uint32_t post_max = (fn_end - lea_rva > 0x180u) ? 0x180u : (fn_end - lea_rva);
+    const uint8_t* const post_p = pe.RvaToPtr(lea_rva, post_max);
+    if (!post_p) return false;
+
+    uint32_t notify_rva    = 0u;
+    uint32_t str1248_rva   = 0u;
+    uint32_t off_23c8      = 0u;
+    uint32_t upd_cache_rva = 0u;
+    uint32_t off_28c0      = 0u;
+    uint32_t upd_28c0_rva  = 0u;
+    uint32_t uaf_off       = 0u;
+    uint32_t dtor_rva      = 0u;
+    uint32_t delete_rva    = 0u;
+    uint32_t obj_size      = 0u;
+
+    for (uint32_t i = 7u; i < post_max; ) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(post_p + i, post_max - i);
+        if (ins.len == 0u) break;
+
+        if (!notify_rva && i <= 24u && ins.is_direct_call_rel32) {
+            const int64_t tgt = static_cast<int64_t>(lea_rva + i + ins.len) + static_cast<int64_t>(ins.rel32);
+            if (tgt > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt))) {
+                notify_rva = static_cast<uint32_t>(tgt);
+            }
+        }
+        if (!str1248_rva && i <= 64u && ins.len == 7u &&
+            post_p[i] == 0x48u && post_p[i + 1u] == 0x8Du && post_p[i + 2u] == 0x15u) {
+            const int64_t tgt = static_cast<int64_t>(lea_rva + i + 7u) + static_cast<int64_t>(ins.disp32);
+            if (tgt > 0 && pe.IsRdataRva(static_cast<uint32_t>(tgt), 18u)) {
+                const uint8_t* sp = pe.RvaToPtr(static_cast<uint32_t>(tgt), 18u);
+                if (sp && std::strstr(reinterpret_cast<const char*>(sp), "relation.cpp:1248") != nullptr) {
+                    str1248_rva = static_cast<uint32_t>(tgt);
+                }
+            }
+        }
+        if (!upd_cache_rva && ins.len == 7u && i + 12u <= post_max &&
+            post_p[i] == 0x48u && post_p[i + 1u] == 0x8Bu && post_p[i + 2u] == 0x89u && post_p[i + 7u] == 0xE8u) {
+            uint32_t disp = 0u;
+            int32_t rel = 0;
+            std::memcpy(&disp, post_p + i + 3u, 4u);
+            std::memcpy(&rel, post_p + i + 8u, 4u);
+            const int64_t tgt = static_cast<int64_t>(lea_rva + i + 12u) + static_cast<int64_t>(rel);
+            if (disp >= 0x1000u && disp < 0x10000u && tgt > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt))) {
+                off_23c8      = disp;
+                upd_cache_rva = static_cast<uint32_t>(tgt);
+            }
+        }
+        if (upd_cache_rva && !upd_28c0_rva && ins.len == 7u && i + 12u <= post_max &&
+            post_p[i] == 0x48u && post_p[i + 1u] == 0x81u && post_p[i + 2u] == 0xC1u && post_p[i + 7u] == 0xE8u) {
+            uint32_t disp = 0u;
+            int32_t rel = 0;
+            std::memcpy(&disp, post_p + i + 3u, 4u);
+            std::memcpy(&rel, post_p + i + 8u, 4u);
+            const int64_t tgt = static_cast<int64_t>(lea_rva + i + 12u) + static_cast<int64_t>(rel);
+            if (disp >= 0x1000u && disp < 0x10000u && tgt > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt))) {
+                off_28c0     = disp;
+                upd_28c0_rva = static_cast<uint32_t>(tgt);
+            }
+        }
+        if (upd_28c0_rva && !uaf_off && ins.len == 4u && i + 10u <= post_max &&
+            post_p[i] == 0x48u && post_p[i + 1u] == 0x8Bu && post_p[i + 2u] == 0x43u && post_p[i + 3u] == 0x10u &&
+            post_p[i + 4u] == 0x48u && post_p[i + 5u] == 0x8Bu && post_p[i + 6u] == 0xD8u &&
+            post_p[i + 7u] == 0x48u && post_p[i + 8u] == 0x85u && post_p[i + 9u] == 0xC0u) {
+            uaf_off = i;
+        }
+        if (uaf_off && !dtor_rva && i >= uaf_off + 10u && ins.len == 4u && i + 40u <= post_max &&
+            post_p[i] == 0x48u && post_p[i + 1u] == 0x8Bu && post_p[i + 2u] == 0x79u && post_p[i + 3u] == 0x08u &&
+            post_p[i + 4u] == 0x48u && post_p[i + 5u] == 0x8Bu && post_p[i + 6u] == 0xCFu && post_p[i + 7u] == 0xE8u) {
+            int32_t r_can = 0;
+            std::memcpy(&r_can, post_p + i + 8u, 4u);
+            if (static_cast<int64_t>(lea_rva + i + 12u) + r_can == static_cast<int64_t>(cancel_rva)) {
+                uint32_t p = i + 12u;
+                if (post_p[p] == 0x48u && post_p[p + 1u] == 0x85u && post_p[p + 2u] == 0xFFu) {
+                    p += 3u;
+                    if (post_p[p] == 0x0Fu && post_p[p + 1u] == 0x84u) p += 6u;
+                    else if (post_p[p] == 0x74u) p += 2u;
+                    else p = post_max;
+                } else {
+                    p = post_max;
+                }
+                if (p + 21u <= post_max &&
+                    post_p[p] == 0x48u && post_p[p + 1u] == 0x8Bu && post_p[p + 2u] == 0xCFu && post_p[p + 3u] == 0xE8u &&
+                    post_p[p + 8u] == 0xBAu &&
+                    post_p[p + 13u] == 0x48u && post_p[p + 14u] == 0x8Bu && post_p[p + 15u] == 0xCFu && post_p[p + 16u] == 0xE8u) {
+                    int32_t r_dtor = 0, r_del = 0;
+                    std::memcpy(&r_dtor, post_p + p + 4u, 4u);
+                    std::memcpy(&obj_size, post_p + p + 9u, 4u);
+                    std::memcpy(&r_del, post_p + p + 17u, 4u);
+                    const int64_t t_dtor = static_cast<int64_t>(lea_rva + p + 8u) + r_dtor;
+                    const int64_t t_del  = static_cast<int64_t>(lea_rva + p + 21u) + r_del;
+                    if (t_dtor > 0 && t_del > 0 && obj_size >= 0x20u && obj_size <= 0x200u &&
+                        pe.IsTextRva(static_cast<uint32_t>(t_dtor)) && pe.IsTextRva(static_cast<uint32_t>(t_del))) {
+                        dtor_rva   = static_cast<uint32_t>(t_dtor);
+                        delete_rva = static_cast<uint32_t>(t_del);
+                    }
+                }
+            }
+        }
+        i += ins.len;
+    }
+    if (!notify_rva || !str1248_rva || !off_23c8 || !upd_cache_rva || !off_28c0 || !upd_28c0_rva ||
+        !uaf_off || !dtor_rva || !delete_rva || !obj_size) {
+        return false;
+    }
+
+    out.fn_rva          = fn_beg;
+    out.off_sup_list    = off_sup_list;
+    out.off_rel_tbl     = off_rel_tbl;
+    out.off_sup_arr     = off_sup_arr;
+    out.off_sup_cnt     = off_sup_cnt;
+    out.off_diplo_cache = off_23c8;
+    out.off_28c0        = off_28c0;
+    out.sup_obj_size    = obj_size;
+    out.fn_cancel       = reinterpret_cast<FnSupCancel>(eu4_base + cancel_rva);
+    out.fn_dtor         = reinterpret_cast<FnSupDtor>(eu4_base + dtor_rva);
+    out.fn_delete       = reinterpret_cast<FnOpDeleteSized>(eu4_base + delete_rva);
+    out.fn_notify       = reinterpret_cast<FnCtryNotifyRel>(eu4_base + notify_rva);
+    out.fn_upd_cache    = reinterpret_cast<FnUpdateDiploCache>(eu4_base + upd_cache_rva);
+    out.fn_upd_28c0     = reinterpret_cast<FnUpdateCtry28C0>(eu4_base + upd_28c0_rva);
+    out.str_1247        = reinterpret_cast<const char*>(eu4_base + str1247_rva);
+    out.str_1248        = reinterpret_cast<const char*>(eu4_base + str1248_rva);
+    out.ready           = true;
+    return true;
+}
+
+void __fastcall Hook_SupportIndepUAFGuard(void* dep, uint8_t a2, uint8_t cancel_sup) {
+    if (!dep || cancel_sup == 0u || !g_sup_guard.ready || !g_eu4_base) {
+        g_orig_dep_disable(dep, a2, cancel_sup);
+        return;
+    }
+
+    uintptr_t cm = 0;
+    if (!eu4::SafeReadPod(g_eu4_base + eu4::RVA_g_CountryMgr, cm) || !cm) {
+        g_orig_dep_disable(dep, a2, cancel_sup);
+        return;
+    }
+
+    uint64_t vassal_tag = 0;
+    if (!eu4::SafeReadPod(reinterpret_cast<uintptr_t>(dep) + 0x18u, vassal_tag)) {
+        g_orig_dep_disable(dep, a2, cancel_sup);
+        return;
+    }
+    const int16_t vassal_cid = static_cast<int16_t>(vassal_tag >> 32);
+
+    auto read_country = [&](int16_t cid) -> uintptr_t {
+        uintptr_t c_arr = 0;
+        int32_t c_cnt = 0;
+        if (!eu4::SafeReadPod(cm + eu4::OFF_CountryMgr_Array, c_arr) ||
+            !eu4::SafeReadPod(cm + eu4::OFF_CountryMgr_Array + 0x0Cu, c_cnt) ||
+            !c_arr || cid < 0 || cid >= c_cnt) {
+            return 0u;
+        }
+        uintptr_t cptr = 0;
+        if (!eu4::SafeReadPod(c_arr + static_cast<size_t>(cid) * 8u, cptr)) return 0u;
+        return cptr;
+    };
+
+    const uintptr_t vassal = read_country(vassal_cid);
+    if (!vassal) {
+        g_orig_dep_disable(dep, a2, cancel_sup);
+        return;
+    }
+
+    uintptr_t head = 0;
+    if (!eu4::SafeReadPod(vassal + g_sup_guard.off_sup_list, head) || !head) {
+        g_orig_dep_disable(dep, a2, cancel_sup);
+        return;
+    }
+
+    // Drain the support-independence list safely from a stack snapshot BEFORE entering
+    // vanilla's buggy linked-list loop (0xA6196D..0xA61AE1) that dereferences freed nodes.
+    int32_t total_cancelled = 0;
+    int32_t null_skipped = 0;
+    uintptr_t prev_head = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        if (!eu4::SafeReadPod(vassal + g_sup_guard.off_sup_list, head) || !head) break;
+        if (head == prev_head) break;
+        prev_head = head;
+
+        int16_t snap[128];
+        int32_t n_snap = 0;
+        uintptr_t node = head;
+        while (node && n_snap < 128) {
+            uint64_t stag = 0;
+            uintptr_t next_node = 0;
+            if (!eu4::SafeReadPod(node, stag)) break;
+            snap[n_snap++] = static_cast<int16_t>(stag >> 32);
+            if (!eu4::SafeReadPod(node + 0x10u, next_node) || next_node == node) break;
+            node = next_node;
+        }
+        if (n_snap == 0) break;
+
+        for (int32_t k = 0; k < n_snap; ++k) {
+            const int16_t sup_cid = snap[k];
+            const uintptr_t sup_c = read_country(sup_cid);
+            if (!sup_c) continue;
+
+            // Exact lookup matching 0xA61996..0xA619E3
+            void* sup_rel = nullptr;
+            uintptr_t rel_tbl = 0;
+            if (eu4::SafeReadPod(sup_c + g_sup_guard.off_rel_tbl, rel_tbl) && rel_tbl) {
+                const uintptr_t rel_ent = rel_tbl + static_cast<size_t>(vassal_cid) * 0x48u;
+                uintptr_t diplo = 0;
+                uint64_t ent_tag = 0;
+                if (eu4::SafeReadPod(rel_ent, diplo) && diplo &&
+                    eu4::SafeReadPod(rel_ent + 0x10u, ent_tag)) {
+                    const int32_t want_cid = static_cast<int32_t>(static_cast<int16_t>(ent_tag >> 32));
+                    uintptr_t arr_data = 0;
+                    int32_t arr_cnt = 0;
+                    if (eu4::SafeReadPod(diplo + g_sup_guard.off_sup_arr, arr_data) &&
+                        eu4::SafeReadPod(diplo + g_sup_guard.off_sup_cnt, arr_cnt) &&
+                        arr_data && arr_cnt > 0 && arr_cnt <= 4096) {
+                        for (int32_t i = 0; i < arr_cnt; ++i) {
+                            const uintptr_t elem = arr_data + static_cast<size_t>(i) * 16u;
+                            int32_t ecid = -1;
+                            uintptr_t eptr = 0;
+                            if (eu4::SafeReadPod(elem, ecid) && ecid == want_cid &&
+                                eu4::SafeReadPod(elem + 8u, eptr)) {
+                                sup_rel = reinterpret_cast<void*>(eptr);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!sup_rel) {
+                ++null_skipped;
+                continue;
+            }
+
+            g_sup_guard.fn_cancel(sup_rel);
+            g_sup_guard.fn_dtor(sup_rel);
+            g_sup_guard.fn_delete(sup_rel, g_sup_guard.sup_obj_size);
+            ++total_cancelled;
+
+            // Exact 6 vanilla post-cancel updates (0xA619EC..0xA61AC9)
+            if (const uintptr_t c1 = read_country(sup_cid)) {
+                g_sup_guard.fn_notify(reinterpret_cast<void*>(c1), g_sup_guard.str_1247);
+            }
+            if (const uintptr_t c2 = read_country(vassal_cid)) {
+                g_sup_guard.fn_notify(reinterpret_cast<void*>(c2), g_sup_guard.str_1248);
+            }
+            if (const uintptr_t c1 = read_country(sup_cid)) {
+                uintptr_t sub1 = 0;
+                if (eu4::SafeReadPod(c1 + g_sup_guard.off_diplo_cache, sub1) && sub1) {
+                    g_sup_guard.fn_upd_cache(reinterpret_cast<void*>(sub1), 1u, 0u);
+                }
+            }
+            if (const uintptr_t c2 = read_country(vassal_cid)) {
+                uintptr_t sub2 = 0;
+                if (eu4::SafeReadPod(c2 + g_sup_guard.off_diplo_cache, sub2) && sub2) {
+                    g_sup_guard.fn_upd_cache(reinterpret_cast<void*>(sub2), 1u, 0u);
+                }
+            }
+            if (const uintptr_t c1 = read_country(sup_cid)) {
+                g_sup_guard.fn_upd_28c0(reinterpret_cast<void*>(c1 + g_sup_guard.off_28c0));
+            }
+            if (const uintptr_t c2 = read_country(vassal_cid)) {
+                g_sup_guard.fn_upd_28c0(reinterpret_cast<void*>(c2 + g_sup_guard.off_28c0));
+            }
+        }
+        if (n_snap < 128) break;
+    }
+
+    if (total_cancelled > 0 || null_skipped > 0) {
+        const uint64_t total = g_sup_indep_guarded.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (g_cfg.log_path[0] && total <= 16u) {
+            char buf[240];
+            sprintf_s(buf, EU4_PERF_LOG_PREFIX " [SupportIndepUAFGuard] Safely drained subject support-independence list (vassal=%d, cancelled=%d, null_guarded=%d, total=%llu)",
+                      static_cast<int>(vassal_cid), total_cancelled, null_skipped,
+                      static_cast<unsigned long long>(total));
+            eng::log::AppendLinePath(g_cfg.log_path, buf);
+        }
+    }
+
+    // Now [vassal + 0x19A0] is empty so vanilla skips 0xA6196D..0xA61AE1 while preserving
+    // original `cancel_sup` (r12b) for downstream 0xA61C80. If any ghost node remained,
+    // pass 0 as a last-resort anti-crash guard.
+    uintptr_t rem_head = 0;
+    const uint8_t pass_flag = (eu4::SafeReadPod(vassal + g_sup_guard.off_sup_list, rem_head) && rem_head != 0u)
+                                  ? 0u
+                                  : cancel_sup;
+    g_orig_dep_disable(dep, a2, pass_flag);
+}
+
 template <typename FnPtr>
 inline bool SwapDataTableSlot(uintptr_t slot_rva, uintptr_t expected_rva, FnPtr detour, FnPtr* out_orig) {
     return ckit::gfx_dx9::SwapDataTableSlot(g_eu4_base, slot_rva, expected_rva, detour, out_orig);
@@ -639,22 +1040,41 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
             g_bookmark_uaf_guard_installed = eu4::InstallNear5Typed(
                 eu4_base, eu4::kHookBookmarkDiploExec, &Hook_BookmarkDiploExec, &g_orig_bookmark_diplo);
         }
+        if (ResolveSupportIndepGuard(eu4_base, g_sup_guard) && g_sup_guard.ready) {
+            const uintptr_t addr = eu4_base + g_sup_guard.fn_rva;
+            const uint8_t* fn_bytes = reinterpret_cast<const uint8_t*>(addr);
+            const size_t near_len = sig_x64::AutoComputeNearLen(fn_bytes, 24u, 5u);
+            const size_t abs_len  = sig_x64::AutoComputeNearLen(fn_bytes, 24u, 14u);
+            void* orig = nullptr;
+            if (near_len >= 5u &&
+                eng::patch::InstallInlineAuto("SupportIndep_Disable",
+                                              addr,
+                                              near_len,
+                                              abs_len ? abs_len : 15u,
+                                              reinterpret_cast<void*>(&Hook_SupportIndepUAFGuard),
+                                              &orig)) {
+                g_orig_dep_disable = reinterpret_cast<FnDepDisable>(orig);
+                g_sup_indep_guard_installed = true;
+            }
+        }
     }
 
     if (cfg.log_path[0]) {
-        char buf[380];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s",
+        char buf[420];
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s, SupportIndepUAFGuard=%s",
                   g_d3d9_installed ? "OK" : "OFF",
                   g_outliner_installed ? "OK" : "OFF",
                   cfg.outliner_min_ms,
                   cfg.disable_vsync_stall ? 1 : 0,
                   g_govmech_guard_installed ? "OK" : "OFF",
                   g_diplo_uaf_guard_installed ? "OK" : "OFF",
-                  g_bookmark_uaf_guard_installed ? "OK" : "OFF");
+                  g_bookmark_uaf_guard_installed ? "OK" : "OFF",
+                  g_sup_indep_guard_installed ? "OK" : "OFF");
         eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
-    return g_d3d9_installed || g_outliner_installed || g_govmech_guard_installed || g_diplo_uaf_guard_installed;
+    return g_d3d9_installed || g_outliner_installed || g_govmech_guard_installed ||
+           g_diplo_uaf_guard_installed || g_sup_indep_guard_installed;
 }
 
 void PreUnhookRenderAccel(bool process_terminating) {
@@ -679,6 +1099,7 @@ void ShutdownRenderAccel(bool process_terminating) {
     g_outliner_installed = false;
     g_govmech_guard_installed = false;
     g_diplo_uaf_guard_installed = false;
+    g_sup_indep_guard_installed = false;
 }
 
 RenderAccelStats GetRenderAccelStats() {

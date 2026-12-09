@@ -137,6 +137,12 @@
 24. **分级 W^X 钩子、第三方插件兼容护盾、免重启退主菜单哨兵与 Win7 纯净架构**
     - **Paradox 局限**：粗暴内联钩子易与汉化/第三方插件冲突、免重启退回主菜单时残留旧局缓存，或因误混 AVX2/Win8+ 导入导致老 CPU 与 Win7 闪退。
     - **改进**：采用 `.rdata` 原子虚表替换 + 挂起线程 5 字节近跳（全程 `PAGE_EXECUTE_READ`），遇非 ASCII 与第三方钩子原子回退，内置世界指针重置哨兵无缝兼容免重启退主菜单补丁（如 `EU4-Menu-Patch`），`/arch:AVX2` 严控在 2 个运行时派发 TU，全库零 Win8+ 静态导入。
+25. **原版 EU4 1.37.5 内存释放后使用（UAF）与防崩护盾（修复 4 个 P 社原版引擎 Bug）**
+    - **Paradox 局限**：EU4 `1.37.5` 原版外交与 UI 清理逻辑中潜伏着多处 Use-After-Free 与空指针解引用缺陷，在严格内存分配器（如 `mimalloc` 或 macOS/Linux 堆）下会稳定触发闪退：
+      - **`SupportIndepUAFGuard`**（`CDependency::OnDisable`，`relation.cpp:1247`）：原版在遍历附庸国“支持独立者链表”的同时于循环内部释放并重建该链表，导致继续读取已释放节点的 `next` 指针并向 `CSupportIndependence::Cancel` 传入 `NULL`，从而在**附庸被 2 个及以上国家支持独立且宗主被吞并**时必现闪退。现以纯 0-RVA 栈快照安全排空链表并加空指针防崩守卫根治。
+      - **`DiploUAFGuard`**（`CDiplomacyManager::AddActiveRelation`）：重复激活外交关系被拒绝并销毁后，原版未清理已写入双方国家外交表中的失效 `CRelation*` 悬空指针。现自动定位并替换为存活关系指针，杜绝悬空 UAF。
+      - **`BookmarkDiploUAFGuard`**（`CBookmarkDiplomacyCommand`）：历史/书签依赖关系添加失败销毁后，历史命令槽位仍保留已释放的 `CDependency*` 悬空指针，在切换剧本时间线或退回大厅时触发 UAF。现校验虚表归属并在失败时自动置空。
+      - **`ObsCrashGuard`**（观战模式政体机制 UI）：拦截原版观战模式下刷新政体机制界面时的空指针解引用闪退。
 
 ---
 
