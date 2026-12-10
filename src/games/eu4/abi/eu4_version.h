@@ -4,6 +4,6 @@
 #define EU4_PERF_VERSION_MINOR 1
 #define EU4_PERF_VERSION_PATCH 2
 
-#define EU4_PERF_VERSION_STR   "3.1.2"
-#define EU4_PERF_VERSION_TAG   "v3.1.2"
-#define EU4_PERF_LOG_PREFIX    "[v3.1.2]"
+#define EU4_PERF_VERSION_STR   "3.2.0"
+#define EU4_PERF_VERSION_TAG   "v3.2.0"
+#define EU4_PERF_LOG_PREFIX    "[v3.2.0]"
