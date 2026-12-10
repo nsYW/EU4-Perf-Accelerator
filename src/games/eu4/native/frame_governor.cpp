@@ -164,8 +164,10 @@ bool ShouldSkipForegroundVisuals(void* idler, double now_ms) {
     if (!g_gov.ShouldSkipForegroundVisuals(now_ms)) {
         return false;
     }
-    const uint32_t target_ms = g_gov.recommended_present_interval_ms(
-        now_us, static_cast<uint32_t>(g_cfg.fg_speed5_render_ms), 16u);
+    const uint32_t idle_ms = static_cast<uint32_t>(g_cfg.fg_speed5_render_ms);
+    const uint32_t max_ms  = (idle_ms < 125u) ? 125u : idle_ms;
+    const uint32_t target_ms = g_gov.ComputeAdaptiveIntervalMs(
+        now_us, idle_ms, max_ms, 16u);
     const uint64_t last_us = g_last_render_done_us.load(std::memory_order_relaxed);
     if (last_us > 0ULL && now_us >= last_us) {
         return (now_us - last_us) < (static_cast<uint64_t>(target_ms) * 1000ULL);
