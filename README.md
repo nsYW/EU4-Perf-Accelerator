@@ -97,9 +97,9 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
 12. **Interned `FlatTable` Variable Store & `FastSaveLoad` (`Read` + `FastSaveWrite`)**
     - **Paradox Limitation**: `CVariables` stores every variable in a heap-allocated `std::map<std::string, CFixedPoint>` red-black tree, turning script math and saving/loading 12M variables into pointer chasing and tree rebalancing.
     - **Improvement**: Interns AST names to `uint16_t` IDs in chunked `O(1)` `FlatTable` arrays with zero-heap `variable_arithmetic_trigger` stack overlays and direct sorted save streaming (`12M` vars in `~185–230 ms`).
-13. **Micro-IR Bytecode & Tiered Native x64 JIT Compiler (W^X)**
-    - **Paradox Limitation**: Evaluating deeply nested `if / while / AND / OR / NOT` script ASTs incurs heavy virtual dispatch, repeated scope lookups, and slow software fixed-point division/rounding.
-    - **Improvement**: Lowers hot trigger/effect trees and whole loops into `MicroOp[]` IR and compiles them onto dual-mapped `PAGE_EXECUTE_READ` x64 slabs with Z3-proved Granlund-Montgomery magic division, `FixedSqrt`, and zero-frame native trigger evaluators.
+13. **Micro-IR Bytecode & Tiered Native x64 JIT Compiler (W^X + SSA/GVN Linear-Scan)**
+    - **Paradox Limitation**: Evaluating deeply nested `if / while / AND / OR / NOT` script ASTs incurs heavy virtual dispatch, repeated scope lookups, redundant subexpressions, and slow software fixed-point division/rounding.
+    - **Improvement**: Lowers hot trigger/effect trees and whole loops into `MicroOp[]` IR and compiles them onto dual-mapped `PAGE_EXECUTE_READ` x64 slabs with **SSA + Global Value Numbering (GVN) + Linear-Scan register allocation (`SsaGvnLinearScan`)** automatically engaged on `>= 16`-op compound blocks, alongside Z3-proved Granlund-Montgomery magic division, `FixedSqrt`, and zero-frame native trigger evaluators.
 14. **Multi-Dimensional K-SWI 256-Bit Bitset Indexes (13D/20D/24D) & 1-Witness Event Shortcut**
     - **Paradox Limitation**: Every tick linearly evaluates hundreds of mercenaries, triggered modifiers, estate privileges, government names, disasters, and province MTTH events whose conditions are already falsified by static state.
     - **Improvement**: Indexes all candidate pools with Z3-proved AVX2 256-bit inverted bitmasks (`K-SWI`) and a 1-witness event short-circuit, skipping `85%–99%` of impossible evaluations before entering script ASTs.
@@ -123,9 +123,9 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
 20. **Wire-Compatible MP Savefile & Hotjoin Transfer Accelerator (`M1–M5`)**
     - **Paradox Limitation**: EU4 transfers MP saves stop-and-wait (`W=1`), hits a `1 MB` packet-loss cliff on saves `>74 MB`, suffers Steam/Nakama Nagle/flush stalls, decodes Base64 blobs in $O(N^2)$, and sends `HotJoinData` uncompressed.
     - **Improvement**: Adds a bounded sliding window with backpressure backoff, adaptive transport-aware chunk sizing, zero-Nagle immediate flush, `O(N)` Base64 blob reading, and vanilla-compatible PKZIP 2.0 parallel `HotJoinData` compression (`_bCompressed=1`).
-21. **Input-First Speed-5 Frame Governor, 4-HUD Skip & D3D9 State Shadowing**
+21. **Closed-Loop IMC-PI / $C^2$ Minimum-Jerk Speed-5 Frame Governor, 4-HUD Skip & D3D9 State Shadowing**
     - **Paradox Limitation**: At Speed 5, the main thread renders redundant intermediate frames and rebuilds Alert/TopBar/HRE/Outliner HUD widgets and D3D9 states every single game day, while camera panning stalls behind heavy ticks.
-    - **Improvement**: Throttles idle Speed-5 rendering to ~15 FPS with `0ms` Input-First camera wake and smooth pacing (100% SP/MP safe), skips `46%–61%` of transient HUD rebuilds under 6 Ironman/MP/device guards, and deduplicates D3D9 state calls via 0-byte `.text` shadowing.
+    - **Improvement**: Feeds live render-pass duration (`RecordFrameRenderUs`) into a closed-loop **IMC-PI + $C^2$ Minimum-Jerk + 40-byte $P^2$ `p95` quantile** governor that throttles idle Speed-5 rendering smoothly with `0ms` Input-First camera wake (100% SP/MP safe), skips `46%–61%` of transient HUD rebuilds under 6 Ironman/MP/device guards, and deduplicates D3D9 state calls via 0-byte `.text` shadowing.
 22. **Lock-Free `mimalloc v2.1.9` Allocator Shield**
     - **Paradox Limitation**: High-frequency script, modifier, and parser heap allocations contend heavily on Windows CRT heap locks.
     - **Improvement**: Routes `eu4.exe`'s 4 heap IAT slots to lock-free Microsoft `mimalloc v2.1.9` behind an `ntdll!Rtl*Heap` cross-DLL shield with `<=8 GB` low-RAM safeguards.
@@ -133,7 +133,7 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
 ### 4. Platform Compatibility, Dynamic Signatures & Safety
 23. **Pure 0-RVA Dynamic PE Signature Engine (`SigEngine`) & Steam/GOG Dual Support**
     - **Paradox Limitation**: Hardcoded RVAs break across Steam/GOG executables, extended-PE mods, and minor patches.
-    - **Improvement**: Defaults to pure 0-RVA dynamic resolution (`use_dynamic_sigs = 1`) via CTFI reflection, `.pdata` anchors, call-graph walks, capability contracts, and disk caching (`676/676` symbols, `11/11` offsets, `156/156` hooks in `~1.2–2 ms` warm) with per-subsystem graceful degradation across Steam `1.37.5.0` and GOG `1.37.5.2`.
+    - **Improvement**: Defaults to pure 0-RVA dynamic resolution (`use_dynamic_sigs = 1`) backed by single-pass `BuildUnifiedCodeIndex`, entropy-minimizing batched 2-byte rare-anchor `ParallelRawAobCache`, CTFI reflection, `.pdata` anchors, `CallGraphCSR` walks, capability contracts, and disk caching (`676/676` symbols, `11/11` offsets, `156/156` hooks in `~1.2–2 ms` warm) with per-subsystem graceful degradation across Steam `1.37.5.0` and GOG `1.37.5.2`.
 24. **Tiered W^X Hook Engine, Third-Party Compat Shield, No-Restart Menu Guard & Win7-Clean Architecture**
     - **Paradox Limitation**: Naive inline detours collide with localization/third-party plugins, leave stale caches when returning to the main menu without restarting, or crash older CPUs and Windows 7 via stray AVX2 or Win8+ imports.
     - **Improvement**: Uses atomic `.rdata` VTable swaps + thread-suspended 5-byte near-jumps under `PAGE_EXECUTE_READ`, atomically falls back on non-ASCII/foreign hooks, resets session caches automatically via a world-pointer sentinel for seamless compatibility with no-restart menu patches (such as `EU4-Menu-Patch`), isolates `/arch:AVX2` to 2 runtime-dispatched TUs, and enforces zero Win8+ static imports.
@@ -214,9 +214,9 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
   - **Anbennar**: Audited all **7,038 provinces** (racial minorities, province flags/modifiers/variables, ownership/dev) and **1,872 countries** (`58,133` country variables, `7,280` modifiers) → **0 systematic discrepancies**.
 - **5 Automated Offline & Formal Gates (100% Green)**:
   - `test_engines_standalone.exe` & `test_offline.exe`: Standalone 4-engine tests (incl. `AtomicEpochBitCache` 4-thread stress), `676/676` Dynamic SigEngine resolution (`Steam 1.37.5.0` & `GOG 1.37.5.2`), `108,028` JIT checks, AVX2 guard-page/CRLF fuzzing, 500K fixed-point fuzzing, 8T `zlib-ng`/`libdeflate` & PKZIP 2.0 hotjoin round-trips, MP sliding-window state machine, 16-thread `mimalloc` stress, and all `17` `version.dll` proxy exports.
-  - `tools/audit_hook_boundaries.py`: Capstone x64 disassembly audit of all **`156/156`** production inline `HookSpec` entries (`0` misaligned lengths, `0` RIP-relative/branch hazards).
+  - `tools/audit_hook_boundaries.py`: Automated x64 instruction-boundary audit of all **`156/156`** production inline `HookSpec` entries (`0` misaligned lengths, `0` RIP-relative/branch hazards).
   - `tools/verify_formal_z3.py`: Z3 SMT `QF_BV` (**8/8 PROVED**) formal proofs for fixed-point arithmetic, 256-bit K-SWI zero-false-negative masks, bit-packing injectivity, and `FixedSqrt`.
-  - `tools/audit_pe_imports.py`: Verifies **0 Win8+ static imports** across all built DLLs (Windows 7 SP1 x64 safe).
+  - `tools/audit_pe_imports.py` & baseline SSE2 `.pdata` SIMD audit: Verifies **0 Win8+ static imports** across all built DLLs (Windows 7 SP1 x64 safe) and **0 real non-stack aligned SIMD memory operands** across all `2,357` `.pdata` functions.
 
 ---
 

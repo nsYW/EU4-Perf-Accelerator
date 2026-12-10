@@ -56,7 +56,7 @@
 
 ## 全部核心优化清单（`v3.2.0`）
 
-每项优化均针对实测反汇编确认的 Clausewitz 引擎瓶颈，严格保证 **100% 比特精确**。
+每项优化均针对实测剖析确认的 Clausewitz 引擎瓶颈，严格保证 **100% 比特精确**。
 
 ### 一、原生 C++ 模拟与引擎热点（全版本通用）
 1. **`CModifier::Add` 与 `CModifier::GetValue`（静态稠密 + 动态稀疏尾）**
@@ -97,9 +97,9 @@
 12. **字符串驻留 `FlatTable` 变量存储与存读档直通（`FastSaveLoad`）**
     - **Paradox 局限**：原生 `CVariables` 将海量变量塞进堆分配的 `std::map<std::string, CFixedPoint>` 红黑树，导致脚本运算与 1,200 万变量存读档充满指针跳转与树平衡开销。
     - **改进**：将 AST 变量名驻留为 `uint16_t` 索引映射至分块 `O(1)` `FlatTable`，配合零堆栈覆盖层与有序流式写出（`1,200 万` 变量存档仅需 `~185–230 ms`）。
-13. **微字节码 IR 与分层原生 x64 JIT 编译器（W^X）**
-    - **Paradox 局限**：深层嵌套的 `if / while / AND / OR / NOT` 脚本 AST 每次执行都产生密集虚函数分发、重复作用域解析与低效软件定点数除/取整。
-    - **改进**：将热点触发器、效果树与整循环降级为扁平 `MicroOp[]` 字节码并编译至双映射 `PAGE_EXECUTE_READ` x64 机器码，集成 Z3 证明的魔数除法、`FixedSqrt` 与零栈帧原生触发器。
+13. **微字节码 IR 与分层原生 x64 JIT 编译器（W^X + SSA/GVN 线性扫描）**
+    - **Paradox 局限**：深层嵌套的 `if / while / AND / OR / NOT` 脚本 AST 每次执行都产生密集虚函数分发、重复作用域解析、冗余公共子表达式与低效软件定点数除/取整。
+    - **改进**：将热点触发器、效果树与整循环降级为扁平 `MicroOp[]` 字节码并编译至双映射 `PAGE_EXECUTE_READ` x64 机器码，对 `>= 16` 指令的复合脚本块自动启用 **SSA + 全局值编号（GVN）+ 线性扫描寄存器分配（`SsaGvnLinearScan`）** 高阶优化档，并集成 Z3 证明的魔数除法、`FixedSqrt` 与零栈帧原生触发器。
 14. **多维 K-SWI 256-bit 位图倒排索引（13D/20D/24D）与 1-Witness 事件短路**
     - **Paradox 局限**：引擎每天/每月线性遍历数百个雇佣兵团、触发修正、阶层特权、政体名称、灾难与省份 MTTH 事件，其中绝大多数早被当前静态状态否决。
     - **改进**：用 Z3 证明零假阴性的 AVX2 256-bit 倒排位图索引（`K-SWI`）与 1-Witness 事件短路预筛候选集，在进入脚本 AST 前直接跳过 `85%–99%` 不可能命中的条目。
@@ -123,9 +123,9 @@
 20. **原版协议兼容的联机传档与热加入加速（`M1–M5`）**
     - **Paradox 局限**：联机传档采用停等协议（`W=1`），存档超过 `74 MB` 时触发 `1 MB` 分块丢包悬崖，叠加 Steam/Nakama 延迟刷出、$O(N^2)$ Base64 解码与未压缩 `HotJoinData`。
     - **改进**：引入带背压退避的有界滑动窗口、传输层自适应分块、零 Nagle 立即刷出、`O(N)` Base64 读取，以及原版客户端原生兼容的 PKZIP 2.0 并行热加入压缩（`_bCompressed=1`）。
-21. **输入优先 5 速帧率治理、四大 HUD 跳帧与 D3D9 状态去重**
+21. **闭环 IMC-PI / $C^2$ 最小加加速度 5 速帧率治理、四大 HUD 跳帧与 D3D9 状态去重**
     - **Paradox 局限**：5 速下主线程每个游戏日都在渲染瞬时过渡帧并反复重建 Alert/TopBar/HRE/Outliner 界面与 D3D9 状态，拖动地图视角常被重模拟卡住。
-    - **改进**：空闲 5 速自适应降至 ~15 FPS 且键鼠/滚轮/边缘移屏 `0ms` 输入优先瞬时唤醒（100% 单/联机安全），在 6 重铁人/联机/设备守卫下跳过 `46%–61%` 过渡 HUD 重建，并以 0 字节 `.text` 影子状态去重 D3D9 调用。
+    - **改进**：向 `FrameGovernorCore` 实时馈入真实渲染时长（`RecordFrameRenderUs`），通过 **IMC-PI 闭环控制 + $C^2$ Minimum-Jerk 轨迹平滑 + 40 字节 $P^2$ `p95` 分位数估计**平滑治理 5 速渲染且键鼠/滚轮/边缘移屏 `0ms` 输入优先瞬时唤醒（100% 单/联机安全），在 6 重铁人/联机/设备守卫下跳过 `46%–61%` 过渡 HUD 重建，并以 0 字节 `.text` 影子状态去重 D3D9 调用。
 22. **无锁微软 `mimalloc v2.1.9` 内存池护盾**
     - **Paradox 局限**：高频脚本、修正与解析器堆分配在 Windows CRT 全局堆锁上产生严重竞争。
     - **改进**：通过 IAT 将 `eu4.exe` 的 4 个堆入口无锁路由至微软 `mimalloc v2.1.9`，配 `ntdll!Rtl*Heap` 跨 DLL 释放护盾与 `<=8 GB` 低内存自动保护。
@@ -133,7 +133,7 @@
 ### 四、跨平台特征码、钩子安全与老系统兼容
 23. **纯 0-RVA 动态特征码引擎（`SigEngine`）与 Steam / GOG 双平台原生支持**
     - **Paradox 局限**：硬编码函数偏移在 Steam 与 GOG 不同构建、扩展 PE 或小版本更新时立刻失效。
-    - **改进**：默认开启纯 0-RVA 动态解析（`use_dynamic_sigs = 1`），结合 CTFI 反射、`.pdata` 锚点、调用图反查、能力契约与磁盘缓存解析全部符号（`676/676` 符号、`11/11` 偏移、`156/156` 钩子，热缓存 `~1.2–2 ms`），支持 Steam `1.37.5.0` 与 GOG `1.37.5.2` 按子系统优雅降级。
+    - **改进**：默认开启纯 0-RVA 动态解析（`use_dynamic_sigs = 1`），基于单趟 `BuildUnifiedCodeIndex`、熵最小化 2-byte 稀缺锚点批量并行 AOB 扫描、CTFI 反射、`.pdata` 锚点、`CallGraphCSR` 调用图匹配、能力契约与磁盘缓存解析全部符号（`676/676` 符号、`11/11` 偏移、`156/156` 钩子，热缓存 `~1.2–2 ms`），支持 Steam `1.37.5.0` 与 GOG `1.37.5.2` 按子系统优雅降级。
 24. **分级 W^X 钩子、第三方插件兼容护盾、免重启退主菜单哨兵与 Win7 纯净架构**
     - **Paradox 局限**：粗暴内联钩子易与汉化/第三方插件冲突、免重启退回主菜单时残留旧局缓存，或因误混 AVX2/Win8+ 导入导致老 CPU 与 Win7 闪退。
     - **改进**：采用 `.rdata` 原子虚表替换 + 挂起线程 5 字节近跳（全程 `PAGE_EXECUTE_READ`），遇非 ASCII 与第三方钩子原子回退，内置世界指针重置哨兵无缝兼容免重启退主菜单补丁（如 `EU4-Menu-Patch`），`/arch:AVX2` 严控在 2 个运行时派发 TU，全库零 Win8+ 静态导入。
@@ -214,9 +214,9 @@ src\build\test_offline.exe "C:\Path\To\Europa Universalis IV\eu4.exe"
   - **安本纳尔**：全量扫描 **7,038 省**（种族少数群体、省 Flag/修正/变量、归属与发展度）与 **1,872 国**（`58,133` 条国变量、`7,280` 条国修正）→ **0 系统性偏差**。
 - **5 道自动化离线与形式化门禁（100% 绿灯）**：
   - `test_engines_standalone.exe` 与 `test_offline.exe`：独立四引擎单测（含 `AtomicEpochBitCache` 4 线程压测）、`676/676` 动态特征引擎解析（`Steam 1.37.5.0` & `GOG 1.37.5.2`）、`108,028` 项 JIT 机器码、AVX2 护栏页与 CRLF 跨块 fuzz、50 万次定点数 fuzz、8 线程 `zlib-ng`/`libdeflate` 与 PKZIP 2.0 热加入往返、联机滑动窗口状态机、16 线程 `mimalloc` 压测及 `version.dll` 17 导出代理校验；
-  - `tools/audit_hook_boundaries.py`：Capstone x64 反汇编审计全部 **`156/156`** 生产内联 `HookSpec`（`0` 长度错位、`0` RIP 相对/分支隐患）；
+  - `tools/audit_hook_boundaries.py`：自动化 x64 指令边界校验全部 **`156/156`** 生产内联 `HookSpec`（`0` 长度错位、`0` RIP 相对/分支隐患）；
   - `tools/verify_formal_z3.py`：Z3 SMT `QF_BV`（**8/8 PROVED**）形式化证明定点数算术、256-bit K-SWI 零假阴性掩码、键压缩单射与 `FixedSqrt`；
-  - `tools/audit_pe_imports.py`：验证所有构建产物 **0 个 Win8+ 静态导入**（兼容 Windows 7 SP1 x64）。
+  - `tools/audit_pe_imports.py` 与基线 SSE2 `.pdata` 对齐审计：验证所有构建产物 **0 个 Win8+ 静态导入**（兼容 Windows 7 SP1 x64），并确认全部 `2,357` 个 `.pdata` 函数 **0 条真实非栈对齐 SIMD 访存指令**。
 
 ---
 
