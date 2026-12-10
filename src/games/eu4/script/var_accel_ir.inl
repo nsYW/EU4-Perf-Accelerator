@@ -1210,7 +1210,9 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
         if (ec == thresh) {
             uint8_t expected = 0;
             if (blk->jit_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-                JitBlockFn compiled = ckit::jit::CompileBlockToX64(blk->ops, blk->count);
+                const auto tier = (blk->count >= 16u) ? ckit::jit::BlockOptTier::SsaGvnLinearScan
+                                                      : ckit::jit::BlockOptTier::MiniSsa;
+                JitBlockFn compiled = ckit::jit::CompileBlockToX64Ex(blk->ops, blk->count, false, tier);
                 blk->jit_fn.store(compiled, std::memory_order_release);
                 blk->jit_state.store(2, std::memory_order_release);
                 if (compiled) {

@@ -92,10 +92,6 @@ void OnSessionReset() {
     g_session_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
-// ============================================================================
-// 1. CCountry::IsProvinceInRange — Thread-Local Zero-Lock WitnessCache
-// ============================================================================
-
 using FnIsProvInRange = uint8_t(__fastcall*)(void* country, void* target_prov, const int32_t* mult_ptr);
 using FnGetRangeBase  = int32_t*(__fastcall*)(void* country, int32_t* out);
 using FnProvDist      = void*(__fastcall*)(int32_t* out, uint64_t country_info, const void* prov_a,
@@ -300,7 +296,6 @@ bool FindRangeWitness(const uint8_t* gs,
     int32_t best = 0x5F5DD18;
     RangeWitnessVal best_w{-1, -1};
 
-    // 1. Own provinces
     {
         const auto* own_ids = ReadAt<const int32_t*>(cb, 0x1338);
         const int32_t own_cnt = ReadAt<int32_t>(cb, 0x1344);
@@ -324,7 +319,6 @@ bool FindRangeWitness(const uint8_t* gs,
         }
     }
 
-    // 2. Fleet-basing related countries' provinces
     {
         const uint8_t* rows_beg = ReadAt<const uint8_t*>(cb, 0x1510);
         const uint8_t* rows_end = ReadAt<const uint8_t*>(cb, 0x1518);
@@ -458,10 +452,6 @@ uint8_t __fastcall Hook_IsProvInRange(void* country, void* target_prov, const in
 
     return fast_ret;
 }
-
-// ============================================================================
-// 2. CCountry::UpdateNearestPortTable — Hoisted Flat SoA Port Scan
-// ============================================================================
 
 using FnUpdatePortTable = void(__fastcall*)(void* country);
 using FnPortRange       = int32_t*(__fastcall*)(void* country, int32_t* out);
@@ -654,10 +644,6 @@ void __fastcall Hook_UpdatePortTable(void* country) {
     }
 }
 
-// ============================================================================
-// 3. ArmySearchMemo — 64-Slot L1-Resident PathMemoCache (Pure Function-Entry)
-// ============================================================================
-
 using FnAiArmySearch = uint64_t(__fastcall*)(void* scorer, int32_t mode, void* army, uint64_t arg,
                                              float* score, uint8_t a6, uint8_t* a7, uint8_t* a8,
                                              uint8_t* a9, uint8_t a10, uint8_t a11, void* path);
@@ -805,10 +791,6 @@ int32_t* __fastcall Hook_ArmyGetModVal(void* army, int32_t* out, uint32_t mod_id
     return out;
 }
 
-// ============================================================================
-// 4. RoughTravelEstimate — Pure Integer ExactGridDistance::isqrt64 (Zero FPU)
-// ============================================================================
-
 using FnRoughTravel = int32_t*(__fastcall*)(int32_t* out, const void* from_prov, const void* to_prov);
 FnRoughTravel g_orig_rough_travel = nullptr;
 
@@ -859,10 +841,6 @@ int32_t* __fastcall Hook_RoughTravel(int32_t* out, const void* from_prov, const 
     }
     return ret;
 }
-
-// ============================================================================
-// 5. Stateless Lock-Free TEB ETS Probe & State-First Country Cached Modifiers
-// ============================================================================
 
 using FnEtsTableLookup    = void*(__fastcall*)(void* ets, bool* exists);
 using FnCtryGetCachedMods = void*(__fastcall*)(void* cached);

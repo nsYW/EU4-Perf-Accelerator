@@ -59,6 +59,7 @@ std::atomic<uint64_t> g_fg_topbar_skipped{0};
 std::atomic<uint64_t> g_fg_hrestrip_skipped{0};
 std::atomic<uint64_t> g_fg_outliner_skipped{0};
 std::atomic<uint64_t> g_multi_tick_batched{0};
+std::atomic<uint64_t> g_last_render_done_us{0};
 
 thread_local void*   tl_active_idler   = nullptr;
 thread_local int32_t tl_fg_skip_cached = -1;
@@ -160,7 +161,16 @@ bool ShouldSkipForegroundVisuals(void* idler, double now_ms) {
             now_us, static_cast<uint32_t>(g_cfg.fg_speed5_render_ms), 16u);
         return false;
     }
-    return g_gov.ShouldSkipForegroundVisuals(now_ms);
+    if (!g_gov.ShouldSkipForegroundVisuals(now_ms)) {
+        return false;
+    }
+    const uint32_t target_ms = g_gov.recommended_present_interval_ms(
+        now_us, static_cast<uint32_t>(g_cfg.fg_speed5_render_ms), 16u);
+    const uint64_t last_us = g_last_render_done_us.load(std::memory_order_relaxed);
+    if (last_us > 0ULL && now_us >= last_us) {
+        return (now_us - last_us) < (static_cast<uint64_t>(target_ms) * 1000ULL);
+    }
+    return true;
 }
 
 bool EvalFgSkipCached() {
@@ -379,7 +389,12 @@ void __fastcall Hook_InGameRender(void* idler) {
         return;
     }
 
+    const uint64_t r_t0_us = g_gov.NowUs();
     g_orig_render(idler);
+    const uint64_t r_t1_us = g_gov.NowUs();
+    const uint64_t render_us = (r_t1_us > r_t0_us) ? (r_t1_us - r_t0_us) : 1ULL;
+    g_gov.RecordFrameRenderUs(r_t1_us, render_us);
+    g_last_render_done_us.store(r_t1_us, std::memory_order_relaxed);
     g_gov.NotifyRenderCompleted();
     if (tl_active_idler != nullptr) {
         tl_fg_skip_cached = 0;
@@ -509,6 +524,7 @@ bool InitFrameGovernor(uintptr_t eu4_base, const FrameGovernorConfig& cfg) {
     pol.idle_input_grace_ms   = g_cfg.idle_input_grace_ms;
     pol.fg_idle_grace_ms      = g_cfg.fg_idle_grace_ms;
     g_gov.Init(pol);
+    g_last_render_done_us.store(0ULL, std::memory_order_relaxed);
 
     g_cfg.fg_speed5_render_ms   = g_gov.Policy().fg_speed5_render_ms;
     g_cfg.bg_render_interval_ms = g_gov.Policy().bg_render_interval_ms;

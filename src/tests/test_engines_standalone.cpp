@@ -47,6 +47,11 @@
 #include "deferred_checksum.h"
 #include "modifier_pool_reuse.h"
 #include "session_lifecycle.h"
+#include "flag_container_index.h"
+#include "radix_sort16.h"
+#include "x64_trigger_asm.h"
+#include "loc_hash_index.h"
+#include "render2d_tree_dfs.h"
 
 #include <atomic>
 #include <cstdio>
@@ -1216,7 +1221,7 @@ void TestSixEngineNextGenPrimitives() {
         DeleteFileW(save_path.c_str());
     }
 
-    // 3. clausewitz_kit: EpochReadSnapshot + AssetMetaCache + LocDedupIndex + GfxUploadCoalescer + FrameGovernor v2
+    // EpochReadSnapshot + AssetMetaCache + LocDedupIndex + GfxUploadCoalescer + GovernorCore pacing
     {
         ckit::EpochReadSnapshot<uint32_t> snap;
         snap.rebuild(32u, [](size_t i) { return static_cast<uint32_t>(i * 7u); });
@@ -1275,7 +1280,7 @@ void TestSixEngineNextGenPrimitives() {
               "sig_engine CapabilityAuditSummary MP-ready across all 4 new capabilities");
     }
 
-    // 5. Overtake primitives: StartupPrefetchEngine + PathMemoCache + VfsDirectoryIndex + DeferredChecksumPipeline + ModifierResetBuffer/SharedModifierTable
+    // StartupPrefetchEngine + PathMemoCache + VfsDirectoryIndex + DeferredChecksumPipeline + ModifierResetBuffer/SharedModifierTable
     {
         algo::PathMemoCache<uint64_t, int64_t, 256u> pm;
         const int64_t d0 = algo::ExactGridDistance::dist_fixed_1e3(0, 0, 3, 4);
@@ -1522,6 +1527,158 @@ void TestStructOffsetExtractorAndSessionLifecycleBus() {
     std::printf("[PASS] StructOffsetExtractor (signed disp + quorum + aux consensus) & SessionLifecycleBus (ABA-safe + concurrent serialization) verified\n");
 }
 
+void TestNewSharedSdkPrimitives() {
+    // 1. algo_core: FlagContainerIndex (Bloom + Open-Addressed TLS index + first-match)
+    {
+        struct alignas(8) MockFlag { uint8_t raw[0x30]{}; };
+        std::vector<MockFlag> arr(32);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const uint32_t fid = (i == 5u || i == 20u) ? 777u : (1000u + i * 7u);
+            std::memcpy(arr[i].raw + 0x08, &fid, 4u);
+        }
+        eng::algo::FlagContainerSlot slot{};
+        eng::algo::RebuildFlagSlot(slot, 0x1234u, arr[0].raw, 32, 1u);
+        CHECK(eng::algo::ProbeFlagSlot(slot, arr[0].raw, 32, 777u) == arr[5].raw,
+              "FlagContainerIndex preserves first-match on duplicate IDs");
+        CHECK(eng::algo::ProbeFlagSlot(slot, arr[0].raw, 32, 1000u + 31u * 7u) == arr[31].raw,
+              "FlagContainerIndex finds last entry");
+        CHECK(eng::algo::ProbeFlagSlot(slot, arr[0].raw, 32, 999999u) == nullptr,
+              "FlagContainerIndex rejects missing key");
+    }
+
+    // 2. algo_core: RadixSortKeyVal16Sequential + FloydBinaryHeapSiftDown
+    {
+        std::mt19937_64 rng(0x5A17D00Du);
+        std::vector<eng::algo::KeyVal16> a(512), ref(512), tmp;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            const int32_t k = static_cast<int32_t>(static_cast<int32_t>(rng() % 21u) - 10);
+            a[i] = eng::algo::KeyVal16{k, 0u, rng()};
+        }
+        ref = a;
+        std::sort(ref.begin(), ref.end(), eng::algo::KeyVal16Less);
+        eng::algo::RadixSortKeyVal16Sequential(a.data(), a.size(), tmp);
+        CHECK(std::memcmp(a.data(), ref.data(), a.size() * sizeof(eng::algo::KeyVal16)) == 0,
+              "RadixSortKeyVal16Sequential matches std::sort bit-exactly (signed keys + val tie-break)");
+
+        std::vector<int32_t> heap = { 50, 30, 20, 10, 40, 15, 5, 25, 35, 1 };
+        const int32_t n = static_cast<int32_t>(heap.size());
+        auto min_prior = [](int32_t lhs, int32_t rhs) noexcept { return lhs < rhs; };
+        for (int32_t i = (n >> 1) - 1; i >= 0; --i) {
+            eng::algo::FloydBinaryHeapSiftDown(heap.data(), n, i, min_prior);
+        }
+        bool heap_ok = (heap[0] == 1);
+        for (int32_t i = 0; i < n; ++i) {
+            const int32_t l = i * 2 + 1;
+            const int32_t r = l + 1;
+            if (l < n && heap[l] < heap[i]) heap_ok = false;
+            if (r < n && heap[r] < heap[i]) heap_ok = false;
+        }
+        CHECK(heap_ok, "FloydBinaryHeapSiftDown builds valid min-heap");
+    }
+
+    // 3. clausewitz_kit: DualMapWxCodeSlabPool + CompactX64Asm (strict W^X PAGE_EXECUTE_READ)
+    {
+        ckit::jit::CompactX64Asm a;
+        const uint32_t lbl_done = a.NewLabel();
+        a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // endbr64
+        a.B(0xB8u); a.I32(42);           // mov eax, 42
+        a.EmitJmp(lbl_done);
+        a.B(0x31u, 0xC0u);               // xor eax, eax (skipped)
+        a.Bind(lbl_done);
+        a.B(0xC3u);                      // ret
+        CHECK(a.ResolveFixups(), "CompactX64Asm ResolveFixups succeeded");
+
+        ckit::jit::DualMapWxCodeSlabPool pool;
+        using FnRetU32 = uint32_t(__fastcall*)();
+        auto fn = reinterpret_cast<FnRetU32>(pool.Commit(a.code.data(), a.code.size(), true));
+        CHECK(fn != nullptr && pool.VerifyCurrentSlabRxProtection(),
+              "DualMapWxCodeSlabPool commits PAGE_EXECUTE_READ W^X code");
+        if (fn) {
+            CHECK(fn() == 42u, "DualMapWxCodeSlabPool executed CompactX64Asm stub accurately");
+        }
+        pool.ReleaseAll();
+    }
+
+    // 4. clausewitz_kit: LocHashTableCache + LocFindByHashFast
+    {
+        const char text_pool[] = "alpha\0beta\0gamma\0";
+        alignas(8) uint8_t loc_mgr[0x40]{};
+        const char* text_ptr = text_pool;
+        std::memcpy(loc_mgr + 0x20, &text_ptr, sizeof(text_ptr));
+        const uint8_t* mgr_ptr = loc_mgr;
+
+        ckit::loc::LocHashEntry entries[3]{
+            { 100ULL, 0, 0 },
+            { 100ULL, 6, 0 },  // duplicate hash -> must keep first (0 -> "alpha")
+            { 200ULL, 11, 0 },
+        };
+        alignas(8) uint8_t loc_obj[0x40]{};
+        const ckit::loc::LocHashEntry* data_p = entries;
+        const int32_t cnt = 3;
+        std::memcpy(loc_obj + 0x20, &data_p, sizeof(data_p));
+        std::memcpy(loc_obj + 0x2C, &cnt, sizeof(cnt));
+
+        ckit::loc::LocHashTableCache cache;
+        std::atomic<uint32_t> mutating{0u};
+        std::atomic<uint32_t> epoch{1u};
+        bool handled = false;
+        auto fallback = [](const uint8_t*, uint64_t) noexcept -> const char* { return "FALLBACK"; };
+
+        const char* r1 = ckit::loc::LocFindByHashFast(loc_obj, 100ULL, cache, &mgr_ptr, 0x20u, mutating, epoch, 0u, fallback, handled, 1u);
+        CHECK(handled && r1 && std::strcmp(r1, "alpha") == 0, "LocFindByHashFast preserves first-entry semantics");
+        const char* r2 = ckit::loc::LocFindByHashFast(loc_obj, 200ULL, cache, &mgr_ptr, 0x20u, mutating, epoch, 0u, fallback, handled, 1u);
+        CHECK(handled && r2 && std::strcmp(r2, "gamma") == 0, "LocFindByHashFast resolves second hash");
+        const char* r3 = ckit::loc::LocFindByHashFast(loc_obj, 999ULL, cache, &mgr_ptr, 0x20u, mutating, epoch, 0u, fallback, handled, 1u);
+        CHECK(handled && r3 == nullptr, "LocFindByHashFast returns nullptr on miss");
+    }
+
+    // 5. clausewitz_kit: Render2dTreeIterative (invisible-leaf skip + visible child emission)
+    {
+        alignas(16) uint8_t gfx[0x200]{};
+        const int32_t vp[2] = { 1920, 1080 };
+        const float   gs[2] = { 1.0f, 1.0f };
+        const float   mp[2] = { 0.0f, 0.0f };
+        std::memcpy(gfx + 0x178, vp, sizeof(vp));
+        std::memcpy(gfx + 0x1D8, gs, sizeof(gs));
+        std::memcpy(gfx + 0x40, mp, sizeof(mp));
+
+        alignas(16) uint8_t root[0x180]{};
+        alignas(16) uint8_t child_vis[0x180]{};
+        alignas(16) uint8_t child_invis[0x180]{};
+        uint8_t* kids[2] = { child_invis, child_vis };
+
+        root[0x154] = 1u; // visible
+        root[0x138] = 1u; // children enabled
+        const int32_t ccnt = 2;
+        uint8_t* const* kids_p = kids;
+        std::memcpy(root + 0xD0, &kids_p, sizeof(kids_p));
+        std::memcpy(root + 0xDC, &ccnt, sizeof(ccnt));
+        const float rx = 10.0f, ry = 20.0f;
+        std::memcpy(root + 0x80, &rx, 4u);
+        std::memcpy(root + 0x84, &ry, 4u);
+
+        child_invis[0x154] = 0u; // invisible leaf -> must be skipped
+        child_vis[0x154]   = 1u; // visible leaf
+        const float cx = 5.0f, cy = 7.0f;
+        std::memcpy(child_vis + 0x80, &cx, 4u);
+        std::memcpy(child_vis + 0x84, &cy, 4u);
+
+        void* out_buf[8]{};
+        ckit::gui::PdxPtrArray out_render{ out_buf, 8, 0 };
+        const float init_pos[2] = { 1.0f, 2.0f };
+        uint64_t skips = 0u;
+        ckit::gui::Render2dTreeIterative(gfx, init_pos, root, nullptr, &out_render, nullptr, nullptr, 1.0f, 0u, nullptr, skips);
+        float final_x = 0.0f, final_y = 0.0f;
+        std::memcpy(&final_x, child_vis + 0xC0, 4u);
+        std::memcpy(&final_y, child_vis + 0xC4, 4u);
+        CHECK(out_render.size == 2 && out_buf[0] == root && out_buf[1] == child_vis &&
+              skips == 1u && final_x == 16.0f && final_y == 29.0f,
+              "Render2dTreeIterative skips invisible leaf and accumulates transforms accurately");
+    }
+
+    std::printf("[PASS] Shared SDK primitives (FlagContainerIndex + RadixSortKeyVal16 + DualMapWxCodeSlabPool/CompactX64Asm + LocHashTableCache + Render2dTreeIterative) verified\n");
+}
+
 }
 
 int main() {
@@ -1540,6 +1697,7 @@ int main() {
     TestV304AppendedEngineComponents();
     TestSixEngineNextGenPrimitives();
     TestStructOffsetExtractorAndSessionLifecycleBus();
+    TestNewSharedSdkPrimitives();
 
     if (g_failures > 0) {
         std::printf("[FAILED] test_engines_standalone: %d failures!\n", g_failures);

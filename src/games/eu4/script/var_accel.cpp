@@ -2166,7 +2166,9 @@ bool TryExecuteParallelPureProvLoop(CompiledBlock* blk, const int32_t* pids, uin
     if (!jfn) {
         uint8_t expected = 0;
         if (blk->jit_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-            jfn = ckit::jit::CompileBlockToX64(blk->ops, blk->count);
+            const auto tier = (blk->count >= 16u) ? ckit::jit::BlockOptTier::SsaGvnLinearScan
+                                                  : ckit::jit::BlockOptTier::MiniSsa;
+            jfn = ckit::jit::CompileBlockToX64Ex(blk->ops, blk->count, false, tier);
             blk->jit_fn.store(jfn, std::memory_order_release);
             blk->jit_state.store(2, std::memory_order_release);
         } else {

@@ -207,7 +207,7 @@ void InitPlugin(HMODULE hMod) {
     if (_stricmp(mode_str, "profile") == 0) {
         char log_path[MAX_PATH] = {};
         _snprintf_s(log_path, sizeof(log_path), _TRUNCATE, "%seu4_perf_accel.log", dir);
-        eng::log::AppendLinePath(log_path, EU4_PERF_LOG_PREFIX " [Diag] mode=profile has been superseded by standalone pdx_xray.dll (Engine 5).");
+        eng::log::AppendLinePath(log_path, EU4_PERF_LOG_PREFIX " [Diag] mode=profile is not available in this build.");
         eng::log::FlushAll();
         return;
     }
@@ -532,7 +532,7 @@ void InitPlugin(HMODULE hMod) {
             g_active.render = eu4_render::InitRenderAccel(eu4_base, rcfg);
 
             if (legacy_deep_probes) {
-                eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] deep_probes has been superseded by standalone pdx_xray.dll + probes.ini (Engine 5).");
+                eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] deep_probes is not available in this build.");
             }
 
             {
@@ -585,7 +585,7 @@ void InitPlugin(HMODULE hMod) {
                 g_active.deep_xray = eu4_xray::InitDeepXRay(eu4_base, acfg.xray_path, acfg.log_path, eu4_accel::GetQpcToMs());
             }
             if (legacy_startup_xray) {
-                eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] startup_xray has been superseded by standalone pdx_xray.dll (Engine 5).");
+                eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] startup_xray is not available in this build.");
             }
         }
         eng::log::FlushAll();
