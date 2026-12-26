@@ -944,30 +944,7 @@ struct IsolatedScopeGuard {
 
 std::atomic<uint32_t> g_parallel_active_cnt{0};
 
-__forceinline bool SimdScanU16Array(const uint16_t* beg, const uint16_t* end, uint16_t flag_id) {
-    if (!beg || beg >= end) return false;
-    ptrdiff_t n = end - beg;
-    if (n >= 16 && algo::bitset_simd::HasVarSimdAvx2()) {
-        return algo::bitset_simd::ScanU16ArrayAvx2(beg, end, flag_id);
-    }
-    if (n >= 8) {
-        __m128i needle = _mm_set1_epi16(static_cast<short>(flag_id));
-        const uint16_t* p = beg;
-        const uint16_t* vec_end = beg + (n & ~ptrdiff_t(7));
-        for (; p < vec_end; p += 8) {
-            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-            if (_mm_movemask_epi8(_mm_cmpeq_epi16(v, needle)) != 0) return true;
-        }
-        for (; p < end; ++p) {
-            if (*p == flag_id) return true;
-        }
-        return false;
-    }
-    for (const uint16_t* p = beg; p < end; ++p) {
-        if (*p == flag_id) return true;
-    }
-    return false;
-}
+using algo::bitset_simd::SimdScanU16Array;
 
 __forceinline bool CheckProvFlagSimd(int32_t pid, uint16_t flag_id) {
     if (pid <= 0 || static_cast<uint32_t>(pid) >= kMaxProvinces) return false;
