@@ -6,7 +6,6 @@
 #include "hook_util.h"
 
 #include <cstdio>
-#include <cstring>
 
 namespace eu4_text {
 
@@ -21,20 +20,9 @@ uint32_t __fastcall DefinedTextSearchStart(const DefinedTextList* list, const Te
 bool InstallDefinedTextIndex(uintptr_t eu4_base) {
     eu4_sigs::DefinedTextSearchSpec spec{};
     if (!eu4_sigs::ResolveDefinedTextSearch(eu4_base, true, spec)) return false;
-    const uintptr_t site = eu4_base + spec.rva;
-
-    bool is_near = false;
-    auto* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, kSearchStubSize, &is_near));
-    if (stub && is_near) WriteSearchStub(stub, reinterpret_cast<uintptr_t>(&DefinedTextSearchStart));
-    const bool sealed = eng::patch::SealNearPool();
-    if (!stub || !is_near || !sealed) return false;
-
-    const int64_t distance = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) - static_cast<int64_t>(site + 5u);
-    if (distance < INT32_MIN || distance > INT32_MAX) return false;
-    const auto rel = static_cast<int32_t>(distance);
-    uint8_t call[sizeof(spec.before)] = {0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x00};
-    std::memcpy(call + 1, &rel, sizeof(rel));
-    return eng::patch::InstallCodeBytesPatch("DefinedTextIndex", site, spec.before, call, sizeof(call));
+    const auto stub = MakeDefinedTextSearchStub(reinterpret_cast<uintptr_t>(&DefinedTextSearchStart));
+    return eng::patch::InstallNearCall8("DefinedTextIndex", eu4_base + spec.rva, spec.before,
+                                        stub.data(), stub.size());
 }
 
 }

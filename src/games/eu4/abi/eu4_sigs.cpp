@@ -4121,12 +4121,12 @@ bool ResolveDefinedTextSearch(uintptr_t module_base, bool live, DefinedTextSearc
     const auto* body = pe.RvaToPtr(begin, end - begin);
     if (!body || sig_engine::Fnv1a64(body, end - begin) != 0x76B01D5613CBD97BULL) return false;
 
-    // Steam 1.37.5. The alignment bytes in front of the loop over all defined texts.
-    constexpr uint32_t site = 0xC8u;
-    constexpr uint8_t nop[sizeof(out.before)] = {0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0};
-    if (std::memcmp(body + site, nop, sizeof(nop)) != 0) return false;
-
-    out.rva = fn + site;
+    // Require a unique alignment slot inside the verified search function.
+    constexpr uint8_t nop[] = {0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0};
+    static_assert(sizeof(nop) == sizeof(out.before));
+    uint32_t site = 0;
+    if (sig_engine::ScanScopedAob(pe, begin, end, nop, nullptr, sizeof(nop), &site, 1) != 1) return false;
+    out.rva = site;
     std::memcpy(out.before, nop, sizeof(out.before));
     return true;
 }

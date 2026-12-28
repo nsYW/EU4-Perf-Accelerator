@@ -18,6 +18,7 @@
 #include "mp_transfer_accel.h"
 #include "sim_cache.h"
 #include "defined_text_index.h"
+#include "text_accel.h"
 #include "ai_fm_action_index.h"
 #include "var_simd_avx2.h"
 #include "async_log.h"
@@ -1079,6 +1080,19 @@ bool RunV21ZipAndCrLfTests() {
 }
 
 static bool RunDefinedTextIndexTests() {
+    // Original Steam 1.37.5 bridge with a distinct byte at every position of the helper address.
+    constexpr uint8_t expected_stub[] = {
+        0x48, 0x83, 0xEC, 0x28, 0x4C, 0x89, 0xE1, 0x4C, 0x89, 0xF2, 0x45, 0x89, 0xE8,
+        0x48, 0xB8, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFF, 0xD0,
+        0x48, 0x83, 0xC4, 0x28, 0x41, 0x89, 0xC7, 0x89, 0xC7, 0xC3
+    };
+    const auto stub = eu4_text::MakeDefinedTextSearchStub(0xEFCDAB8967452301ULL);
+    static_assert(sizeof(expected_stub) == stub.size());
+    if (std::memcmp(stub.data(), expected_stub, stub.size()) != 0) {
+        printf("[FAIL] DefinedTextIndex call bridge\n");
+        return false;
+    }
+
     // Model EU4's two name layouts without depending on the host STL's debug settings.
     struct Text {
         uint8_t prefix[0x18]{};

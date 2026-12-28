@@ -121,25 +121,4 @@ private:
     std::mutex mutex_;
 };
 
-// Replaces the 8 alignment bytes in front of the search loop. There r12 = list, r14 = name, r13d = count and
-// r15d = rdi = 0 is the position the loop starts at.
-inline constexpr size_t kSearchStubSize = 35u;
-
-inline void WriteSearchStub(uint8_t* out, uint64_t helper) noexcept {
-    static constexpr uint8_t code[kSearchStubSize] = {
-        0x48, 0x83, 0xEC, 0x28,              // sub  rsp, 28h
-        0x4C, 0x89, 0xE1,                    // mov  rcx, r12
-        0x4C, 0x89, 0xF2,                    // mov  rdx, r14
-        0x45, 0x89, 0xE8,                    // mov  r8d, r13d
-        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,  // mov  rax, helper
-        0xFF, 0xD0,                          // call rax
-        0x48, 0x83, 0xC4, 0x28,              // add  rsp, 28h
-        0x41, 0x89, 0xC7,                    // mov  r15d, eax
-        0x89, 0xC7,                          // mov  edi, eax
-        0xC3,                                // ret
-    };
-    std::memcpy(out, code, sizeof(code));
-    std::memcpy(out + 15, &helper, sizeof(helper));
-}
-
 }
