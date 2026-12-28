@@ -1151,7 +1151,9 @@ void InitEu4DirLower() {
     vpol.user_mod_marker       = "\\europa universalis iv\\mod\\";
     vpol.user_root_marker      = "\\europa universalis iv\\";
     vpol.extra_deny_segments   = {"eu4-unicode"};
-    vpol.extra_deny_substrings = {".eu4"};
+    // Wine in a non-UTF-8 locale lists non-ASCII names with the top bits cut off, which can put these characters into
+    // them. Windows refuses to open such a name, so the game has to hear that from its own call, not from the listing.
+    vpol.extra_deny_substrings = {".eu4", "<", ">", "\"", "|"};
     vpol.fallback_ft_to_unix   = reinterpret_cast<ckit::vfs::FallbackFileTimeFn>(g_fn_physfs_ft_to_unix);
     g_vfs_cache.Configure(vpol);
 }
