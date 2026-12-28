@@ -13,6 +13,13 @@ struct ProvIconLeakGuardSpec {
 
 bool ResolveProvIconLeakGuard(uintptr_t module_base, bool live, ProvIconLeakGuardSpec& out);
 
+struct DefinedTextSearchSpec {
+    uint32_t rva = 0;
+    uint8_t before[8]{};
+};
+
+bool ResolveDefinedTextSearch(uintptr_t module_base, bool live, DefinedTextSearchSpec& out);
+
 struct SubsystemCaps {
     bool core_engine       = false;
     bool var_accel         = false;

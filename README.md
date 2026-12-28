@@ -145,6 +145,9 @@ Every optimization targets a verified Clausewitz bottleneck under strict **100% 
       - **`ObsCrashGuard`** (`CGovernmentMechanicsView` in observe mode): Guards against vanilla null-pointer crashes when updating government mechanics UI panels in observer mode.
 26. **Vanilla EU4 1.37.5 Province View GUI Object Leak**
     - **`ProvIconLeakGuard`** (`CProvinceView`). Each frame, EU4 creates core cost and hostile attrition icons before checking for a container, leaving unattached icons in the GUI list. The fix checks first. Enabled by default with `prov_icon_leak_guard = 1` under `[guards]`. Thanks to [molkemon (PR #8)](https://github.com/nsYW/EU4-Perf-Accelerator/pull/8) for identifying the cause.
+27. **Defined Text Index (`customizable_localization`)**
+    - **Paradox Limitation**: Every `[Defined_text]` on screen is found by comparing its name with all defined texts in load order, again on every refresh. M&T 3.0 has about 36,000 of them.
+    - **`DefinedTextIndex`** (`CCK2Text`): Looks the name up in a hash table and lets EU4's own search start at that entry, so EU4 still confirms the match. Unknown names run through the original search. Steam 1.37.5 only, `fast_defined_texts = 1` under `[universal]`.
 
 ---
 

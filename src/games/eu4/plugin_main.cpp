@@ -26,6 +26,7 @@
 #include "path_range_accel.h"
 #include "calcmod_accel.h"
 #include "render_accel.h"
+#include "text_accel.h"
 #include "parser_accel.h"
 #include "rk_accel.h"
 #include "slab_alloc.h"
@@ -726,6 +727,12 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
                                        rcfg.gov_mech_guard || rcfg.diplo_uaf_guard || rcfg.prov_icon_leak_guard;
             strncpy_s(rcfg.log_path, acfg.log_path, _TRUNCATE);
             g_active.render = eu4_render::InitRenderAccel(eu4_base, rcfg);
+
+            eu4_text::TextAccelConfig txcfg{};
+            txcfg.enabled = !IsSubForceDisabled("text", "text_accel") &&
+                            ini_doc.GetBool("universal", "fast_defined_texts", true);
+            strncpy_s(txcfg.log_path, acfg.log_path, _TRUNCATE);
+            eu4_text::InitTextAccel(eu4_base, txcfg);
 
             if (legacy_deep_probes) {
                 eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] deep_probes is not available in this build.");

@@ -4108,6 +4108,29 @@ bool ResolveProvIconLeakGuard(uintptr_t module_base, bool live, ProvIconLeakGuar
     return true;
 }
 
+bool ResolveDefinedTextSearch(uintptr_t module_base, bool live, DefinedTextSearchSpec& out) {
+    out = {};
+    sig_engine::PeView pe;
+    if (!module_base || !pe.InitFromMappedImage(module_base, live) ||
+        pe.timestamp != 0x66FE6AB9u || pe.size_of_image != 0x025E0000u) return false;
+
+    constexpr char unknown[] = "Unknown text property '";
+    const uint32_t fn = sig_engine::ResolveUniqueStringFn(pe, unknown, sizeof(unknown));
+    uint32_t begin = 0, end = 0;
+    if (!fn || !pe.LookupFunction(fn, begin, end) || begin != fn || end - begin != 0x7C0u) return false;
+    const auto* body = pe.RvaToPtr(begin, end - begin);
+    if (!body || sig_engine::Fnv1a64(body, end - begin) != 0x76B01D5613CBD97BULL) return false;
+
+    // Steam 1.37.5. The alignment bytes in front of the loop over all defined texts.
+    constexpr uint32_t site = 0xC8u;
+    constexpr uint8_t nop[sizeof(out.before)] = {0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0};
+    if (std::memcmp(body + site, nop, sizeof(nop)) != 0) return false;
+
+    out.rva = fn + site;
+    std::memcpy(out.before, nop, sizeof(out.before));
+    return true;
+}
+
 bool ResolveAllEu4Symbols(uintptr_t module_base,
                           const wchar_t* cache_dir,
                           SigResolveReport& out,

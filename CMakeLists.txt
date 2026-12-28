@@ -46,6 +46,7 @@ add_library(eu4_perf_accel SHARED
     src/games/eu4/native/path_range_accel.cpp
     src/games/eu4/native/calcmod_accel.cpp
     src/games/eu4/native/render_accel.cpp
+    src/games/eu4/native/text_accel.cpp
     src/games/eu4/script/var_accel.cpp
     src/games/eu4/script/mt_custom.cpp
     src/games/eu4/diag/deep_xray.cpp

@@ -17,6 +17,7 @@
 #include "zip_accel.h"
 #include "mp_transfer_accel.h"
 #include "sim_cache.h"
+#include "defined_text_index.h"
 #include "ai_fm_action_index.h"
 #include "var_simd_avx2.h"
 #include "async_log.h"
@@ -1077,6 +1078,50 @@ bool RunV21ZipAndCrLfTests() {
     return true;
 }
 
+static bool RunDefinedTextIndexTests() {
+    // Model EU4's two name layouts without depending on the host STL's debug settings.
+    struct Text {
+        uint8_t prefix[0x18]{};
+        uint8_t data[16]{};
+        size_t length;
+        size_t capacity;
+        explicit Text(const char* s) : length(std::strlen(s)), capacity(length < 16 ? 15 : length) {
+            if (length < 16) std::memcpy(data, s, length + 1);
+            else std::memcpy(data, &s, sizeof(s));
+        }
+    };
+    const Text texts[] = {Text("First"), Text("Name"), Text("NameExtra"), Text("name"),
+                          Text("Name"), Text("123456789012345"), Text("1234567890123456")};
+    const uint8_t* items[_countof(texts)]{};
+    for (size_t i = 0; i < _countof(texts); ++i)
+        items[i] = reinterpret_cast<const uint8_t*>(&texts[i]);
+
+    eu4_text::DefinedTextLookup lookup;
+    auto check = [&](const uint8_t* const* begin, int count, eu4_text::TextView key, uint32_t expected) {
+        const eu4_text::DefinedTextList list{begin, begin + count, begin + _countof(items)};
+        const uint32_t actual = lookup.Start(&list, &key, count);
+        if (actual == expected) return true;
+        printf("[FAIL] DefinedTextIndex '%.*s' count=%d expected=%u got=%u\n",
+               key.len, key.ptr, count, expected, actual);
+        return false;
+    };
+    if (!check(items, 6, {"First", 5}, 0) ||
+        !check(items, 6, {"Name]", 4}, 1) ||
+        !check(items, 6, {"NameExtra", 9}, 2) ||
+        !check(items, 6, {"name", 4}, 3) ||
+        !check(items, 6, {"Nam", 3}, 0) ||
+        !check(items, 6, {"NAME", 4}, 0) ||
+        !check(items, 6, {"123456789012345", 15}, 5) ||
+        !check(items, 6, {"1234567890123456", 16}, 0) ||
+        !check(items, 7, {"1234567890123456", 16}, 6)) return false;
+
+    const uint8_t* moved[_countof(items)]{};
+    std::reverse_copy(items, items + _countof(items), moved);
+    if (!check(moved, 7, {"Name", 4}, 2) || !check(moved, 7, {"First", 5}, 6)) return false;
+    printf("[PASS] DefinedTextIndex (first match, bounded names, fallback and rebuild)\n");
+    return true;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
 
@@ -1346,6 +1391,7 @@ int main(int argc, char** argv) {
     if (!RunModDetectV2AndCompatTests()) return 1;
     if (!RunSlabStressTests()) return 1;
     if (!RunV21ZipAndCrLfTests()) return 1;
+    if (!RunDefinedTextIndexTests()) return 1;
 
     {
         auto det = ckit::mod::DetectActiveModProfile(nullptr, eu4::DefaultModProfileConfig());
@@ -1910,6 +1956,25 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 printf("[PASS] ProvIconLeakGuard (display, comparison, body drift)\n");
+            }
+        }
+        {
+            eu4_sigs::DefinedTextSearchSpec search{};
+            const auto image = reinterpret_cast<uintptr_t>(vimg.data());
+            if (eu4_sigs::ResolveDefinedTextSearch(image, false, search) != is_steam_pe) {
+                printf("[FAIL] DefinedTextIndex build selection\n");
+                return 1;
+            }
+            if (is_steam_pe) {
+                const uint32_t site = search.rva;
+                vimg[site + 0x20] ^= 1;
+                const bool accepted = eu4_sigs::ResolveDefinedTextSearch(image, false, search);
+                vimg[site + 0x20] ^= 1;
+                if (accepted || search.rva) {
+                    printf("[FAIL] DefinedTextIndex function drift accepted\n");
+                    return 1;
+                }
+                printf("[PASS] DefinedTextIndex (site, body drift)\n");
             }
         }
         if (is_steam_pe && (!found_steam || steam_fn_rva != 0x1661F50u || steam_nagle_rva != 0x166201Au)) {
