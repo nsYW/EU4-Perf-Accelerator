@@ -1,5 +1,9 @@
-- 修复原版 EU4 1.37.5 省份界面中核心化花费与敌军损耗图标每帧泄漏的问题（#8，感谢 @molkemon）
-- 修复基准测试达到 `auto_exit_days` 后偶发的退出卡死，M&T 3.0 五年实测正常退出
+- 修复两处原版 EU4 外交系统悬垂指针崩溃：`CTradeLeague::ChangeTag`（#7）与 `CDiplomacyManager::Clear` 迭代器失效（#9）
+- 修复在 Wine/Proton 下加载含非 ASCII 文件名的 Mod 时崩溃的问题（#11，感谢 @molkemon）
+- 新增自定义文本哈希索引（`DefinedTextIndex`），将线性查找优化为 O(1) 哈希查询并通过 0-RVA 签名解析（#10，感谢 @molkemon）
+- 同步四大核心 SDK（`sig_engine` / `algo_core` / `engine_core` / `clausewitz_kit`），加固脚本/缓存并发安全与 mimalloc 记账校验；实机契约校验 `241/241` 零休眠，M&T 3.0 连续三年运行通过
 
-- Fixed a per-frame GUI leak affecting core cost and hostile attrition icons in the vanilla EU4 1.37.5 province view (#8, thanks @molkemon)
-- Fixed an intermittent hang when benchmarks reached `auto_exit_days`. Verified clean shutdown after a five-year M&T 3.0 run
+- Guarded two vanilla EU4 diplomacy use-after-free crashes: `CTradeLeague::ChangeTag` (#7) and `CDiplomacyManager::Clear` iterator invalidation (#9)
+- Fixed a crash when loading mods with non-ASCII file names under Wine/Proton (#11, thanks @molkemon)
+- Accelerated defined-text lookups with a hash index (`DefinedTextIndex`) using 0-RVA signature resolution (#10, thanks @molkemon)
+- Synced all 4 core SDKs (`sig_engine`, `algo_core`, `engine_core`, `clausewitz_kit`), hardened script/cache concurrency and mimalloc accounting; verified `241/241` contracts with none asleep across a 3-year live M&T 3.0 run
