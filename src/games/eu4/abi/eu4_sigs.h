@@ -37,6 +37,18 @@ bool ResolveTradeLeagueChangeTagGuard(uintptr_t module_base,
                                       uint32_t change_tags_rva,
                                       TradeLeagueChangeTagGuardSpec& out);
 
+struct DiplomacyClearGuardSpec {
+    uint32_t fn_clear_rva       = 0u;
+    uint32_t fn_get_log_ctx_rva = 0u;
+    uint32_t off_lists_beg      = 0u;
+    uint32_t off_log_flags      = 0u;
+    uint8_t  near_len           = 0u;
+};
+
+bool ResolveDiplomacyClearGuard(uintptr_t module_base,
+                                bool live,
+                                DiplomacyClearGuardSpec& out);
+
 struct SubsystemCaps {
     bool core_engine       = false;
     bool var_accel         = false;

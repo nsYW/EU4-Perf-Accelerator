@@ -4312,6 +4312,113 @@ bool ResolveTradeLeagueChangeTagGuard(uintptr_t module_base,
     return true;
 }
 
+bool ResolveDiplomacyClearGuard(uintptr_t module_base,
+                                bool live,
+                                DiplomacyClearGuardSpec& out) {
+    out = {};
+    if (!module_base) return false;
+
+    sig_engine::PeView pe;
+    if (!pe.InitFromMappedImage(module_base, live)) return false;
+    if (!pe.text.ptr || pe.text.SpanSize() < 0x200u) return false;
+
+    const uint8_t* const text_p = pe.text.ptr;
+    const uint32_t text_va      = pe.text.va;
+    const uint32_t text_sz      = pe.text.SpanSize();
+
+    DiplomacyClearGuardSpec found{};
+    uint32_t match_count = 0u;
+
+    for (uint32_t i = 0u; i + 0x30u <= text_sz; ++i) {
+        if (text_p[i] != 0x48u || text_p[i + 1u] != 0x8Bu || text_p[i + 2u] != 0x33u ||
+            text_p[i + 3u] != 0x48u || text_p[i + 4u] != 0x8Bu || text_p[i + 5u] != 0x5Bu ||
+            text_p[i + 6u] != 0x10u) {
+            continue;
+        }
+
+        bool saw_v60 = false, saw_edx1 = false, saw_v00 = false;
+        for (uint32_t j = 7u; j + 5u <= 0x2Cu; ++j) {
+            if (!saw_v60 && text_p[i + j] == 0xFFu && text_p[i + j + 1u] == 0x50u && text_p[i + j + 2u] == 0x60u) {
+                saw_v60 = true;
+            }
+            if (saw_v60 && !saw_edx1 && text_p[i + j] == 0xBAu &&
+                text_p[i + j + 1u] == 0x01u && text_p[i + j + 2u] == 0x00u &&
+                text_p[i + j + 3u] == 0x00u && text_p[i + j + 4u] == 0x00u) {
+                saw_edx1 = true;
+            }
+            if (saw_edx1 && text_p[i + j] == 0xFFu && text_p[i + j + 1u] == 0x10u) {
+                saw_v00 = true;
+                break;
+            }
+        }
+        if (!saw_v60 || !saw_edx1 || !saw_v00) continue;
+
+        const uint32_t hit_rva = text_va + i;
+        uint32_t fb = 0u, fe = 0u;
+        if (!pe.LookupFunction(hit_rva, fb, fe) || fb >= hit_rva ||
+            (fe - fb) < 0x100u || (fe - fb) > 0x280u) {
+            continue;
+        }
+
+        const uint32_t flen = fe - fb;
+        const uint8_t* const fp = pe.RvaToPtr(fb, flen);
+        if (!fp) continue;
+
+        const size_t near_len = sig_x64::AutoComputeNearLen(fp, flen < 24u ? flen : 24u, 5u);
+        if (near_len < 5u || near_len > 15u) continue;
+
+        uint32_t fn_log_rva  = 0u;
+        uint32_t off_log_flg = 0u;
+        uint32_t off_end     = 0u;
+        uint32_t off_beg     = 0u;
+        bool saw_div18       = false;
+
+        for (uint32_t k = 0u; k < flen; ) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + k, flen - k);
+            if (ins.len == 0u) break;
+            if (!fn_log_rva && ins.is_direct_call_rel32 && k + ins.len + 3u <= flen &&
+                fp[k + ins.len] == 0x8Bu && fp[k + ins.len + 1u] == 0x78u) {
+                const int64_t t64 = static_cast<int64_t>(fb + k + ins.len) + static_cast<int64_t>(ins.rel32);
+                if (t64 > 0 && pe.IsTextRva(static_cast<uint32_t>(t64))) {
+                    fn_log_rva  = static_cast<uint32_t>(t64);
+                    off_log_flg = fp[k + ins.len + 2u];
+                }
+            }
+            if (!off_end && ins.len == 4u &&
+                fp[k] == 0x49u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x4Fu) {
+                off_end = fp[k + 3u];
+            }
+            if (off_end && !off_beg && ins.len == 4u &&
+                fp[k] == 0x49u && fp[k + 1u] == 0x2Bu && fp[k + 2u] == 0x4Fu) {
+                off_beg = fp[k + 3u];
+            }
+            if (ins.len == 10u && fp[k] == 0x48u && fp[k + 1u] == 0xB8u &&
+                fp[k + 2u] == 0xABu && fp[k + 3u] == 0xAAu && fp[k + 4u] == 0xAAu &&
+                fp[k + 5u] == 0xAAu && fp[k + 6u] == 0xAAu && fp[k + 7u] == 0xAAu &&
+                fp[k + 8u] == 0xAAu && fp[k + 9u] == 0x2Au) {
+                saw_div18 = true;
+            }
+            k += ins.len;
+        }
+
+        if (fn_log_rva != 0u && off_log_flg != 0u && off_beg != 0u &&
+            off_end == off_beg + 8u && saw_div18) {
+            if (match_count == 0u || found.fn_clear_rva != fb) {
+                ++match_count;
+                found.fn_clear_rva       = fb;
+                found.fn_get_log_ctx_rva = fn_log_rva;
+                found.off_lists_beg      = off_beg;
+                found.off_log_flags      = off_log_flg;
+                found.near_len           = static_cast<uint8_t>(near_len);
+            }
+        }
+    }
+
+    if (match_count != 1u) return false;
+    out = found;
+    return true;
+}
+
 bool ResolveAllEu4Symbols(uintptr_t module_base,
                           const wchar_t* cache_dir,
                           SigResolveReport& out,

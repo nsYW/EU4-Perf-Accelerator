@@ -42,6 +42,10 @@ using FnUpdateDiploCache  = void(__fastcall*)(void* sub_obj, uint8_t a2, uint8_t
 using FnUpdateCtry28C0    = void(__fastcall*)(void* sub_obj);
 using FnTlChangeTag       = void(__fastcall*)(void* league, uint64_t old_tag, uint64_t new_tag);
 using FnSetTtpRel         = void(__fastcall*)(void* rel_entry, void* ttp_rel);
+using FnDiploClear        = void(__fastcall*)(void* mgr);
+using FnGetLogCtx         = uint8_t*(__fastcall*)();
+using FnDiploOnDisable    = void(__fastcall*)(void* rel);
+using FnDiploDeletingDtor = void(__fastcall*)(void* rel, uint32_t flags);
 
 RenderAccelConfig g_cfg{};
 uintptr_t         g_eu4_base = 0;
@@ -54,10 +58,12 @@ bool              g_diplo_uaf_guard_installed = false;
 bool              g_bookmark_uaf_guard_installed = false;
 bool              g_sup_indep_guard_installed = false;
 bool              g_tl_uaf_guard_installed = false;
+bool              g_diplo_clear_guard_installed = false;
 std::atomic<uint64_t> g_diplo_uaf_repaired{0};
 std::atomic<uint64_t> g_bookmark_uaf_guarded{0};
 std::atomic<uint64_t> g_sup_indep_guarded{0};
 std::atomic<uint64_t> g_tl_uaf_guarded{0};
+std::atomic<uint64_t> g_diplo_clear_guarded{0};
 thread_local int32_t  tl_bookmark_diplo_depth  = 0;
 thread_local void*    tl_bookmark_diplo_target = nullptr;
 thread_local bool     tl_bookmark_diplo_failed = false;
@@ -76,6 +82,7 @@ FnDiploAddAct       g_orig_diplo_add      = nullptr;
 FnBookmarkDiploExec g_orig_bookmark_diplo = nullptr;
 FnDepDisable        g_orig_dep_disable    = nullptr;
 FnTlChangeTag       g_orig_tl_changetag   = nullptr;
+FnDiploClear        g_orig_diplo_clear    = nullptr;
 
 struct TradeLeagueGuardRuntime {
     eu4_sigs::TradeLeagueChangeTagGuardSpec spec{};
@@ -84,6 +91,13 @@ struct TradeLeagueGuardRuntime {
     bool        ready           = false;
 };
 TradeLeagueGuardRuntime g_tl_guard{};
+
+struct DiplomacyClearGuardRuntime {
+    eu4_sigs::DiplomacyClearGuardSpec spec{};
+    FnGetLogCtx fn_get_log_ctx = nullptr;
+    bool        ready          = false;
+};
+DiplomacyClearGuardRuntime g_diplo_clear_guard{};
 
 struct SupportIndepGuardSpec {
     uint32_t           fn_rva          = 0u;
@@ -1186,6 +1200,96 @@ void __fastcall Hook_TradeLeagueChangeTagGuard(void* league, uint64_t old_tag, u
     }
 }
 
+void __fastcall Hook_DiplomacyClearGuard(void* mgr) {
+    if (!mgr || !g_diplo_clear_guard.ready || !g_eu4_base) {
+        g_orig_diplo_clear(mgr);
+        return;
+    }
+
+    const uintptr_t mgr_va = reinterpret_cast<uintptr_t>(mgr);
+    uintptr_t vec_beg = 0u, vec_end = 0u;
+    if (!eu4::SafeReadPod(mgr_va + g_diplo_clear_guard.spec.off_lists_beg, vec_beg) ||
+        !eu4::SafeReadPod(mgr_va + g_diplo_clear_guard.spec.off_lists_beg + 8u, vec_end) ||
+        !vec_beg || vec_end <= vec_beg) {
+        g_orig_diplo_clear(mgr);
+        return;
+    }
+
+    uint8_t* log_ctx = nullptr;
+    uint32_t saved_log_flags = 0u;
+    if (g_diplo_clear_guard.fn_get_log_ctx) {
+        log_ctx = g_diplo_clear_guard.fn_get_log_ctx();
+        if (log_ctx) {
+            auto* const flg_p = reinterpret_cast<uint32_t*>(log_ctx + g_diplo_clear_guard.spec.off_log_flags);
+            saved_log_flags = *flg_p;
+            *flg_p = saved_log_flags & ~1u;
+        }
+    }
+
+    const size_t count = (vec_end - vec_beg) / 0x18u;
+    uint64_t drained = 0u;
+    for (size_t i = 0u; i < count && i < 65536u; ++i) {
+        const uintptr_t list_addr = vec_beg + i * 0x18u;
+        for (uint32_t iter = 0u; iter < 65536u; ++iter) {
+            uintptr_t head = 0u;
+            if (!eu4::SafeReadPod(list_addr, head) || !head) break;
+
+            uintptr_t node = head;
+            uintptr_t rel  = 0u;
+            for (uint32_t s = 0u; node && s < 65536u; ++s) {
+                uintptr_t d = 0u, nxt = 0u;
+                if (!eu4::SafeReadPod(node, d)) { node = 0u; break; }
+                if (d != 0u) { rel = d; break; }
+                if (!eu4::SafeReadPod(node + 0x10u, nxt) || nxt == node) { node = 0u; break; }
+                node = nxt;
+            }
+            if (!node || !rel) break;
+
+            uintptr_t vt = 0u, fn_ondis = 0u;
+            if (eu4::SafeReadPod(rel, vt) &&
+                vt >= g_eu4_base && vt < g_eu4_base + g_eu4_image_size &&
+                eu4::SafeReadPod(vt + 0x60u, fn_ondis) &&
+                fn_ondis >= g_eu4_base && fn_ondis < g_eu4_base + g_eu4_image_size) {
+                reinterpret_cast<FnDiploOnDisable>(fn_ondis)(reinterpret_cast<void*>(rel));
+            }
+            uintptr_t vt2 = 0u, fn_dtor = 0u;
+            if (eu4::SafeReadPod(rel, vt2) &&
+                vt2 >= g_eu4_base && vt2 < g_eu4_base + g_eu4_image_size &&
+                eu4::SafeReadPod(vt2, fn_dtor) &&
+                fn_dtor >= g_eu4_base && fn_dtor < g_eu4_base + g_eu4_image_size) {
+                reinterpret_cast<FnDiploDeletingDtor>(fn_dtor)(reinterpret_cast<void*>(rel), 1u);
+            }
+            ++drained;
+
+            uintptr_t cur = 0u;
+            if (eu4::SafeReadPod(list_addr, cur)) {
+                for (uint32_t s = 0u; cur && s < 65536u; ++s) {
+                    if (cur == node) {
+                        uintptr_t cur_d = 0u;
+                        if (eu4::SafeReadPod(cur, cur_d) && cur_d == rel) {
+                            *reinterpret_cast<uintptr_t*>(cur) = 0u;
+                        }
+                        break;
+                    }
+                    uintptr_t nxt = 0u;
+                    if (!eu4::SafeReadPod(cur + 0x10u, nxt) || nxt == cur) break;
+                    cur = nxt;
+                }
+            }
+        }
+    }
+
+    if (log_ctx) {
+        *reinterpret_cast<uint32_t*>(log_ctx + g_diplo_clear_guard.spec.off_log_flags) = saved_log_flags;
+    }
+
+    if (drained > 0u) {
+        g_diplo_clear_guarded.fetch_add(drained, std::memory_order_relaxed);
+    }
+
+    g_orig_diplo_clear(mgr);
+}
+
 template <typename FnPtr>
 inline bool SwapDataTableSlot(uintptr_t slot_rva, uintptr_t expected_rva, FnPtr detour, FnPtr* out_orig) {
     return ckit::gfx_dx9::SwapDataTableSlot(g_eu4_base, slot_rva, expected_rva, detour, out_orig);
@@ -1307,6 +1411,26 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                 g_tl_uaf_guard_installed   = true;
             }
         }
+        if (eu4_sigs::ResolveDiplomacyClearGuard(eu4_base, true, g_diplo_clear_guard.spec)) {
+            const uintptr_t addr = eu4_base + g_diplo_clear_guard.spec.fn_clear_rva;
+            const uint8_t* fn_bytes = reinterpret_cast<const uint8_t*>(addr);
+            const size_t near_len = g_diplo_clear_guard.spec.near_len;
+            const size_t abs_len  = sig_x64::AutoComputeNearLen(fn_bytes, 24u, 14u);
+            void* orig = nullptr;
+            if (near_len >= 5u &&
+                eng::patch::InstallInlineAuto("DiplomacyManager_Clear",
+                                              addr,
+                                              near_len,
+                                              abs_len ? abs_len : 15u,
+                                              reinterpret_cast<void*>(&Hook_DiplomacyClearGuard),
+                                              &orig)) {
+                g_diplo_clear_guard.fn_get_log_ctx =
+                    reinterpret_cast<FnGetLogCtx>(eu4_base + g_diplo_clear_guard.spec.fn_get_log_ctx_rva);
+                g_diplo_clear_guard.ready     = true;
+                g_orig_diplo_clear            = reinterpret_cast<FnDiploClear>(orig);
+                g_diplo_clear_guard_installed = true;
+            }
+        }
     }
 
     const bool want_icon_guard = cfg.enabled && cfg.prov_icon_leak_guard;
@@ -1317,8 +1441,8 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                                           icons.before, icons.after, sizeof(icons.before));
 
     if (cfg.log_path[0]) {
-        char buf[460];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s, SupportIndepUAFGuard=%s, TradeLeagueUAFGuard=%s, ProvIconLeakGuard=%s",
+        char buf[500];
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s, SupportIndepUAFGuard=%s, TradeLeagueUAFGuard=%s, DiploClearUAFGuard=%s, ProvIconLeakGuard=%s",
                   g_d3d9_installed ? "OK" : "OFF",
                   g_outliner_installed ? "OK" : "OFF",
                   cfg.outliner_min_ms,
@@ -1328,6 +1452,7 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                   g_bookmark_uaf_guard_installed ? "OK" : "OFF",
                   g_sup_indep_guard_installed ? "OK" : "OFF",
                   g_tl_uaf_guard_installed ? "OK" : "OFF",
+                  g_diplo_clear_guard_installed ? "OK" : "OFF",
                   icon_guard_installed ? "OK" : (want_icon_guard ? "SKIP" : "OFF"));
         eng::log::AppendLinePath(cfg.log_path, buf);
     }
@@ -1335,7 +1460,7 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
     return g_d3d9_installed || g_vsync_installed || g_outliner_installed ||
            g_govmech_guard_installed || g_diplo_uaf_guard_installed ||
            g_bookmark_uaf_guard_installed || g_sup_indep_guard_installed ||
-           g_tl_uaf_guard_installed || icon_guard_installed;
+           g_tl_uaf_guard_installed || g_diplo_clear_guard_installed || icon_guard_installed;
 }
 
 void PreUnhookRenderAccel(bool process_terminating) {
@@ -1363,6 +1488,8 @@ void ShutdownRenderAccel(bool process_terminating) {
     g_sup_indep_guard_installed = false;
     g_tl_uaf_guard_installed = false;
     g_tl_guard.ready = false;
+    g_diplo_clear_guard_installed = false;
+    g_diplo_clear_guard.ready = false;
 }
 
 }

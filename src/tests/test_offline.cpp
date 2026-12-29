@@ -2013,6 +2013,39 @@ int main(int argc, char** argv) {
             printf("[PASS] TradeLeagueChangeTagGuard (0-RVA resolve + drift sleep, tl=0x%X)\n", tl.fn_tl_changetag_rva);
         }
         {
+            eu4_sigs::DiplomacyClearGuardSpec dc{};
+            const auto image = reinterpret_cast<uintptr_t>(vimg.data());
+            const bool resolved = eu4_sigs::ResolveDiplomacyClearGuard(image, false, dc);
+            if (!resolved) {
+                printf("[FAIL] DiplomacyClearGuard resolve failed\n");
+                return 1;
+            }
+            if (is_steam_pe) {
+                if (dc.fn_clear_rva != 0x4E0D90u ||
+                    dc.fn_get_log_ctx_rva != 0x14D4C80u ||
+                    dc.off_lists_beg != 0x10u ||
+                    dc.off_log_flags != 0x38u ||
+                    dc.near_len < 5u) {
+                    printf("[FAIL] DiplomacyClearGuard Steam offsets mismatch (clr=0x%X log=0x%X beg=0x%X flg=0x%X near=%u)\n",
+                           dc.fn_clear_rva, dc.fn_get_log_ctx_rva, dc.off_lists_beg, dc.off_log_flags, dc.near_len);
+                    return 1;
+                }
+            }
+            const uint32_t patch_pos = dc.fn_clear_rva + 0xB3u;
+            if (patch_pos < vimg.size()) {
+                vimg[patch_pos] ^= 0xFFu;
+                eu4_sigs::DiplomacyClearGuardSpec drift{};
+                const bool accepted = eu4_sigs::ResolveDiplomacyClearGuard(image, false, drift);
+                vimg[patch_pos] ^= 0xFFu;
+                if (is_steam_pe && (accepted || drift.fn_clear_rva != 0u)) {
+                    printf("[FAIL] DiplomacyClearGuard accepted drifted body\n");
+                    return 1;
+                }
+            }
+            printf("[PASS] DiplomacyClearGuard (0-RVA resolve + drift sleep, clr=0x%X log=0x%X near=%u)\n",
+                   dc.fn_clear_rva, dc.fn_get_log_ctx_rva, dc.near_len);
+        }
+        {
             eu4_sigs::DefinedTextSearchSpec search{};
             const auto image = reinterpret_cast<uintptr_t>(vimg.data());
             if (eu4_sigs::ResolveDefinedTextSearch(image, false, search) != is_steam_pe) {
