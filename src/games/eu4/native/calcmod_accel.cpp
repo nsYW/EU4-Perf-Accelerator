@@ -8,6 +8,7 @@
 #include "eu4_helpers.h"
 #include "eu4_version.h"
 #include "sim_cache.h"
+#include "script_var_fast.h"
 #include "async_log.h"
 
 #include <algorithm>
@@ -1412,35 +1413,6 @@ struct MonSpatialSnap {
     uintptr_t region_set[kMonRegionCap]{};
 };
 
-__forceinline bool PtrSetInsert(uintptr_t* tbl, uint32_t cap, uintptr_t key, uint32_t& cnt) {
-    if (!key) return true;
-    const uint32_t mask = cap - 1u;
-    uint32_t idx = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> 52) & mask;
-    for (uint32_t p = 0; p < cap; ++p) {
-        const uint32_t s = (idx + p) & mask;
-        if (tbl[s] == key) return true;
-        if (tbl[s] == 0u) {
-            if (cnt * 4u >= cap * 3u) return false;
-            tbl[s] = key;
-            ++cnt;
-            return true;
-        }
-    }
-    return false;
-}
-
-__forceinline bool PtrSetContains(const uintptr_t* tbl, uint32_t cap, uintptr_t key) {
-    if (!key) return false;
-    const uint32_t mask = cap - 1u;
-    uint32_t idx = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> 52) & mask;
-    for (uint32_t p = 0; p < cap; ++p) {
-        const uintptr_t v = tbl[(idx + p) & mask];
-        if (v == key) return true;
-        if (v == 0u) return false;
-    }
-    return false;
-}
-
 SRWLOCK                            g_mon_build_lock = SRWLOCK_INIT;
 MonSpatialSnap                     g_mon_ring[kSnapRingSz]{};
 uint32_t                           g_mon_ring_idx = 0;
@@ -1514,11 +1486,11 @@ void __fastcall Hook_ProvCalcS12(ProvCalcCtx* ctx) {
         } else if (sp->area_cnt > 0 || sp->region_cnt > 0) {
             const auto* tmpl = *reinterpret_cast<const uint8_t* const*>(prov + 0x28);
             const uintptr_t area = tmpl ? *reinterpret_cast<const uintptr_t*>(tmpl + 0x40) : 0;
-            if (sp->area_cnt > 0 && area && PtrSetContains(sp->area_set, kMonAreaCap, area)) {
+            if (sp->area_cnt > 0 && area && algo::PtrSetContains(sp->area_set, kMonAreaCap, area)) {
                 cov = true;
             } else if (sp->region_cnt > 0 && area) {
                 const uintptr_t reg = *reinterpret_cast<const uintptr_t*>(area + 0x18);
-                if (reg && PtrSetContains(sp->region_set, kMonRegionCap, reg)) {
+                if (reg && algo::PtrSetContains(sp->region_set, kMonRegionCap, reg)) {
                     cov = true;
                 }
             }
@@ -1564,11 +1536,11 @@ void __fastcall Hook_ProvCalcS12(ProvCalcCtx* ctx) {
                     const auto* m_tmpl = *reinterpret_cast<const uint8_t* const*>(m_prov + 0x28);
                     const uintptr_t m_area = m_tmpl ? *reinterpret_cast<const uintptr_t*>(m_tmpl + 0x40) : 0;
                     if (m_area) {
-                        if (!PtrSetInsert(s.area_set, kMonAreaCap, m_area, s.area_cnt)) {
+                        if (!algo::PtrSetInsert(s.area_set, kMonAreaCap, m_area, s.area_cnt)) {
                             s.overflow = true; break;
                         }
                         const uintptr_t m_reg = *reinterpret_cast<const uintptr_t*>(m_area + 0x18);
-                        if (m_reg && !PtrSetInsert(s.region_set, kMonRegionCap, m_reg, s.region_cnt)) {
+                        if (m_reg && !algo::PtrSetInsert(s.region_set, kMonRegionCap, m_reg, s.region_cnt)) {
                             s.overflow = true; break;
                         }
                     }

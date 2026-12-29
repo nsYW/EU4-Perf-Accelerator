@@ -1374,7 +1374,7 @@ static bool HasWorkerSafeNativeChild(const std::vector<MicroOp>& ops) noexcept {
 CompiledTrigger* GetOrCompileTrigger(void* trig_void, bool allow_native_only = false, bool force_and_children = false);
 bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope);
 
-BlockCacheSlot* LookupOrCompileBlockSlot(void* eff_void, bool is_if_root, bool allow_single_op = false) {
+static __declspec(noinline) BlockCacheSlot* FindOrBuildEffectSlow(void* eff_void, bool is_if_root, bool allow_single_op) {
     uintptr_t k = reinterpret_cast<uintptr_t>(eff_void);
     uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 17)) & kBlockCacheMask;
     for (uint32_t probe = 0; probe < 16; ++probe) {
@@ -1475,6 +1475,14 @@ BlockCacheSlot* LookupOrCompileBlockSlot(void* eff_void, bool is_if_root, bool a
         }
     }
     return nullptr;
+}
+
+__forceinline BlockCacheSlot* LookupOrCompileBlockSlot(void* eff_void, bool is_if_root, bool allow_single_op = false) {
+    const uintptr_t k = reinterpret_cast<uintptr_t>(eff_void);
+    const auto idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 17)) & kBlockCacheMask;
+    auto* slot = &g_block_cache[idx];
+    if (slot->key.load(std::memory_order_acquire) == k) return slot;
+    return FindOrBuildEffectSlow(eff_void, is_if_root, allow_single_op);
 }
 
 CompiledBlock* GetOrCompileBlock(void* eff_void, bool is_if_root, bool allow_single_op = false) {
@@ -1619,7 +1627,7 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
     }
 
     void* rd_cv = nullptr;
-    FlatTable* rd_tbl = ResolveReadScope(scope, rd_cv);
+    FlatTable* rd_tbl = detail::ResolveEffectRead(scope, dst_tbl, dst_cv, rd_cv, ResolveProvTable);
     EnsureImported(dst_tbl, dst_cv);
     if (rd_tbl && rd_cv && rd_tbl != dst_tbl) {
         EnsureImported(rd_tbl, rd_cv);
@@ -1648,7 +1656,8 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
         return true;
     }
 
-    if (g_cfg.x64_jit && !t_in_parallel_worker && blk->pure_var_ops >= 2 && blk->count <= kBlockX64JitMaxOps) {
+    if (g_cfg.x64_jit && !t_in_parallel_worker && blk->pure_var_ops >= 2 &&
+        blk->count <= kBlockX64JitMaxOps && blk->jit_state.load(std::memory_order_relaxed) == 0) {
         uint32_t ec = blk->exec_count.fetch_add(1, std::memory_order_relaxed) + 1;
         uint32_t thresh = (blk->count >= 1024u) ? 2u : ((blk->pure_var_ops >= 3) ? 16u : 64u);
         if (ec == thresh) {

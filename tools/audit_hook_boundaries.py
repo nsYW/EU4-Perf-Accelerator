@@ -7,6 +7,7 @@ RIP-relative operands and ZERO relative branch/call instructions.
 import re
 import sys
 from pathlib import Path
+from steam_rvas import steam_source
 
 try:
     import pefile
@@ -34,7 +35,7 @@ def main():
         repo_root / "src" / "core" / "eu4_rvas.h",
     ]
     rvas_h = next((p for p in candidates if p.exists()), candidates[-1])
-    src = rvas_h.read_text(encoding="utf-8")
+    src = steam_source(rvas_h)
     pat = re.compile(
         r'(?:constexpr|inline)\s+(?:[\w:]+::)?HookSpec\s+(\w+)\s*=\s*\{\s*"([^"]+)"\s*,\s*(0x[0-9A-Fa-f]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,'
     )

@@ -61,26 +61,24 @@ void ApplyBodyContractsCold(const sig_engine::PeView& pe,
     std::memset(contract_blob, 0, kContractBlobBytes);
     if (mode_raw == 0u) return;
 
-    const auto mode = (mode_raw >= 2u) ? sig_engine::BodyContractMode::kStrictBody
-                                       : sig_engine::BodyContractMode::kStructDispSafe;
+    const auto mode = sig_engine::ContractModeFromByte(mode_raw);
     uint8_t slept_mask[kContractMaskBytes]{};
-    size_t name_pos = 0u;
     size_t slot_idx = 0u;
-
+    sig_engine::ContractCoverage coverage;
+    auto check = [&](uint32_t rva, bool ready, const sig_engine::BodyContractEntry& spec) noexcept {
+        const size_t idx = slot_idx++;
+        const auto result = sig_engine::CheckInstallContract(pe, rva, ready, spec, mode,
+            sig_engine::ContractHashPolicy::RequirePrimary);
+        coverage.Record(out, result, spec.name);
+        if (result != sig_engine::ContractResult::Mismatch) return false;
+        if (idx < kContractMaskBytes * 8u)
+            slept_mask[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7u));
+        return true;
+    };
     auto check_slot = [&](const char* name, eu4::HookSpec& hs,
                           uint64_t dh1, uint64_t dh2, uint64_t bh1, uint64_t bh2) noexcept {
-        const size_t idx = slot_idx++;
-        if (hs.rva == 0u || hs.near_len < 5u || (dh1 == 0ULL && bh1 == 0ULL)) return;
-        ++out.body_contracts_checked;
-        sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
-        if (!sig_engine::VerifyBodyContract(pe, static_cast<uint32_t>(hs.rva), spec, mode)) {
+        if (check(static_cast<uint32_t>(hs.rva), hs.near_len >= 5u, {name, 0u, dh1, dh2, bh1, bh2}))
             SleepHookSpec(hs);
-            if (idx < kContractMaskBytes * 8u) {
-                slept_mask[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7u));
-            }
-            ++out.body_contracts_slept;
-            sig_engine::AppendSleptContractName(out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
-        }
     };
 #define EU4_CHECK_CONTRACT(nm, hs, dh1, dh2, bh1, bh2) \
     check_slot(nm, eu4::hs, dh1, dh2, bh1, bh2);
@@ -89,18 +87,8 @@ void ApplyBodyContractsCold(const sig_engine::PeView& pe,
 
     auto check_vslot = [&](const char* name, eu4::VTableHookSpec& vhs,
                            uint64_t dh1, uint64_t dh2, uint64_t bh1, uint64_t bh2) noexcept {
-        const size_t idx = slot_idx++;
-        if (vhs.slot_rva == 0u || vhs.fn_rva == 0u || (dh1 == 0ULL && bh1 == 0ULL)) return;
-        ++out.body_contracts_checked;
-        sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
-        if (!sig_engine::VerifyBodyContract(pe, static_cast<uint32_t>(vhs.fn_rva), spec, mode)) {
+        if (check(static_cast<uint32_t>(vhs.fn_rva), vhs.slot_rva != 0u, {name, 0u, dh1, dh2, bh1, bh2}))
             SleepVTableHookSpec(vhs);
-            if (idx < kContractMaskBytes * 8u) {
-                slept_mask[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7u));
-            }
-            ++out.body_contracts_slept;
-            sig_engine::AppendSleptContractName(out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
-        }
     };
 #define EU4_CHECK_VTABLE_CONTRACT(nm, vhs, dh1, dh2, bh1, bh2) \
     check_vslot(nm, eu4::vhs, dh1, dh2, bh1, bh2);

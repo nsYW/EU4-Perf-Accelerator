@@ -878,16 +878,15 @@ void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint
 
     void* dst_cv = nullptr;
     FlatTable* dst_tbl = ResolveTargetScope(scope, dst_cv);
-    void* rd_cv = nullptr;
-    FlatTable* rd_tbl = ResolveReadScope(scope, rd_cv);
     if (!dst_tbl || !dst_cv) {
+        void* unused = nullptr;
+        ResolveReadScope(scope, unused);
         if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("while_noscope", 0);
         g_orig_while_eff(eff_void, scope, a3, a4);
         return;
     }
-    EnsureImported(dst_tbl, dst_cv);
-    if (rd_tbl && rd_cv && rd_tbl != dst_tbl) EnsureImported(rd_tbl, rd_cv);
-
+    void* rd_cv = nullptr;
+    FlatTable* rd_tbl = detail::ResolveEffectRead(scope, dst_tbl, dst_cv, rd_cv, ResolveProvTable);
     ++g_while_fast_calls;
     EstateBatchGuard guard;
 
@@ -896,6 +895,7 @@ void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint
     auto* b_end = *reinterpret_cast<void* const* const*>(we + 0x18);
 
     uint32_t iter = 0;
+    uint64_t jit_ops = 0;
     for (; iter < 100000u; ++iter) {
         EnsureImported(dst_tbl, dst_cv);
         if (rd_tbl && rd_cv && rd_tbl != dst_tbl) EnsureImported(rd_tbl, rd_cv);
@@ -926,12 +926,11 @@ void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint
         }
         if (!cond) break;
 
-        ++g_while_fast_iters;
         if (body_blk) {
             JitBlockFn bj = body_blk->jit_fn.load(std::memory_order_acquire);
             if (bj) {
                 HOT_INC(g_jit_exec_calls);
-                g_bytecode_ops_executed.fetch_add(body_blk->pure_var_ops, std::memory_order_relaxed);
+                jit_ops += body_blk->pure_var_ops;
                 bj(dst_tbl, rd_tbl, scope, a3, &g_jit_runtime);
             } else {
                 RunCompiledBlock(body_blk, scope, a3);
@@ -950,6 +949,8 @@ void __fastcall DetourWhileEffect(void* eff_void, void* scope, uint64_t a3, uint
             }
         }
     }
+    g_while_fast_iters += iter;
+    if (jit_ops) g_bytecode_ops_executed.fetch_add(jit_ops, std::memory_order_relaxed);
     if (iter > 0 && body_blk) {
         if (!IsProvinceFlatTable(dst_tbl) && !t_in_parallel_worker) {
             g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
@@ -1246,6 +1247,7 @@ uint64_t __fastcall DetourMut4(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a
     return RunTargetedCountryMut(&cid, 1u, true, a1, a2, a3, a4, g_orig_mut4);
 }
 uint64_t __fastcall DetourChangeTags(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    const detail::TagFlagScope changing_flags;
     eu4_simcache::FlushDeferredTradeRouteClearAll();
     uint64_t r = 0;
     if (!g_cfg.fast_variables) {
@@ -1438,8 +1440,9 @@ void WriteAccelSummary() {
     }
     auto ss = eng::slab::GetSlabStats();
     if (ss.active) {
-        fprintf(f, "  mimalloc v2.1.9 Alloc: zero-lock active (cross_dll=%llu, shielded=%llu, pass=%llu) commit=%llu MB (peak %llu MB)\n",
-                static_cast<unsigned long long>(ss.cross_dll_frees),
+        char free_stats[64];
+        fprintf(f, "  mimalloc v2.1.9 Alloc: zero-lock active (%s, shielded=%llu, pass=%llu) commit=%llu MB (peak %llu MB)\n",
+                eng::slab::FormatFreeDiagnostics(ss, free_stats),
                 static_cast<unsigned long long>(ss.shielded_dlls),
                 static_cast<unsigned long long>(ss.passthrough_allocs),
                 static_cast<unsigned long long>(ss.current_commit_mb),

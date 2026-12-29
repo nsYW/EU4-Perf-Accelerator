@@ -3,6 +3,8 @@
 #include <intrin.h>
 #include <emmintrin.h>
 #include "var_accel.h"
+#include "var_import.h"
+#include "tag_flag_scope.h"
 #include "deep_xray.h"
 #include "rk_accel.h"
 #include "parser_accel.h"
@@ -24,6 +26,9 @@
 #include "seqlock_ring.h"
 #include "vertical_bitset_index.h"
 #include "var_simd_avx2.h"
+#include "text_codec.h"
+#include "script_var_fast.h"
+#include "flag_container_index.h"
 #include "par_ctry_collector.h"
 #include <algorithm>
 #include <atomic>
@@ -1300,7 +1305,7 @@ CountryFlagBitset* GetOrBuildCountryFlagBitset(uint16_t flag_id) {
 }
 
 bool TryQueryCountryFlagBitset(int16_t cid, uint16_t flag_id, bool& out_has_flag) {
-    if (!g_flag_hooks_installed || g_cfg.verify_mode || !g_eu4_base ||
+    if (!g_flag_hooks_installed || g_cfg.verify_mode || !g_eu4_base || detail::TagFlagScope::Active() ||
         cid < 0 || static_cast<uint32_t>(cid) >= kMaxCountries) {
         return false;
     }
@@ -1344,31 +1349,7 @@ bool __fastcall JitCountryFlagCb(void* scope, uint16_t flag_id) {
     return CheckCountryFlagSimd(cid, flag_id);
 }
 
-__forceinline uint64_t RapidMixVar(uint64_t a, uint64_t b) {
-    uint64_t hi = 0;
-    uint64_t lo = _umul128(a, b, &hi);
-    return lo ^ hi;
-}
-
-__forceinline uint64_t HashVarSlice64(const char* s, size_t len) {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(s);
-    size_t rem = len;
-    uint64_t h = 0x2D358DCCAA6C78A5ULL ^ (static_cast<uint64_t>(len) * 0x8BB84B93962EACC9ULL);
-    while (rem >= 8u) {
-        uint64_t w = 0;
-        memcpy(&w, p, 8);
-        h = RapidMixVar(h ^ w, 0xE7037ED1A0B428DBULL);
-        p += 8;
-        rem -= 8;
-    }
-    if (rem > 0) {
-        uint64_t tail = 0;
-        for (size_t i = 0; i < rem; ++i) tail |= static_cast<uint64_t>(p[i]) << (i * 8);
-        h = RapidMixVar(h ^ tail, 0xA0761D6478BD642FULL);
-    }
-    h = RapidMixVar(h ^ len, 0x8BB84B93962EACC9ULL);
-    return h ? h : 1ULL;
-}
+using algo::HashVarSlice64;
 
 __forceinline uint16_t FindExistingVarId(const char* s, size_t len) {
     if (!s || len == 0 || len > 512 || !g_intern_table) return 0;
@@ -1677,43 +1658,15 @@ VarChunk* __fastcall GetOrAllocChunk(FlatTable* tbl, uint32_t ci) {
     return fresh;
 }
 
-void ClearTableChunks(FlatTable* tbl) {
-    uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
-    for (uint32_t ci = 0; ci < mc; ++ci) {
-        VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
-        if (c) {
-            memset(c->val, 0, sizeof(c->val));
-            for (uint32_t w = 0; w < kChunkWords; ++w) {
-                c->present[w] = 0;
-                c->dirty[w]   = 0;
-            }
-        }
-    }
-    tbl->has_dirty.store(0, std::memory_order_relaxed);
-}
-
-void EnsureImported(FlatTable* tbl, void* cv) {
-    uintptr_t cv_addr = reinterpret_cast<uintptr_t>(cv);
-    uint64_t native_head = *reinterpret_cast<const uint64_t*>(cv_addr + 0x18);
-
-    uint8_t st = tbl->state.load(std::memory_order_acquire);
-    if (st == 2 &&
-        tbl->bound_cv.load(std::memory_order_relaxed) == cv_addr &&
-        tbl->bound_head.load(std::memory_order_relaxed) == native_head) {
-        return;
-    }
-
+__declspec(noinline) void ImportVariablesSlow(FlatTable* tbl, uintptr_t cv_addr, uint64_t native_head) {
     AcquireSRWLockExclusive(&tbl->flush_lock);
-    st = tbl->state.load(std::memory_order_acquire);
-    if (st == 2 &&
-        tbl->bound_cv.load(std::memory_order_relaxed) == cv_addr &&
-        tbl->bound_head.load(std::memory_order_relaxed) == native_head) {
+    if (detail::MatchesImportedTable(tbl, cv_addr, native_head)) {
         ReleaseSRWLockExclusive(&tbl->flush_lock);
         return;
     }
 
     tbl->state.store(1, std::memory_order_release);
-    ClearTableChunks(tbl);
+    ckit::ir::ClearTableChunks(tbl);
     g_import_count.fetch_add(1, std::memory_order_relaxed);
 
     uintptr_t head = static_cast<uintptr_t>(native_head);
@@ -1742,6 +1695,10 @@ void EnsureImported(FlatTable* tbl, void* cv) {
     tbl->bound_head.store(native_head, std::memory_order_relaxed);
     tbl->state.store(2, std::memory_order_release);
     ReleaseSRWLockExclusive(&tbl->flush_lock);
+}
+
+__forceinline void EnsureImported(FlatTable* tbl, void* cv) {
+    detail::EnsureTableImported<ImportVariablesSlow>(tbl, cv);
 }
 
 __forceinline int32_t FlatGetNoImport(FlatTable* tbl, uint16_t var_id) {
@@ -5029,7 +4986,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
             if (!check_req_inline(*s)) return false;
         }
     }
-    if (cfg.fast_variables || cfg.fast_refresh_knowledge || cfg.fast_ai_prov_val) {
+    if (cfg.fast_variables || cfg.simd_flags || cfg.fast_refresh_knowledge || cfg.fast_ai_prov_val) {
         if (!check_req_inline(eu4::kHookChangeTags)) return false;
     }
     if (cfg.bytecode_triggers) {
@@ -5167,7 +5124,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
         ok &= InstallNear5Typed(eu4::kHookNativeMut4, &DetourMut4, &g_orig_mut4);
     }
     bool change_tags_hooked = false;
-    if (cfg.fast_variables || cfg.fast_refresh_knowledge || cfg.fast_ai_prov_val || cfg.fast_trade_route_clear) {
+    if (need_flag_hooks || cfg.fast_refresh_knowledge || cfg.fast_ai_prov_val || cfg.fast_trade_route_clear) {
         change_tags_hooked = InstallNear5Typed(eu4::kHookChangeTags, &DetourChangeTags, &g_orig_change_tags);
         ok &= change_tags_hooked;
     }

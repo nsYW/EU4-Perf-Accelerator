@@ -4,6 +4,7 @@
 #include "eu4_rvas.h"
 #include "eu4_version.h"
 #include "hook_util.h"
+#include "mp_transfer.h"
 #include "async_log.h"
 #include "sig_engine.h"
 #include "zip_core.h"
@@ -67,12 +68,6 @@ double                          g_qpc_to_sec            = 0.0;
 char                            g_log_path[512]         = {};
 
 thread_local bool t_send_backpressure = false;
-
-inline double NowSec() noexcept {
-    LARGE_INTEGER q{};
-    QueryPerformanceCounter(&q);
-    return static_cast<double>(q.QuadPart) * g_qpc_to_sec;
-}
 
 inline void LogMp(const char* msg) {
     if (g_log_path[0]) eng::log::AppendLinePath(g_log_path, msg);
@@ -180,7 +175,7 @@ void PumpWindowLocked(void* self, const ckit::mp::PumpPlan& plan) {
 
         const int32_t after_sent = *reinterpret_cast<const int32_t*>(bytes + 0x90);
         const bool send_ok = (after_sent == c) && !t_send_backpressure;
-        if (!g_mgr.OnChunkSendResult(reinterpret_cast<uintptr_t>(self), c, send_ok, NowSec())) {
+        if (!g_mgr.OnChunkSendResult(reinterpret_cast<uintptr_t>(self), c, send_ok, ckit::mp::NowSec(g_qpc_to_sec))) {
             break;
         }
     }
@@ -210,7 +205,7 @@ void __fastcall DetourLargeFileStart(void* self, void* send_data_sptr, uint8_t f
         if (g_policy.compress_hotjoin && bytes[0x8C] == 0u && !already_zip &&
             total_bytes >= kMinHotjoinZipBytes && total_bytes <= kMaxHotjoinZipBytes &&
             IsHotJoinDataFileName(bytes)) {
-            const double t0 = NowSec();
+            const double t0 = ckit::mp::NowSec(g_qpc_to_sec);
             std::vector<uint8_t> zip_buf;
             if (eng::zip::BuildSingleEntryZip(raw_beg, total_bytes, "data",
                                               g_policy.hotjoin_zip_level, g_policy.hotjoin_zip_threads, zip_buf) &&
@@ -233,7 +228,7 @@ void __fastcall DetourLargeFileStart(void* self, void* send_data_sptr, uint8_t f
                     used_hotjoin_zip = true;
                     g_mgr.RecordHotjoinCompressed(raw_orig_bytes, zip_size);
 
-                    const double ms = (NowSec() - t0) * 1000.0;
+                    const double ms = (ckit::mp::NowSec(g_qpc_to_sec) - t0) * 1000.0;
                     char msg[256];
                     _snprintf_s(msg, sizeof(msg), _TRUNCATE,
                                 EU4_PERF_LOG_PREFIX " [MpTransfer] M5 Hotjoin ZIP: %.2f MB -> %.2f MB (%.1f%%) in %.1f ms (vanilla-compat _bCompressed=1)",
@@ -251,7 +246,7 @@ void __fastcall DetourLargeFileStart(void* self, void* send_data_sptr, uint8_t f
             (total_bytes + static_cast<size_t>(chunk_sz) - 1u) / static_cast<size_t>(chunk_sz));
         *reinterpret_cast<int32_t*>(bytes + 0x50) = chunk_sz;
 
-        g_mgr.OnStartTransfer(reinterpret_cast<uintptr_t>(self), total_bytes, expected_chunks, chunk_sz, tk, NowSec());
+        g_mgr.OnStartTransfer(reinterpret_cast<uintptr_t>(self), total_bytes, expected_chunks, chunk_sz, tk, ckit::mp::NowSec(g_qpc_to_sec));
 
         if (used_hotjoin_zip) {
             g_orig_start(self, &zip_sptr, flush_session, 0u);
@@ -265,12 +260,12 @@ void __fastcall DetourLargeFileStart(void* self, void* send_data_sptr, uint8_t f
 }
 
 void __fastcall DetourLargeFileAccept(void* self, void* chunk_vec, int32_t chunk_idx) {
-    g_mgr.NotifyChunkReceived(NowSec());
+    g_mgr.NotifyChunkReceived(ckit::mp::NowSec(g_qpc_to_sec));
     g_orig_accept(self, chunk_vec, chunk_idx);
 }
 
 void __fastcall DetourLargeFileSendNext(void* self, int32_t acked_chunk) {
-    const ckit::mp::PumpPlan plan = g_mgr.OnAckReceived(reinterpret_cast<uintptr_t>(self), acked_chunk, NowSec());
+    const ckit::mp::PumpPlan plan = g_mgr.OnAckReceived(reinterpret_cast<uintptr_t>(self), acked_chunk, ckit::mp::NowSec(g_qpc_to_sec));
     if (!plan.handled) {
         g_orig_send_next(self, acked_chunk);
         return;
@@ -281,7 +276,7 @@ void __fastcall DetourLargeFileSendNext(void* self, int32_t acked_chunk) {
 void __fastcall DetourLargeFileUpdate(void* self) {
     const auto* bytes = reinterpret_cast<const uint8_t*>(self);
     if (bytes[0x54] != 0u) {
-        const ckit::mp::PumpPlan plan = g_mgr.OnUpdateTick(reinterpret_cast<uintptr_t>(self), NowSec());
+        const ckit::mp::PumpPlan plan = g_mgr.OnUpdateTick(reinterpret_cast<uintptr_t>(self), ckit::mp::NowSec(g_qpc_to_sec));
         if (plan.handled) {
             if (plan.start_chunk < plan.end_chunk_excl) {
                 PumpWindowLocked(self, plan);
@@ -297,7 +292,7 @@ uint8_t __fastcall DetourNakamaSend(void* self, void* peer, const void* data, in
     uint8_t ok = 0u;
     const auto* bytes = reinterpret_cast<const uint8_t*>(self);
     if (g_fn_nakama_int && *reinterpret_cast<const int32_t*>(bytes + 0x24) != 0 &&
-        g_mgr.IsFlushBoostActive(NowSec())) {
+        g_mgr.IsFlushBoostActive(ckit::mp::NowSec(g_qpc_to_sec))) {
         ok = g_fn_nakama_int(self, peer, data, len, bReliable, 1u);
         g_mgr.RecordFlushBoost();
     } else {
@@ -507,9 +502,7 @@ bool InitMpTransferAccel(uintptr_t eu4_base, const char* log_path, const ckit::m
         strncpy_s(g_log_path, sizeof(g_log_path), log_path, _TRUNCATE);
     }
 
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    g_qpc_to_sec = (freq.QuadPart > 0) ? (1.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    g_qpc_to_sec = ckit::mp::QpcSecondsPerTick();
 
     g_policy = pol;
     g_mgr.Configure(g_policy);

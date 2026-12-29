@@ -42,7 +42,6 @@ namespace {
 enum class RunMode { Disabled, Verify, Accel };
 RunMode g_run_mode = RunMode::Disabled;
 bool g_initialized = false;
-std::atomic<bool> g_in_dllmain_attach{false};
 
 struct ActiveSubsystems {
     bool sim_cache    = false;
@@ -99,24 +98,6 @@ bool IsSubForceDisabled(const char* a, const char* b = nullptr, const char* c = 
     return false;
 }
 
-void GetDllDirectory(HMODULE hMod, char* out, size_t out_sz) {
-    char path[MAX_PATH] = {};
-    GetModuleFileNameA(hMod, path, MAX_PATH);
-    char* slash = strrchr(path, '\\');
-    if (slash) *(slash + 1) = '\0';
-    else path[0] = '\0';
-    strncpy_s(out, out_sz, path, _TRUNCATE);
-}
-
-void GetDllDirectoryW(HMODULE hMod, wchar_t* out, size_t out_sz) {
-    wchar_t path[4096] = {};
-    GetModuleFileNameW(hMod, path, 4096);
-    wchar_t* slash = wcsrchr(path, L'\\');
-    if (slash) *(slash + 1) = L'\0';
-    else path[0] = L'\0';
-    wcsncpy_s(out, out_sz, path, _TRUNCATE);
-}
-
 bool ProbeCorePeSections(uintptr_t base,
                          uint32_t& out_text_va,
                          uint32_t& out_text_vsize,
@@ -167,9 +148,9 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
     g_initialized = true;
 
     char dir[MAX_PATH] = {};
-    GetDllDirectory(hMod, dir, sizeof(dir));
+    eng::startup::ModuleDirectory(hMod, dir, sizeof(dir));
     wchar_t wdir[4096] = {};
-    GetDllDirectoryW(hMod, wdir, 4096);
+    eng::startup::ModuleDirectory(hMod, wdir, 4096);
 
     wchar_t wini[4096] = {};
     _snwprintf_s(wini, 4096, _TRUNCATE, L"%seu4_perf_accel.ini", wdir);
@@ -344,7 +325,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         ini_doc.GetString("general", "profile", "auto", profile_str, sizeof(profile_str));
 
         char exe_dir[MAX_PATH] = {};
-        GetDllDirectory(GetModuleHandleA(nullptr), exe_dir, sizeof(exe_dir));
+        eng::startup::ModuleDirectory(GetModuleHandleA(nullptr), exe_dir, sizeof(exe_dir));
 
         bool use_custom = (_stricmp(profile_str, "custom") == 0);
         bool enable_heavy_script = false;
@@ -369,6 +350,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         eu4_accel::AccelConfig acfg{};
         acfg.verify_mode = is_verify;
         acfg.log_bench    = ini_doc.GetBool("accel", "log_bench", false);
+        const bool slab_diagnostics = ini_doc.GetBool("general", "slab_diagnostics", false);
         acfg.deep_xray    = ini_doc.GetBool("accel", "deep_xray", false);
         const bool legacy_startup_xray = ini_doc.GetBool("accel", "startup_xray", false);
         acfg.allow_mt_custom_hooks  = (!used_dyn_sigs || sig_rep.caps.mt_custom);
@@ -818,6 +800,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
                 sb.host_base            = eu4_base;
                 sb.host_name            = "eu4.exe";
                 sb.log_tag              = EU4_PERF_VERSION_TAG;
+                sb.diagnostics          = slab_diagnostics;
                 sb.rva_crt_heap_ptr     = eu4::RVA_g_CrtHeap;
                 sb.rva_iat_heap_alloc   = eu4::RVA_Iat_HeapAlloc;
                 sb.rva_iat_heap_free    = eu4::RVA_Iat_HeapFree;
@@ -835,11 +818,6 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         emit_health(sig_rep, used_dyn_sigs, unk_n_report, unk_keys_report, "");
         eng::log::FlushAll();
     }
-}
-
-void DeferredInitEntry(void* ctx) {
-    const bool outside_loader_lock = !g_in_dllmain_attach.load(std::memory_order_acquire);
-    InitPlugin(reinterpret_cast<HMODULE>(ctx), outside_loader_lock);
 }
 
 void ShutdownPlugin(bool process_terminating) {
@@ -894,12 +872,7 @@ void ShutdownPlugin(bool process_terminating) {
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
-        g_in_dllmain_attach.store(true, std::memory_order_release);
-        const bool scheduled = eng::startup::ScheduleDeferredStartup(&DeferredInitEntry, hinstDLL);
-        g_in_dllmain_attach.store(false, std::memory_order_release);
-        if (!scheduled) {
-            InitPlugin(hinstDLL, false);
-        }
+        eng::startup::StartPlugin<InitPlugin>(hinstDLL);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         ShutdownPlugin(lpvReserved != nullptr);
     }

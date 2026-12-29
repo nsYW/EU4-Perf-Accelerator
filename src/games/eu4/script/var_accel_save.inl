@@ -1,65 +1,3 @@
-bool FlatHasAnyPresent(FlatTable* tbl) {
-    if (!tbl || tbl->state.load(std::memory_order_acquire) != 2) return false;
-    uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
-    const uint32_t limit_mc = (mc <= kMaxChunks) ? mc : kMaxChunks;
-    for (uint32_t ci = 0; ci < limit_mc; ++ci) {
-        VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
-        if (!c) continue;
-        for (uint32_t w = 0; w < kChunkWords; ++w) {
-            if (c->present[w] != 0) return true;
-        }
-    }
-    return false;
-}
-
-static constexpr char kDigits200[201] =
-    "0001020304050607080910111213141516171819"
-    "2021222324252627282930313233343536373839"
-    "4041424344454647484950515253545556575859"
-    "6061626364656667686970717273747576777879"
-    "8081828384858687888990919293949596979899";
-
-inline char* AppendFixedPointFast(char* p, int32_t val) {
-    uint32_t uval;
-    if (val < 0) {
-        *p++ = '-';
-        uval = static_cast<uint32_t>(-static_cast<int64_t>(val));
-    } else {
-        uval = static_cast<uint32_t>(val);
-    }
-    uint32_t uwhole = static_cast<uint32_t>((static_cast<uint64_t>(uval) * 0x10624DD3ULL) >> 38);
-    uint32_t ufrac  = uval - uwhole * 1000u;
-
-    char tmp[12];
-    char* t = tmp + 12;
-    while (uwhole >= 100u) {
-        uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(uwhole) * 0x51EB851FULL) >> 37);
-        uint32_t r = uwhole - q * 100u;
-        uwhole = q;
-        t -= 2;
-        t[0] = kDigits200[r * 2];
-        t[1] = kDigits200[r * 2 + 1];
-    }
-    if (uwhole >= 10u) {
-        t -= 2;
-        t[0] = kDigits200[uwhole * 2];
-        t[1] = kDigits200[uwhole * 2 + 1];
-    } else {
-        *--t = static_cast<char>('0' + uwhole);
-    }
-    size_t wlen = static_cast<size_t>((tmp + 12) - t);
-    memcpy(p, t, wlen);
-    p += wlen;
-
-    *p++ = '.';
-    uint32_t f_hi = (ufrac * 0x51EB851FULL) >> 37;
-    uint32_t f_lo = ufrac - f_hi * 100u;
-    p[0] = static_cast<char>('0' + f_hi);
-    p[1] = kDigits200[f_lo * 2];
-    p[2] = kDigits200[f_lo * 2 + 1];
-    return p + 3;
-}
-
 void EnsureSortedVarIds() {
     uint32_t cur_next = g_next_var_id.load(std::memory_order_acquire);
     if (cur_next <= 1) return;
@@ -136,7 +74,7 @@ bool TryFastWriteMembersFromFlat(FlatTable* tbl, void* cv, uint64_t writer_u) {
                 cur = tl_buf;
             }
             char num_buf[24];
-            char* num_end = AppendFixedPointFast(num_buf, val);
+            char* num_end = eng::text::AppendFixed1e3Fast(num_buf, val);
             std::string big_line;
             big_line.reserve(need);
             if (indent > 0) big_line.append(static_cast<size_t>(indent), '\t');
@@ -160,7 +98,7 @@ bool TryFastWriteMembersFromFlat(FlatTable* tbl, void* cv, uint64_t writer_u) {
         memcpy(cur, name.data(), name.size());
         cur += name.size();
         *cur++ = '=';
-        cur = AppendFixedPointFast(cur, val);
+        cur = eng::text::AppendFixed1e3Fast(cur, val);
         *cur++ = '\n';
         ++vars_written;
     };
@@ -265,7 +203,7 @@ uint64_t __fastcall DetourProvWriteMembers(uint64_t prov, uint64_t a2, uint64_t 
                                   (*reinterpret_cast<const uint8_t*>(a2 + 0x18) == 0) &&
                                   IsFlatTableBoundToCv(tbl, cv);
             if (can_skip_flush) {
-                bool has_any = FlatHasAnyPresent(tbl);
+                bool has_any = ckit::ir::FlatHasAnyPresent(tbl);
                 bool native_nonempty = (*reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(cv) + 0x20) != 0);
                 if (has_any == native_nonempty) {
                     ++g_fast_savewrite_flushes_avoided;
@@ -291,7 +229,7 @@ uint64_t __fastcall DetourCountryWriteMembers(uint64_t country, uint64_t a2, uin
                                       (*reinterpret_cast<const uint8_t*>(a2 + 0x18) == 0) &&
                                       IsFlatTableBoundToCv(tbl, cv);
                 if (can_skip_flush) {
-                    bool has_any = FlatHasAnyPresent(tbl);
+                    bool has_any = ckit::ir::FlatHasAnyPresent(tbl);
                     bool native_nonempty = (*reinterpret_cast<const uint64_t*>(reinterpret_cast<uintptr_t>(cv) + 0x20) != 0);
                     if (has_any == native_nonempty) {
                         ++g_fast_savewrite_flushes_avoided;

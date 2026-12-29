@@ -3091,7 +3091,6 @@ void TestSdkHardeningRegressions() {
 }
 
 void TestNextGenJominiAndClangFoundation() {
-    // 1. Clang/LLVM BodyContract resilience (multi-byte NOPs + UD2 pass-through).
     {
         static constexpr uint8_t kFnClean[] = {
             0x48, 0x8B, 0x81, 0x20, 0x01, 0x00, 0x00, // mov rax, [rcx+0x120]
@@ -3111,13 +3110,11 @@ void TestNextGenJominiAndClangFoundation() {
               "Clang multi-byte NOP tail padding produces identical BodyContract hash");
     }
 
-    // 2. Dynamic CFG target registration (no-op on non-CFG process, zero static IAT).
     {
         CHECK(eng::mem::RegisterCfgValidCallTarget(reinterpret_cast<void*>(&TestNextGenJominiAndClangFoundation)),
               "RegisterCfgValidCallTarget succeeds cleanly");
     }
 
-    // 3. DXGI Flip-Model ALLOW_TEARING & Vulkan dynamic dispatch adapter.
     {
         eng::gfx::ResetPresentAdapterForTest();
         eng::gfx::PresentPolicy pol{};
@@ -3167,7 +3164,6 @@ void TestNextGenJominiAndClangFoundation() {
         eng::gfx::ResetPresentAdapterForTest();
     }
 
-    // 4. DX12 DXC shader cache key domain separation.
     {
         const char src[] = "float4 main() : SV_TARGET { return 1; }";
         eng::gfx::DxcBufferView buf{ src, sizeof(src) - 1u, 0u };
@@ -3178,7 +3174,6 @@ void TestNextGenJominiAndClangFoundation() {
         CHECK(ka.h1 != 0ULL && !(ka == kb), "ComputeDxcCompileCacheKey distinguishes shader profile args");
     }
 
-    // 5. ABI LayoutTraits (MSVC vs Itanium libstdc++ vs libc++).
     {
         alignas(8) uint8_t msvc_sso[32]{};
         std::memcpy(msvc_sso, "eu4_ok", 6u);
@@ -3197,7 +3192,6 @@ void TestNextGenJominiAndClangFoundation() {
               "AdjustVTableSlotAfterDtor accounts for dual Itanium dtor slots");
     }
 
-    // 6. Jomini Paradox Launcher v2 content_load.json parser.
     {
         std::vector<std::string> mods;
         const std::string cjson =

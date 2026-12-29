@@ -41,12 +41,15 @@ if /I "%~1"=="pgo-opt" set "PGO_MODE=USE"
 echo [1/2] Configuring EU4 Thin-Layer + 4-SDK CMake build ^(Generator: %CMAKE_GEN%, PGO: %PGO_MODE%^) ...
 cmake -S ".." -B "build\cmake" -G "%CMAKE_GEN%" ^
     -DCMAKE_BUILD_TYPE=Release ^
+    -DPDX_SDK_TESTS=ON ^
     -DPDX_PGO_MODE=%PGO_MODE%
-if errorlevel 1 (popd & exit /b 1)
+if not "%errorlevel%"=="0" (popd & exit /b 1)
 
 echo [2/2] Building eu4_perf_accel.dll + version.dll + test_offline.exe + test_engines_standalone.exe ...
 cmake --build "build\cmake" --parallel
-if errorlevel 1 (popd & exit /b 1)
+if not "%errorlevel%"=="0" (popd & exit /b 1)
+ctest --test-dir "build\cmake" -C Release --output-on-failure --no-tests=error -R "^sdk_"
+if not "%errorlevel%"=="0" (popd & exit /b 1)
 
 popd
 echo [DONE] Built build\eu4_perf_accel.dll, build\version.dll, and build\test_offline.exe

@@ -189,6 +189,7 @@ void InvalidateProvLocalEpochs(int32_t pid) noexcept;
 void NotifyTradeRouteClearFlushHooks(bool country_write_mem_ok, bool change_tags_ok) noexcept;
 bool IsTradeRouteClearDeferAllowedForTest() noexcept;
 bool RunProvPruneSeqLockStressTest() noexcept;
+bool RunTradeAndOpinionCacheTests();
 bool RunCtryPruneInvalidateTest() noexcept;
 bool RunSuppressProvCalcModEpochTest() noexcept;
 void FlushDeferredTradeRouteClearForCountry(void* ctry) noexcept;

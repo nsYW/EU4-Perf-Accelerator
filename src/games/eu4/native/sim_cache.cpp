@@ -10,6 +10,8 @@
 #include "msvc_umap_mirror.h"
 #include "attr_bitset_cache.h"
 #include "clausewitz_rng.h"
+#include "pdx_seqlock_table.h"
+#include "reachability_matrix.h"
 #include "fpu_guard.h"
 #include "var_simd_avx2.h"
 #include "eu4_rvas.h"
@@ -4345,6 +4347,50 @@ bool RunProvPruneSeqLockStressTest() noexcept {
     w2.join();
     r1.join();
     return !torn.load(std::memory_order_acquire) && good_reads.load(std::memory_order_relaxed) > 0u;
+}
+
+bool RunTradeAndOpinionCacheTests() {
+    OpinionProvCacheEntry entry{};
+    auto* map = entry.own_map;
+    OpinionProvCacheEntry::ResetMap(map);
+    if (!OpinionProvCacheEntry::Accumulate(map, entry.own_used, 511, 123, 456)) return false;
+    const auto* hit = OpinionProvCacheEntry::Lookup(map, 511);
+    if (!hit || hit->sum != 123 || hit->pids[0] != 456) return false;
+    OpinionProvCacheEntry::ResetMap(map);
+    if (OpinionProvCacheEntry::Lookup(map, -1) || OpinionProvCacheEntry::Lookup(map, 511) ||
+        OpinionProvCacheEntry::Accumulate(map, entry.own_used, -1, 1, 1)) return false;
+
+    const auto old_rm = g_orig_ctry_rm_mods;
+    const auto old_year = g_fn_w1_get_date_year;
+    g_fn_w1_get_date_year = nullptr;
+    g_orig_ctry_rm_mods = +[](void*, void* flag) { *static_cast<bool*>(flag) = true; };
+    bool called = false;
+    alignas(16) uint8_t country[0x200]{};
+    Hook_CtryRemoveTimedMods(country, &called);
+    g_orig_ctry_rm_mods = old_rm;
+    g_fn_w1_get_date_year = old_year;
+    if (!called) return false;
+
+    alignas(16) uint8_t nodes[3][2][0x138]{}, defs[2][0xE0]{}, link[0x78]{};
+    *reinterpret_cast<void**>(&nodes[0][0][0xA8]) = defs[0];
+    *reinterpret_cast<void**>(&defs[0][0x98]) = link;
+    *reinterpret_cast<void**>(&defs[0][0xA0]) = link + sizeof(link);
+    *reinterpret_cast<void**>(&link[0x30]) = defs[1];
+    *reinterpret_cast<int32_t*>(&defs[1][0xD8]) = 1;
+    std::atomic<bool> good{true};
+    auto run = [&](int offset) {
+        for (int i = 0; i < 1024; ++i) {
+            const int k = (offset + i) % 3;
+            bool value = false;
+            if (!TryTradeReachable(nodes[k], reinterpret_cast<uintptr_t>(nodes[k]), 2, 0, 1, value) ||
+                value != (k == 0)) good.store(false, std::memory_order_relaxed);
+        }
+    };
+    std::thread worker(run, 1);
+    run(0);
+    worker.join();
+    g_trade_dag.Invalidate();
+    return good.load(std::memory_order_relaxed);
 }
 
 bool RunCtryPruneInvalidateTest() noexcept {

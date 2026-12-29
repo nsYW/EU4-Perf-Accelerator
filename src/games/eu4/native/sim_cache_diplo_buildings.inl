@@ -369,7 +369,7 @@ void __fastcall Hook_CalcDiploRelSlots(void* r14) {
         const int32_t sz = *reinterpret_cast<const int32_t*>(r8 + 0x64u);
         const auto* pairs = *reinterpret_cast<const int32_t* const*>(r8 + 0x58u);
         if (sz > 0 && pairs) {
-            const int32_t pos = FindPairI32KeyFast(pairs, sz, 0x9F);
+            const int32_t pos = algo::bitset_simd::FindPairI32KeyFast(pairs, sz, 0x9F, g_w1_has_avx2);
             if (pos >= 0) raw_val = pairs[static_cast<int64_t>(pos) * 2 + 1];
         }
     }

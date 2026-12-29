@@ -26,84 +26,10 @@ __forceinline bool CheckEventDlcMaskExact(uint16_t mask) {
     return true;
 }
 
-struct Tier0FlagAtomMap {
-    static constexpr uint32_t kFixedAtoms  = 6u;
-    static constexpr uint32_t kMaxDynAtoms = 58u;
-    static constexpr uint32_t kHashSize    = 128u;
-    static constexpr uint32_t kHashMask    = kHashSize - 1u;
-
-    uint32_t keys[kHashSize]{};
-    uint8_t  atom_ids[kHashSize]{};
-    uint32_t count = 0u;
-
-    static constexpr uint32_t PackKey(uint8_t kind, uint16_t fid) noexcept {
-        return (static_cast<uint32_t>(kind) << 16) | static_cast<uint32_t>(fid);
-    }
-
-    static constexpr uint32_t HashKey(uint32_t key) noexcept {
-        return ((key * 2654435761u) >> 25) & kHashMask;
-    }
-
-    void Clear() noexcept {
-        std::memset(keys, 0, sizeof(keys));
-        std::memset(atom_ids, 0xFF, sizeof(atom_ids));
-        count = 0u;
-    }
-
-    uint8_t InsertKey(uint32_t key) noexcept {
-        if (count >= kMaxDynAtoms || key == 0u) return 0xFFu;
-        const uint32_t h = HashKey(key);
-        for (uint32_t p = 0u; p < kHashSize; ++p) {
-            const uint32_t slot = (h + p) & kHashMask;
-            if (keys[slot] == key) return atom_ids[slot];
-            if (keys[slot] == 0u) {
-                const uint8_t aid = static_cast<uint8_t>(kFixedAtoms + count++);
-                keys[slot] = key;
-                atom_ids[slot] = aid;
-                return aid;
-            }
-        }
-        return 0xFFu;
-    }
-
-    __forceinline uint8_t Find(uint8_t kind, uint16_t fid) const noexcept {
-        if (count == 0u || fid == 0xFFFFu || kind == 0u) return 0xFFu;
-        const uint32_t key = PackKey(kind, fid);
-        const uint32_t h = HashKey(key);
-        for (uint32_t p = 0u; p < kHashSize; ++p) {
-            const uint32_t slot = (h + p) & kHashMask;
-            const uint32_t k = keys[slot];
-            if (k == key) return atom_ids[slot];
-            if (k == 0u) return 0xFFu;
-        }
-        return 0xFFu;
-    }
-};
+using Tier0FlagAtomMap = eng::algo::FrequentFlagIndex<6, 58>;
 
 static inline void BuildTier0FlagAtomMap(std::vector<uint32_t>& raw_keys, Tier0FlagAtomMap& out_map) {
-    out_map.Clear();
-    if (raw_keys.empty()) return;
-    std::sort(raw_keys.begin(), raw_keys.end());
-    struct KeyFreq {
-        uint32_t key;
-        uint32_t freq;
-    };
-    std::vector<KeyFreq> counts;
-    counts.reserve(raw_keys.size());
-    for (size_t i = 0u; i < raw_keys.size(); ) {
-        size_t j = i + 1u;
-        while (j < raw_keys.size() && raw_keys[j] == raw_keys[i]) ++j;
-        counts.push_back(KeyFreq{raw_keys[i], static_cast<uint32_t>(j - i)});
-        i = j;
-    }
-    std::sort(counts.begin(), counts.end(), [](const KeyFreq& a, const KeyFreq& b) noexcept {
-        if (a.freq != b.freq) return a.freq > b.freq;
-        return a.key < b.key;
-    });
-    const size_t lim = (counts.size() < Tier0FlagAtomMap::kMaxDynAtoms) ? counts.size() : Tier0FlagAtomMap::kMaxDynAtoms;
-    for (size_t i = 0u; i < lim; ++i) {
-        (void)out_map.InsertKey(counts[i].key);
-    }
+    out_map.Build(raw_keys);
 }
 
 struct EventSweepTier0Pruner {
@@ -590,28 +516,6 @@ alignas(64) std::atomic<uint64_t> g_ctry_mod_bloom_pos_hits{0};
 alignas(64) std::atomic<uint64_t> g_ctry_mod_bloom_rebuilds{0};
 alignas(64) std::atomic<uint64_t> g_ctry_mod_bloom_mismatches{0};
 
-// Unaligned SSE2 pointer scan (ZERO aligned non-stack SIMD -> Gate 3b clean!).
-__forceinline bool SimdScanU64Flat(const uintptr_t* arr, uint32_t cnt, uintptr_t needle) noexcept {
-    const __m128i vneedle = _mm_set1_epi64x(static_cast<long long>(needle));
-    uint32_t i = 0u;
-    for (; i + 4u <= cnt; i += 4u) {
-        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
-        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i + 2u));
-        const __m128i eq0 = _mm_cmpeq_epi32(v0, vneedle);
-        const __m128i eq1 = _mm_cmpeq_epi32(v1, vneedle);
-        const int m0 = _mm_movemask_ps(_mm_castsi128_ps(eq0));
-        const int m1 = _mm_movemask_ps(_mm_castsi128_ps(eq1));
-        if (((m0 & 0x3) == 0x3) || ((m0 & 0xC) == 0xC) ||
-            ((m1 & 0x3) == 0x3) || ((m1 & 0xC) == 0xC)) {
-            return true;
-        }
-    }
-    for (; i < cnt; ++i) {
-        if (arr[i] == needle) return true;
-    }
-    return false;
-}
-
 __forceinline void NotifyCountryModListChanged(const void* ctry) noexcept {
     if (!ctry) return;
     const int16_t cid = *reinterpret_cast<const int16_t*>(reinterpret_cast<const uint8_t*>(ctry) + 0x24u);
@@ -630,16 +534,6 @@ void __fastcall DetourCtryAddModList1F0(void* ctry, void* active_mod, uint8_t fl
     g_orig_ctry_add_mod_list(ctry, active_mod, flag);
     NotifyCountryModListChanged(ctry);
     eu4_simcache::InvalidateCountryPruneSlot(ctry);
-}
-
-__forceinline void CtryModBloomHash3(const void* mod_def, uint32_t& b0, uint32_t& b1, uint32_t& b2) noexcept {
-    uint64_t x = reinterpret_cast<uintptr_t>(mod_def) >> 4;
-    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
-    x ^= x >> 31;
-    b0 = static_cast<uint32_t>(x & 255u);
-    b1 = static_cast<uint32_t>((x >> 8) & 255u);
-    b2 = static_cast<uint32_t>((x >> 16) & 255u);
 }
 
 __forceinline bool WalkCountryModListsExact(const uint8_t* country, void* mod_def) noexcept {
@@ -685,7 +579,7 @@ __forceinline bool HasCountryModifierFast(const uint8_t* country, void* mod_def)
     const uint32_t gen    = g_ctry_mod_bloom_gen[cid].load(std::memory_order_acquire);
 
     uint32_t b0 = 0u, b1 = 0u, b2 = 0u;
-    CtryModBloomHash3(mod_def, b0, b1, b2);
+    eng::algo::PointerBloom256Indices(mod_def, b0, b1, b2);
 
     CtryModBloomSlot& sl = g_ctry_mod_bloom_slots[cid];
     const uint32_t sq1 = sl.seq.load(std::memory_order_acquire);
@@ -702,7 +596,7 @@ __forceinline bool HasCountryModifierFast(const uint8_t* country, void* mod_def)
         bool flat_ok = false;
         bool flat_hit = false;
         if (present && ovf == 0u && mc <= CtryModBloomSlot::kFlatCap) {
-            flat_hit = SimdScanU64Flat(sl.mods, mc, reinterpret_cast<uintptr_t>(mod_def));
+            flat_hit = algo::bitset_simd::SimdScanU64Flat(sl.mods, mc, reinterpret_cast<uintptr_t>(mod_def));
             flat_ok = true;
         }
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -758,7 +652,7 @@ __forceinline bool HasCountryModifierFast(const uint8_t* country, void* mod_def)
                     new_ovf = 1u;
                 }
                 uint32_t hb0 = 0u, hb1 = 0u, hb2 = 0u;
-                CtryModBloomHash3(m, hb0, hb1, hb2);
+                eng::algo::PointerBloom256Indices(m, hb0, hb1, hb2);
                 new_bits[hb0 >> 6] |= (1ULL << (hb0 & 63u));
                 new_bits[hb1 >> 6] |= (1ULL << (hb1 & 63u));
                 new_bits[hb2 >> 6] |= (1ULL << (hb2 & 63u));
@@ -779,7 +673,7 @@ __forceinline bool HasCountryModifierFast(const uint8_t* country, void* mod_def)
                 new_ovf = 1u;
             }
             uint32_t hb0 = 0u, hb1 = 0u, hb2 = 0u;
-            CtryModBloomHash3(m, hb0, hb1, hb2);
+            eng::algo::PointerBloom256Indices(m, hb0, hb1, hb2);
             new_bits[hb0 >> 6] |= (1ULL << (hb0 & 63u));
             new_bits[hb1 >> 6] |= (1ULL << (hb1 & 63u));
             new_bits[hb2 >> 6] |= (1ULL << (hb2 & 63u));

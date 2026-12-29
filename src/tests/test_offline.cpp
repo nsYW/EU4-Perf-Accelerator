@@ -6,8 +6,11 @@
 #include <string>
 #include <vector>
 #include "eu4_rvas.h"
+#include "deep_xray.h"
 #include "hook_util.h"
 #include "micro_ir.h"
+#include "var_import.h"
+#include "tag_flag_scope.h"
 #include "jit_x64.h"
 #include "slab_alloc.h"
 #include "mod_detect.h"
@@ -86,8 +89,72 @@ static void __fastcall TestNativeChild(void*, void*, uint64_t, ckit::ir::FlatTab
 static bool __fastcall TestNativeTrig(void*, void*, void*) { return true; }
 static bool __fastcall TestFlagCb(void*, uint16_t) { return g_flag_ret; }
 
+static bool TestEffectScopeBinding() {
+    using ckit::ir::FlatTable;
+    FlatTable country{}, province{};
+    for (int pid : {-1, 0, 1, 65535}) for (int tags = 0; tags < 4; ++tags) {
+        uint8_t sc[0x50]{};
+        std::memcpy(sc + 0x28, &pid, sizeof(pid));
+        sc[0x33] = (tags & 1) ? 1 : 0;
+        sc[0x4B] = (tags & 2) ? 255 : 0;
+        if (!tags && pid < 0) continue;
+        auto* dst = tags ? &country : &province;
+        void* cv = nullptr;
+        int probes = 0;
+        auto resolve = [&](int n, void*& ptr) -> FlatTable* {
+            ++probes;
+            if (n != 1) return nullptr;
+            ptr = &province;
+            return &province;
+        };
+        if (!tags && pid == 65535) continue;
+        auto* result = eu4_accel::detail::ResolveEffectRead(sc, dst, dst, cv, resolve);
+        FlatTable* expected = pid > 0 ? (pid == 1 ? &province : nullptr) : (tags ? &country : nullptr);
+        if (result != expected || cv != expected || probes != int(tags && pid > 0)) return false;
+    }
+    return true;
+}
+
+static bool TestScriptImportBinding() {
+    using ckit::ir::FlatTable;
+    struct Variables {
+        uint64_t pad[3]{};
+        uint64_t head = 0;
+        unsigned imports = 0;
+    } a, b;
+    static_assert(offsetof(Variables, head) == 0x18);
+    constexpr auto on_miss = [](FlatTable* table, uintptr_t addr, uint64_t head) {
+        ++reinterpret_cast<Variables*>(addr)->imports;
+        table->bound_cv.store(addr, std::memory_order_relaxed);
+        table->bound_head.store(head, std::memory_order_relaxed);
+        table->state.store(2, std::memory_order_release);
+    };
+    FlatTable table{};
+    auto check = [&](Variables& cv, unsigned expected) {
+        eu4_accel::detail::EnsureTableImported<on_miss>(&table, &cv);
+        return cv.imports == expected && table.state.load() == 2 &&
+               table.bound_cv.load() == reinterpret_cast<uintptr_t>(&cv) &&
+               table.bound_head.load() == cv.head;
+    };
+    if (!check(a, 1) || !check(a, 1)) return false;
+    a.head = b.head = 0x100000001ULL;
+    if (!check(a, 2) || !check(a, 2) || !check(b, 1)) return false;
+    b.head = 1;
+    if (!check(b, 2)) return false;
+    table.state.store(0);
+    if (!check(b, 3)) return false;
+    table.state.store(1);
+    if (!check(b, 4)) return false;
+    b.head = 0;
+    return check(b, 5) && check(b, 5);
+}
+
 static bool RunJitUnitTests() {
     using namespace ckit::ir;
+    if (!TestEffectScopeBinding() || !TestScriptImportBinding()) {
+        printf("[FAIL] Script variable binding or native head changed without reimport!\n");
+        return false;
+    }
     JitRuntime rt = {&TestAllocChunk, &TestDivZero, &TestNativeChild, &TestNativeTrig, &TestFlagCb, &TestFlagCb};
 
     std::vector<MicroOp> ops(23);
@@ -1138,6 +1205,11 @@ static bool RunDefinedTextIndexTests() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (eu4::RVA_g_GameState || eu4::kHookDailyUpdate.rva ||
+        eu4::kVHookSetVarEff.slot_rva || eu4::kCompoundEffSlots[0]) {
+        printf("[FAIL] Address slots must start unbound.\n");
+        return 1;
+    }
 
     if (argc >= 4 && std::strcmp(argv[1], "--dump-contracts") == 0) {
         FILE* fp = nullptr;
@@ -1360,6 +1432,19 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        {
+            sig_engine::OverrideTable invalid{};
+            std::string padded = good_json;
+            padded.replace(padded.find("\"zip\""), 5, "\" ALL \"");
+            const std::string mixed = good_json.substr(0, good_json.size() - 1) +
+                ",\"profiles\":[" + good_json + "]}";
+            for (const auto& input : {padded, mixed}) {
+                if (invalid.ParseFromString(input.data(), input.size(), fp, nullptr) || invalid.matched_pe) {
+                    printf("[FAIL] OverrideTable accepted an ambiguous kill switch!\n");
+                    return 1;
+                }
+            }
+        }
         sig_engine::PeFingerprint bad_sz = fp;
         bad_sz.size_of_image = 0x25C3000u;
         sig_engine::OverrideTable ov_bad1{};
@@ -1671,6 +1756,23 @@ int main(int argc, char** argv) {
             if (src_off + cpy_sz <= pe.size() && dst_off + cpy_sz <= vimg.size()) {
                 memcpy(vimg.data() + dst_off, pe.data() + src_off, cpy_sz);
             }
+        }
+        if (eu4::g_active_storefront == eu4::Storefront::Steam_13750) {
+            sig_engine::PeView probes;
+            if (!probes.InitFromMappedImage(reinterpret_cast<uintptr_t>(vimg.data()), false)) return 1;
+            uint32_t sites[eu4_xray::detail::kProbeCount]{};
+            eu4_xray::detail::ResolveProbes(probes, sites);
+            if (sig_engine::Fnv1a64(sites, sizeof(sites)) != 0x47574FDB3AB6B292ULL) {
+                printf("[FAIL] DeepXRay probe order or address mismatch.\n");
+                return 1;
+            }
+            for (size_t i = 0; i < eu4_xray::detail::kProbeCount; ++i) {
+                const auto& probe = eu4_xray::detail::kEngineSpecs[i];
+                const auto* code = probes.RvaToPtr(sites[i], probe.len);
+                if (!sites[i] || !code || std::memcmp(code, probe.prologue, probe.len)) return 1;
+            }
+            printf("[PASS] DeepXRay offline signature and prologue checks (%zu probes).\n",
+                   eu4_xray::detail::kProbeCount);
         }
         const uintptr_t ref_gs   = eu4::RVA_g_GameState;
         const uintptr_t ref_du   = eu4::kHookDailyUpdate.rva;
@@ -2548,6 +2650,29 @@ int main(int argc, char** argv) {
         auto make_tag = [](uint16_t id) -> uint64_t {
             return (1ULL << 56) | (static_cast<uint64_t>(id) << 32) | 0x414243ULL;
         };
+        {
+            AiFmActionHashTable table;
+            std::vector<AiFmAction> rows(129);
+            std::vector<AiFmAction*> ptrs;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                rows[i].target_tag = make_tag(static_cast<uint16_t>(i));
+                ptrs.push_back(&rows[i]);
+            }
+            table.Rebuild(&rows, 1, ptrs.data(), 64);
+            table.InsertUnique(AiFmActionKey::FromAction(rows[0]), ptrs[0]);
+            for (size_t i = 64; i < rows.size(); ++i) {
+                table.InsertUnique(AiFmActionKey::FromAction(rows[i]), ptrs[i]);
+            }
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const auto hit = table.Find(AiFmActionKey::FromAction(rows[i]));
+                if (table.Size() != rows.size() ||
+                    hit.state != (i == 0 ? AiFmLookupState::MultiDuplicate : AiFmLookupState::Unique) ||
+                    hit.ptr != (i == 0 ? nullptr : ptrs[i])) {
+                    printf("[FAIL] Wave G2 action index growth mismatch at row %zu!\n", i);
+                    return 1;
+                }
+            }
+        }
         auto actions_equal = [](const std::vector<AiFmAction*>& a, const std::vector<AiFmAction*>& b) -> bool {
             if (a.size() != b.size()) return false;
             for (size_t i = 0; i < a.size(); ++i) {
@@ -3913,6 +4038,10 @@ int main(int argc, char** argv) {
 
         if (!eu4_simcache::RunProvPruneSeqLockStressTest()) {
             printf("[FAIL] MP-OOS P0 regression: ProvPruneSlot SeqLock concurrent/torn-read test failed!\n");
+            return 1;
+        }
+        if (!eu4_simcache::RunTradeAndOpinionCacheTests()) {
+            printf("[FAIL] Trade reachability, opinion sentinel or missing date resolver regression!\n");
             return 1;
         }
         if (!eu4_simcache::RunCtryPruneInvalidateTest()) {

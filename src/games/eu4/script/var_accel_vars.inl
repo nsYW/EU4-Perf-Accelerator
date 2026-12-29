@@ -49,7 +49,24 @@ bool __fastcall DetourHasCountryFlag(void* trig_void, void* scope, uint64_t a3, 
         fast_r = CheckCountryFlagSimd(cid, fid);
     }
     return VerifyTrigOrReturn("HasCtryFlag", trig_void, fast_r, [&] {
-        return g_orig_has_ctry_flag(trig_void, scope, a3, a4);
+        const bool native = g_orig_has_ctry_flag(trig_void, scope, a3, a4);
+        const bool changing = detail::TagFlagScope::Active();
+        if ((changing || fast_r != native) && cid >= 0 && static_cast<uint32_t>(cid) < kMaxCountries) {
+            int cached = -1;
+            const auto gen = g_ctry_flag_idx_gen.load(std::memory_order_acquire);
+            const auto* bs = g_ctry_flag_bitsets[fid].load(std::memory_order_acquire);
+            if (bs && bs->valid_gen.load(std::memory_order_acquire) == gen)
+                cached = int((bs->words[cid >> 6].load(std::memory_order_relaxed) >> (cid & 63)) & 1u);
+            static std::atomic<uint32_t> reports{0};
+            if (((cached >= 0 && cached != static_cast<int>(native)) || fast_r != native) &&
+                reports.fetch_add(1, std::memory_order_relaxed) < 32) {
+                char line[180];
+                sprintf_s(line, "[CountryFlagCheck] changing=%d cid=%d fid=%u cached=%d live=%d result=%d native=%d",
+                          changing, cid, unsigned(fid), cached, CheckCountryFlagSimd(cid, fid), fast_r, native);
+                LogLine(g_cfg.log_path, line);
+            }
+        }
+        return native;
     });
 }
 

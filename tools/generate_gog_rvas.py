@@ -2,11 +2,12 @@
 """
 Deterministic Steam 1.37.5.0 -> GOG 1.37.5.2 (86512) RVA mapper & verifier.
 Maps 100% of RVA_*, HookSpec, VTableHookSpec, and kCompoundEffSlots from
-src/core/eu4_rvas.h, cross-verifies every single prologue, vtable pointer,
+eu4_rvas.h + eu4_rvas_steam.inl, cross-verifies every single prologue, vtable pointer,
 120-slot CalcMod table, and mid-function patch site against GOG eu4.exe,
 and writes src/core/eu4_rvas_gog.inl.
 """
 import os
+from steam_rvas import steam_source
 import re
 import struct
 import sys
@@ -131,7 +132,7 @@ def find_masked(go_buf, pat, msk, approx_off, window=0x40000):
     return hits
 
 
-txt = open(RVAS_H, encoding="utf-8").read()
+txt = steam_source(RVAS_H)
 rvas   = re.findall(r'(?:constexpr|inline)\s+uintptr_t\s+(RVA_\w+)\s*=\s*(0x[0-9A-Fa-f]+)', txt)
 hooks  = re.findall(r'(?:constexpr|inline)\s+(?:[\w:]+::)?HookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(\d+),\s*(\d+),\s*\{([^}]+)\}', txt)
 vhooks = re.findall(r'(?:constexpr|inline)\s+(?:[\w:]+::)?VTableHookSpec\s+(k\w+)\s*=\s*\{\s*"([^"]+)",\s*(0x[0-9A-Fa-f]+),\s*(0x[0-9A-Fa-f]+)\s*\}', txt)
@@ -530,8 +531,7 @@ lines.append("inline void ApplyGog13752Rvas() {")
 for nm, vs in rvas:
     sv = int(vs, 16)
     gv = all_map[sv]
-    if gv != sv:
-        lines.append(f"    {nm} = 0x{gv:X};")
+    lines.append(f"    {nm} = 0x{gv:X};")
 for var, name, rva_s, ln_s, nln_s, b_s in hooks:
     sv = int(rva_s, 16)
     gv = text_map[sv]
@@ -566,53 +566,10 @@ GOG_IDLER_OFFS = [
     ("OFF_Idler_MenuConsole",     0x12E0),
     ("OFF_Idler_ShownEventsBeg",  0x19E8),
 ]
-STEAM_IDLER_OFFS = [
-    ("OFF_Idler_PopupCount",      0x88),
-    ("OFF_Idler_DialogCount",     0xA0),
-    ("OFF_Idler_DeltaTime",       0x310),
-    ("OFF_Idler_App",             0x330),
-    ("OFF_Idler_PopupMgr",        0x418),
-    ("OFF_Idler_PendingAutoSave", 0x588),
-    ("OFF_Idler_PendingSaveSync", 0x589),
-    ("OFF_Idler_GfxContext",      0x11C0),
-    ("OFF_Idler_LobbyChat",       0x12E0),
-    ("OFF_Idler_MenuConsole",     0x12F0),
-    ("OFF_Idler_ShownEventsBeg",  0x19F8),
-]
 for nm, ov in GOG_IDLER_OFFS:
     lines.append(f"    {nm} = 0x{ov:X};")
 lines.append("}")
 lines.append("")
-lines.append("inline void ApplySteam13750Rvas() {")
-for nm, vs in rvas:
-    sv = int(vs, 16)
-    gv = all_map[sv]
-    if gv != sv:
-        lines.append(f"    {nm} = 0x{sv:X};")
-for var, name, rva_s, ln_s, nln_s, b_s in hooks:
-    sv = int(rva_s, 16)
-    gv = text_map[sv]
-    lines.append(f"    {var}.rva = 0x{sv:X};")
-    ln = int(ln_s)
-    exp = bytes(int(x.strip(), 16) for x in b_s.split(","))
-    act = go_t[gv - go_t_va : gv - go_t_va + ln]
-    if act != exp:
-        arr_s = ", ".join(f"0x{b:02X}" for b in exp)
-        lines.append(f"    {{ const uint8_t p[] = {{{arr_s}}}; std::memcpy({var}.prologue, p, {ln}); }}")
-for var, name, slot_s, fn_s in vhooks:
-    ss = int(slot_s, 16)
-    sf = int(fn_s, 16)
-    lines.append(f"    {var}.slot_rva = 0x{ss:X}; {var}.fn_rva = 0x{sf:X};")
-lines.append("    kCompoundEffFnRva = 0x5ED800;")
-for i, s in enumerate(comp_slots):
-    lines.append(f"    kCompoundEffSlots[{i}] = 0x{s:X};")
-s_gn_arr = ", ".join(f"0x{b:02X}" for b in s_gn_bytes)
-lines.append(f"    {{ const uint8_t p[] = {{{s_gn_arr}}}; std::memcpy(kGovNameLoopBytes, p, 5); }}")
-for nm, ov in STEAM_IDLER_OFFS:
-    lines.append(f"    {nm} = 0x{ov:X};")
-lines.append("}")
-lines.append("")
-
 with open(OUT_INL, "w", encoding="utf-8", newline="\n") as wf:
     wf.write("\n".join(lines))
 print(f"\n[DONE] Generated {OUT_INL} ({len(lines)} lines)!")

@@ -53,16 +53,6 @@ __forceinline uint64_t GetCombinedProvOwnerEpoch() {
     return ep;
 }
 
-__forceinline int32_t FindPairI32KeyFast(const int32_t* pairs, int32_t count, int32_t needle) {
-    if (count <= 8 || !g_w1_has_avx2) {
-        for (int32_t i = 0; i < count; ++i) {
-            if (pairs[static_cast<size_t>(i) * 2u] == needle) return i;
-        }
-        return -1;
-    }
-    return algo::bitset_simd::FindPairI32KeyAvx2(pairs, count, needle);
-}
-
 __forceinline void AppendModSrcPtr(uint8_t* dst, const void* src_void) noexcept {
     auto** msrc_end = *reinterpret_cast<const void***>(dst + 0x40);
     auto** msrc_cap = *reinterpret_cast<const void***>(dst + 0x48);
@@ -128,7 +118,7 @@ void* __fastcall Hook_CModAdd(void* dst_void, const void* src_void) {
     }
 
     auto insert_sparse_pair = [&](int32_t id, int32_t val) -> bool {
-        const int32_t pos = (dst_sz > 0) ? FindPairI32KeyFast(dst_pairs, dst_sz, id) : -1;
+        const int32_t pos = (dst_sz > 0) ? algo::bitset_simd::FindPairI32KeyFast(dst_pairs, dst_sz, id, g_w1_has_avx2) : -1;
         if (pos >= 0) {
             dst_pairs[static_cast<size_t>(pos) * 2u + 1u] += val;
             return true;
@@ -273,7 +263,7 @@ int32_t* __fastcall Hook_CModGetVal(const void* mod_void, int32_t* out_val, int3
     } else {
         const int32_t sz = *reinterpret_cast<const int32_t*>(mb + 0x64);
         if (sz > 0 && pairs) {
-            const int32_t pos = FindPairI32KeyFast(pairs, sz, mod_id);
+            const int32_t pos = algo::bitset_simd::FindPairI32KeyFast(pairs, sz, mod_id, g_w1_has_avx2);
             if (pos >= 0) raw = pairs[static_cast<int64_t>(pos) * 2 + 1];
         }
     }
@@ -392,85 +382,28 @@ void* EmitMt19937NextStub() {
 }
 
 constexpr int32_t kMaxTradeDagNodes = 512;
-// Double-buffered immutable publication so lockless readers NEVER observe in-place memset/rebuild!
-struct TradeDagMatrix {
-    uint64_t    ready_epoch = 0;
-    const void* trade_sys   = nullptr;
-    uintptr_t   nodes_base  = 0;
-    int32_t     node_cnt    = 0;
-    bool        valid       = false;
-    uint64_t    reach[kMaxTradeDagNodes][kMaxTradeDagNodes / 64]{};
-};
-TradeDagMatrix                    g_trade_dag_bufs[2]{};
-uint32_t                          g_trade_dag_write_idx = 0;
-std::atomic<const TradeDagMatrix*> g_trade_dag_pub{nullptr};
-SRWLOCK                           g_trade_dag_lock = SRWLOCK_INIT;
+eng::algo::ReachabilityMatrix<kMaxTradeDagNodes, ckit::SeqLockVersion> g_trade_dag;
 
-const TradeDagMatrix* EnsureTradeDagBuilt(const void* trade_sys, uintptr_t nodes_base, int32_t node_cnt) {
-    const uint64_t ses = g_session_epoch.load(std::memory_order_acquire) + 1ULL;
-    const TradeDagMatrix* cur = g_trade_dag_pub.load(std::memory_order_acquire);
-    if (cur && cur->ready_epoch == ses && cur->trade_sys == trade_sys &&
-        cur->nodes_base == nodes_base && cur->node_cnt == node_cnt) {
-        return cur->valid ? cur : nullptr;
-    }
-
-    AcquireSRWLockExclusive(&g_trade_dag_lock);
-    cur = g_trade_dag_pub.load(std::memory_order_relaxed);
-    if (cur && cur->ready_epoch == ses && cur->trade_sys == trade_sys &&
-        cur->nodes_base == nodes_base && cur->node_cnt == node_cnt) {
-        const TradeDagMatrix* res = cur->valid ? cur : nullptr;
-        ReleaseSRWLockExclusive(&g_trade_dag_lock);
-        return res;
-    }
-
-    TradeDagMatrix& dst = g_trade_dag_bufs[g_trade_dag_write_idx & 1u];
-    g_trade_dag_write_idx ^= 1u;
-    dst.ready_epoch = ses;
-    dst.trade_sys   = trade_sys;
-    dst.nodes_base  = nodes_base;
-    dst.node_cnt    = node_cnt;
-    dst.valid       = false;
-
-    if (nodes_base && node_cnt > 0 && node_cnt <= kMaxTradeDagNodes) {
-        std::memset(dst.reach, 0, sizeof(dst.reach));
-        bool ok = true;
-        const int32_t words = (node_cnt + 63) >> 6;
-        for (int32_t i = 0; i < node_cnt && ok; ++i) {
-            dst.reach[i][i >> 6] |= (1ULL << (i & 63));
-            const auto* node = reinterpret_cast<const uint8_t*>(nodes_base + static_cast<size_t>(i) * 0x138u);
-            const auto* def  = *reinterpret_cast<const uint8_t* const*>(node + 0xA8);
-            if (!def) continue;
-            const uintptr_t lbeg = *reinterpret_cast<const uintptr_t*>(def + 0x98);
-            const uintptr_t lend = *reinterpret_cast<const uintptr_t*>(def + 0xA0);
-            if (!lbeg || lend <= lbeg) continue;
-            const size_t nlinks = (lend - lbeg) / 0x78u;
-            for (size_t k = 0; k < nlinks; ++k) {
-                const auto* tgt_def = *reinterpret_cast<const uint8_t* const*>(lbeg + k * 0x78u + 0x30u);
-                if (!tgt_def) { ok = false; break; }
-                const int32_t tid = *reinterpret_cast<const int32_t*>(tgt_def + 0xD8);
-                if (tid <= 0 || tid >= node_cnt) { ok = false; break; }
-                dst.reach[i][tid >> 6] |= (1ULL << (tid & 63));
-            }
+__forceinline bool TryTradeReachable(const void* trade_sys, uintptr_t nodes_base, int32_t node_cnt,
+                       size_t src, size_t target, bool& result) {
+    auto epoch = []() noexcept { return g_session_epoch.load(std::memory_order_acquire) + 1ULL; };
+    auto visit = [nodes_base](int32_t i, auto emit) noexcept {
+        const auto* node = reinterpret_cast<const uint8_t*>(nodes_base + static_cast<size_t>(i) * 0x138u);
+        const auto* def  = *reinterpret_cast<const uint8_t* const*>(node + 0xA8);
+        if (!def) return true;
+        const uintptr_t lbeg = *reinterpret_cast<const uintptr_t*>(def + 0x98);
+        const uintptr_t lend = *reinterpret_cast<const uintptr_t*>(def + 0xA0);
+        if (!lbeg || lend <= lbeg) return true;
+        const size_t nlinks = (lend - lbeg) / 0x78u;
+        for (size_t k = 0; k < nlinks; ++k) {
+            const auto* tgt_def = *reinterpret_cast<const uint8_t* const*>(lbeg + k * 0x78u + 0x30u);
+            if (!tgt_def) return false;
+            const int32_t tid = *reinterpret_cast<const int32_t*>(tgt_def + 0xD8);
+            if (tid <= 0 || !emit(tid)) return false;
         }
-        if (ok) {
-            for (int32_t k = 0; k < node_cnt; ++k) {
-                const uint32_t kw = static_cast<uint32_t>(k) >> 6;
-                const uint64_t km = 1ULL << (static_cast<uint32_t>(k) & 63u);
-                for (int32_t i = 0; i < node_cnt; ++i) {
-                    if (dst.reach[i][kw] & km) {
-                        for (int32_t w = 0; w < words; ++w) {
-                            dst.reach[i][w] |= dst.reach[k][w];
-                        }
-                    }
-                }
-            }
-            dst.valid = true;
-        }
-    }
-    g_trade_dag_pub.store(&dst, std::memory_order_release);
-    const TradeDagMatrix* res = dst.valid ? &dst : nullptr;
-    ReleaseSRWLockExclusive(&g_trade_dag_lock);
-    return res;
+        return true;
+    };
+    return g_trade_dag.TryQuery(trade_sys, nodes_base, node_cnt, src, target, epoch, visit, result);
 }
 
 thread_local int tl_w1_tdag_verifying = 0;
@@ -499,11 +432,10 @@ bool __fastcall Hook_IsTradeNodeDownstream(void* rcx_unused, const void* cur_nod
         sc >= static_cast<size_t>(cnt) || st >= static_cast<size_t>(cnt)) {
         return g_orig_trade_downstream(rcx_unused, cur_node, target_node, trade_sys);
     }
-    const TradeDagMatrix* dag = EnsureTradeDagBuilt(trade_sys, base, cnt);
-    if (!dag) {
+    bool res = false;
+    if (!TryTradeReachable(trade_sys, base, cnt, sc, st, res)) {
         return g_orig_trade_downstream(rcx_unused, cur_node, target_node, trade_sys);
     }
-    const bool res = ((dag->reach[sc][st >> 6] >> (st & 63u)) & 1ULL) != 0ULL;
     SC_HOT_INC(g_w1_trade_dag_hits);
     if (g_cfg.verify_mode) {
         ++tl_w1_tdag_verifying;
@@ -520,11 +452,11 @@ bool __fastcall Hook_IsTradeNodeDownstream(void* rcx_unused, const void* cur_nod
 
 struct alignas(64) CtryPruneSlot {
     std::atomic<uint32_t> seq{0};
-    uint32_t  cached_mod_ep = 0;
-    uintptr_t head          = 0;
-    uintptr_t tail          = 0;
-    uint64_t  cached_ses    = 0;
-    int32_t   min_expiry    = INT32_MAX;
+    std::atomic<uint32_t>  cached_mod_ep{0};
+    std::atomic<uintptr_t> head{0};
+    std::atomic<uintptr_t> tail{0};
+    std::atomic<uint64_t>  cached_ses{0};
+    std::atomic<int32_t>   min_expiry{INT32_MAX};
 };
 constexpr uint32_t kWave1MaxCountries = 4096u;
 CtryPruneSlot g_ctry_prune_slots[kWave1MaxCountries]{};
@@ -535,7 +467,8 @@ void InvalidateCtryPruneSlotByCid(int16_t cid) noexcept {
     uint32_t exp = sl.seq.load(std::memory_order_relaxed) & ~1u;
     for (;;) {
         if (sl.seq.compare_exchange_strong(exp, exp + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            sl.cached_ses = 0ULL;
+            std::atomic_thread_fence(std::memory_order_release);
+            sl.cached_ses.store(0ULL, std::memory_order_relaxed);
             sl.seq.store(exp + 2u, std::memory_order_release);
             return;
         }
@@ -556,7 +489,7 @@ __forceinline void DestroyMsvcStdFunction(void* fn_obj) {
 }
 
 void __fastcall Hook_CtryRemoveTimedMods(void* ctry_void, void* std_fn_pred) {
-    if (!ctry_void || !std_fn_pred || g_cfg.verify_mode) {
+    if (!ctry_void || !std_fn_pred || !g_fn_w1_get_date_year || g_cfg.verify_mode) {
         NotifyCtryModRemovedCallbacks(ctry_void);
         g_orig_ctry_rm_mods(ctry_void, std_fn_pred);
         NotifyCtryModRemovedCallbacks(ctry_void);
@@ -599,11 +532,11 @@ void __fastcall Hook_CtryRemoveTimedMods(void* ctry_void, void* std_fn_pred) {
         const uint32_t mod_ep = GetCountryModEpoch(static_cast<int16_t>(cid));
         const uint32_t sq1 = sl.seq.load(std::memory_order_acquire);
         if ((sq1 & 1u) == 0u) {
-            const uint64_t  c_ses = sl.cached_ses;
-            const uint32_t  c_mep = sl.cached_mod_ep;
-            const uintptr_t c_hd  = sl.head;
-            const uintptr_t c_tl  = sl.tail;
-            const int32_t   c_min = sl.min_expiry;
+            const uint64_t  c_ses = sl.cached_ses.load(std::memory_order_relaxed);
+            const uint32_t  c_mep = sl.cached_mod_ep.load(std::memory_order_relaxed);
+            const uintptr_t c_hd  = sl.head.load(std::memory_order_relaxed);
+            const uintptr_t c_tl  = sl.tail.load(std::memory_order_relaxed);
+            const int32_t   c_min = sl.min_expiry.load(std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint32_t sq2 = sl.seq.load(std::memory_order_relaxed);
             if (sq1 == sq2 && c_ses == ses && c_mep == mod_ep &&
@@ -623,7 +556,7 @@ void __fastcall Hook_CtryRemoveTimedMods(void* ctry_void, void* std_fn_pred) {
             if (mod) {
                 const int32_t exp = *reinterpret_cast<const int32_t*>(mod + 0x44);
                 if (cur_date >= exp) {
-                    if (g_fn_w1_get_date_year && g_fn_w1_get_date_year(&exp) > 1) {
+                    if (g_fn_w1_get_date_year(&exp) > 1) {
                         any_expired = true;
                         break;
                     }
@@ -635,15 +568,16 @@ void __fastcall Hook_CtryRemoveTimedMods(void* ctry_void, void* std_fn_pred) {
         }
         if (guard > 2048u) any_expired = true;
 
-        uint32_t expected_sq = sl.seq.load(std::memory_order_relaxed);
+        uint32_t expected_sq = sq1;
         if (!any_expired) {
             if ((expected_sq & 1u) == 0u &&
                 sl.seq.compare_exchange_strong(expected_sq, expected_sq + 1u, std::memory_order_acq_rel)) {
-                sl.head          = head;
-                sl.tail          = tail;
-                sl.min_expiry    = min_exp;
-                sl.cached_mod_ep = mod_ep;
-                sl.cached_ses    = ses;
+                std::atomic_thread_fence(std::memory_order_release);
+                sl.head.store(head, std::memory_order_relaxed);
+                sl.tail.store(tail, std::memory_order_relaxed);
+                sl.min_expiry.store(min_exp, std::memory_order_relaxed);
+                sl.cached_mod_ep.store(mod_ep, std::memory_order_relaxed);
+                sl.cached_ses.store(ses, std::memory_order_relaxed);
                 sl.seq.store(expected_sq + 2u, std::memory_order_release);
             }
             SC_HOT_INC(g_w1_ctry_prune_skips);
@@ -793,6 +727,7 @@ struct OpinionProvCacheEntry {
         for (uint32_t i = 0; i < kMapSz; ++i) m[i].cid = -1;
     }
     static bool Accumulate(OpinionProvBucket* m, uint32_t& used, int32_t cid, int32_t weight, int32_t pid20) {
+        if (cid < 0) return false;
         uint32_t slot = (static_cast<uint32_t>(cid) * 0x9E3779B1u) & kMapMask;
         for (uint32_t p = 0; p < kMapSz; ++p) {
             OpinionProvBucket& b = m[(slot + p) & kMapMask];
@@ -820,11 +755,12 @@ struct OpinionProvCacheEntry {
         return false;
     }
     static const OpinionProvBucket* Lookup(const OpinionProvBucket* m, int32_t cid) {
+        if (cid < 0) return nullptr;
         uint32_t slot = (static_cast<uint32_t>(cid) * 0x9E3779B1u) & kMapMask;
         for (uint32_t p = 0; p < kMapSz; ++p) {
             const OpinionProvBucket& b = m[(slot + p) & kMapMask];
-            if (b.cid == cid) return &b;
             if (b.cid == -1) return nullptr;
+            if (b.cid == cid) return &b;
         }
         return nullptr;
     }
@@ -944,7 +880,8 @@ void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
                                      int32_t* out_sum, int32_t* out_extra,
                                      int32_t* out_cnt, uint64_t unused_arg6, uint64_t target_tag) {
     FnOpinionProvScan orig_fn = IsSubj ? g_orig_opinion_subj : g_orig_opinion_own;
-    if (!list_ptr || !out_pids || !out_sum || !out_extra || !out_cnt ||
+    const int32_t target_cid = static_cast<int32_t>(static_cast<int16_t>(target_tag >> 32));
+    if (target_cid < 0 || !list_ptr || !out_pids || !out_sum || !out_extra || !out_cnt ||
         *out_sum != 0 || *out_cnt != 0 || *out_extra != 0) {
         orig_fn(out_pids, list_ptr, out_sum, out_extra, out_cnt, unused_arg6, target_tag);
         return;
@@ -960,7 +897,6 @@ void __fastcall Hook_OpinionProvScan(int32_t* out_pids, const void* list_ptr,
         orig_fn(out_pids, list_ptr, out_sum, out_extra, out_cnt, unused_arg6, target_tag);
         return;
     }
-    const int32_t target_cid = static_cast<int32_t>(static_cast<int16_t>(target_tag >> 32));
     const OpinionProvBucket* b = OpinionProvCacheEntry::Lookup(IsSubj ? ce->subj_map : ce->own_map, target_cid);
     if (b) {
         *out_sum   = b->sum;
@@ -1006,7 +942,7 @@ void InitWave1Hooks(uintptr_t eu4_base) {
     if (eu4::kHookIsTradeNodeDownstream.rva != 0) {
         g_w1_trade_dag_installed = InstallHookSpec(eu4::kHookIsTradeNodeDownstream, &Hook_IsTradeNodeDownstream, &g_orig_trade_downstream);
     }
-    if (eu4::kHookCtryRemoveTimedMods.rva != 0 && eu4::RVA_Vtbl_CountryModExpPred != 0) {
+    if (eu4::kHookCtryRemoveTimedMods.rva != 0 && eu4::RVA_Vtbl_CountryModExpPred != 0 && g_fn_w1_get_date_year) {
         g_w1_ctry_prune_installed = InstallHookSpec(eu4::kHookCtryRemoveTimedMods, &Hook_CtryRemoveTimedMods, &g_orig_ctry_rm_mods);
     }
     if (eu4::kHookUpdateTrust.rva != 0 && eu4::RVA_Defines_BaseTrust != 0) {
