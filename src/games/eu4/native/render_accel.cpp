@@ -40,6 +40,8 @@ using FnOpDeleteSized     = void(__fastcall*)(void* ptr, size_t bytes);
 using FnCtryNotifyRel     = void(__fastcall*)(void* ctry, const char* src_loc);
 using FnUpdateDiploCache  = void(__fastcall*)(void* sub_obj, uint8_t a2, uint8_t a3);
 using FnUpdateCtry28C0    = void(__fastcall*)(void* sub_obj);
+using FnTlChangeTag       = void(__fastcall*)(void* league, uint64_t old_tag, uint64_t new_tag);
+using FnSetTtpRel         = void(__fastcall*)(void* rel_entry, void* ttp_rel);
 
 RenderAccelConfig g_cfg{};
 uintptr_t         g_eu4_base = 0;
@@ -51,9 +53,11 @@ bool              g_govmech_guard_installed = false;
 bool              g_diplo_uaf_guard_installed = false;
 bool              g_bookmark_uaf_guard_installed = false;
 bool              g_sup_indep_guard_installed = false;
+bool              g_tl_uaf_guard_installed = false;
 std::atomic<uint64_t> g_diplo_uaf_repaired{0};
 std::atomic<uint64_t> g_bookmark_uaf_guarded{0};
 std::atomic<uint64_t> g_sup_indep_guarded{0};
+std::atomic<uint64_t> g_tl_uaf_guarded{0};
 thread_local int32_t  tl_bookmark_diplo_depth  = 0;
 thread_local void*    tl_bookmark_diplo_target = nullptr;
 thread_local bool     tl_bookmark_diplo_failed = false;
@@ -71,6 +75,15 @@ FnGovMechUi         g_orig_govmech        = nullptr;
 FnDiploAddAct       g_orig_diplo_add      = nullptr;
 FnBookmarkDiploExec g_orig_bookmark_diplo = nullptr;
 FnDepDisable        g_orig_dep_disable    = nullptr;
+FnTlChangeTag       g_orig_tl_changetag   = nullptr;
+
+struct TradeLeagueGuardRuntime {
+    eu4_sigs::TradeLeagueChangeTagGuardSpec spec{};
+    FnSetTtpRel fn_set_ttp_to   = nullptr;
+    FnSetTtpRel fn_set_ttp_from = nullptr;
+    bool        ready           = false;
+};
+TradeLeagueGuardRuntime g_tl_guard{};
 
 struct SupportIndepGuardSpec {
     uint32_t           fn_rva          = 0u;
@@ -949,6 +962,230 @@ void __fastcall Hook_SupportIndepUAFGuard(void* dep, uint8_t a2, uint8_t cancel_
     g_orig_dep_disable(dep, a2, pass_flag);
 }
 
+void __fastcall Hook_TradeLeagueChangeTagGuard(void* league, uint64_t old_tag, uint64_t new_tag) {
+    if (!league || !g_tl_guard.ready || !g_eu4_base) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+
+    const int16_t old_cid = static_cast<int16_t>(old_tag >> 32);
+    const int16_t new_cid = static_cast<int16_t>(new_tag >> 32);
+    if (old_cid < 0 || new_cid < 0 || old_cid == new_cid) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+
+    uintptr_t gs = 0u, cm = 0u;
+    if (!eu4::SafeReadPod(g_eu4_base + eu4::RVA_g_GameState, gs) || !gs ||
+        !eu4::SafeReadPod(g_eu4_base + eu4::RVA_g_CountryMgr, cm) || !cm) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+
+    uintptr_t c_arr = 0u;
+    int32_t c_cnt = 0;
+    if (!eu4::SafeReadPod(cm + eu4::OFF_CountryMgr_Array, c_arr) ||
+        !eu4::SafeReadPod(cm + eu4::OFF_CountryMgr_Array + 0x0Cu, c_cnt) ||
+        !c_arr || old_cid >= c_cnt || new_cid >= c_cnt) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+
+    auto read_country = [&](int16_t cid) -> uintptr_t {
+        if (cid < 0 || cid >= c_cnt) return 0u;
+        uintptr_t p = 0u;
+        return eu4::SafeReadPod(c_arr + static_cast<size_t>(cid) * 8u, p) ? p : 0u;
+    };
+
+    const uintptr_t c_new = read_country(old_cid);
+    const uintptr_t c_old = read_country(new_cid);
+    if (!c_new || !c_old) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+
+    uintptr_t old_tl = 0u, new_tl = 0u;
+    if (!eu4::SafeReadPod(c_old + g_tl_guard.spec.off_trade_league, old_tl) ||
+        !eu4::SafeReadPod(c_new + g_tl_guard.spec.off_trade_league, new_tl) ||
+        old_tl != reinterpret_cast<uintptr_t>(league) ||
+        new_tl == reinterpret_cast<uintptr_t>(league)) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+
+    uintptr_t mem_beg = 0u, mem_end = 0u;
+    if (!eu4::SafeReadPod(reinterpret_cast<uintptr_t>(league) + 0x20u, mem_beg) ||
+        !eu4::SafeReadPod(reinterpret_cast<uintptr_t>(league) + 0x28u, mem_end) ||
+        !mem_beg || mem_end <= mem_beg || ((mem_end - mem_beg) & 7u) != 0u) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+
+    uint64_t leader_tag = 0u;
+    if (!eu4::SafeReadPod(mem_beg, leader_tag)) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+    const int16_t leader_cid = static_cast<int16_t>(leader_tag >> 32);
+
+    uintptr_t vec_beg = 0u, vec_end = 0u;
+    if (!eu4::SafeReadPod(gs + g_tl_guard.spec.off_diplomgr_lists, vec_beg) ||
+        !eu4::SafeReadPod(gs + g_tl_guard.spec.off_diplomgr_lists + 8u, vec_end) ||
+        !vec_beg || vec_end <= vec_beg) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+    const size_t n_lists = (vec_end - vec_beg) / 0x18u;
+
+    uintptr_t c_old_rels = 0u;
+    if (!eu4::SafeReadPod(c_old + g_tl_guard.spec.off_rel_tbl, c_old_rels) || !c_old_rels) {
+        g_orig_tl_changetag(league, old_tag, new_tag);
+        return;
+    }
+
+    using FnGetRelType = int32_t(__fastcall*)(void*);
+    auto is_ttp_rel = [&](uintptr_t rel) -> bool {
+        uintptr_t vt = 0u, fn_type = 0u;
+        if (!rel || !eu4::SafeReadPod(rel, vt) ||
+            vt < g_eu4_base || vt >= g_eu4_base + g_eu4_image_size ||
+            !eu4::SafeReadPod(vt + 0x48u, fn_type) ||
+            fn_type < g_eu4_base || fn_type >= g_eu4_base + g_eu4_image_size) {
+            return false;
+        }
+        return static_cast<uint32_t>(reinterpret_cast<FnGetRelType>(fn_type)(reinterpret_cast<void*>(rel))) ==
+               g_tl_guard.spec.ttp_rel_type;
+    };
+
+    const bool is_leader = (old_cid == leader_cid);
+    uint32_t pre_cleaned = 0u;
+    uint32_t post_moved  = 0u;
+
+    if (is_leader) {
+        const size_t n_mem = (mem_end - mem_beg) / 8u;
+        for (size_t i = 0u; i < n_mem && i < 512u; ++i) {
+            uint64_t mtag = 0u;
+            if (!eu4::SafeReadPod(mem_beg + i * 8u, mtag)) break;
+            const int16_t m_cid = static_cast<int16_t>(mtag >> 32);
+            if (m_cid < 0 || m_cid == old_cid || m_cid >= c_cnt ||
+                static_cast<size_t>(m_cid) >= n_lists) {
+                continue;
+            }
+            uintptr_t node = 0u;
+            eu4::SafeReadPod(vec_beg + static_cast<size_t>(m_cid) * 0x18u, node);
+            bool has_league_ttp = false;
+            for (int iter = 0; node && iter < 4096; ++iter) {
+                uintptr_t rel = 0u, next_node = 0u;
+                if (eu4::SafeReadPod(node, rel) && is_ttp_rel(rel)) {
+                    uint64_t stag = 0u;
+                    if (eu4::SafeReadPod(rel + 0x18u, stag)) {
+                        const int16_t scid = static_cast<int16_t>(stag >> 32);
+                        if (scid == old_cid) {
+                            has_league_ttp = true;
+                            break;
+                        }
+                        if (const uintptr_t sc = read_country(scid)) {
+                            uintptr_t stl = 0u;
+                            if (eu4::SafeReadPod(sc + g_tl_guard.spec.off_trade_league, stl) &&
+                                stl == reinterpret_cast<uintptr_t>(league)) {
+                                has_league_ttp = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!eu4::SafeReadPod(node + 0x10u, next_node) || next_node == node) break;
+                node = next_node;
+            }
+            if (has_league_ttp) {
+                g_tl_guard.fn_set_ttp_from(
+                    reinterpret_cast<void*>(c_old_rels + static_cast<size_t>(m_cid) * 0x48u),
+                    nullptr);
+                ++pre_cleaned;
+            }
+        }
+        g_orig_tl_changetag(league, old_tag, new_tag);
+    } else {
+        if (static_cast<size_t>(old_cid) < n_lists) {
+            int16_t targets[32]{};
+            uint32_t n_targets = 0u;
+            uintptr_t node = 0u;
+            eu4::SafeReadPod(vec_beg + static_cast<size_t>(old_cid) * 0x18u, node);
+            for (int iter = 0; node && iter < 4096 && n_targets < 32u; ++iter) {
+                uintptr_t rel = 0u, next_node = 0u;
+                if (eu4::SafeReadPod(node, rel) && is_ttp_rel(rel)) {
+                    uint64_t stag = 0u;
+                    if (eu4::SafeReadPod(rel + 0x18u, stag)) {
+                        const int16_t scid = static_cast<int16_t>(stag >> 32);
+                        if (const uintptr_t sc = read_country(scid)) {
+                            uintptr_t stl = 0u;
+                            if (eu4::SafeReadPod(sc + g_tl_guard.spec.off_trade_league, stl) &&
+                                stl == reinterpret_cast<uintptr_t>(league)) {
+                                targets[n_targets++] = scid;
+                            }
+                        }
+                    }
+                }
+                if (!eu4::SafeReadPod(node + 0x10u, next_node) || next_node == node) break;
+                node = next_node;
+            }
+            for (uint32_t t = 0u; t < n_targets; ++t) {
+                g_tl_guard.fn_set_ttp_to(
+                    reinterpret_cast<void*>(c_old_rels + static_cast<size_t>(targets[t]) * 0x48u),
+                    nullptr);
+                ++pre_cleaned;
+            }
+        }
+
+        g_orig_tl_changetag(league, old_tag, new_tag);
+
+        uintptr_t c_new_rels = 0u;
+        if (leader_cid >= 0 && leader_cid < c_cnt &&
+            eu4::SafeReadPod(c_new + g_tl_guard.spec.off_rel_tbl, c_new_rels) && c_new_rels) {
+            uintptr_t c_new_dip = 0u;
+            if (eu4::SafeReadPod(c_new_rels + static_cast<size_t>(leader_cid) * 0x48u, c_new_dip) && c_new_dip) {
+                uintptr_t arr_data = 0u;
+                int32_t arr_len = 0;
+                if (eu4::SafeReadPod(c_new_dip + g_tl_guard.spec.off_ttp_to_tbl + 0x08u, arr_data) &&
+                    eu4::SafeReadPod(c_new_dip + g_tl_guard.spec.off_ttp_to_tbl + 0x14u, arr_len) &&
+                    arr_data && arr_len > 0 && arr_len <= 4096) {
+                    void* new_ttp = nullptr;
+                    for (int32_t i = 0; i < arr_len; ++i) {
+                        const uintptr_t elem = arr_data + static_cast<size_t>(i) * 16u;
+                        int32_t cid = -1;
+                        uintptr_t ptr = 0u;
+                        if (eu4::SafeReadPod(elem, cid) && cid == leader_cid &&
+                            eu4::SafeReadPod(elem + 8u, ptr) && ptr != 0u) {
+                            new_ttp = reinterpret_cast<void*>(ptr);
+                            break;
+                        }
+                    }
+                    if (new_ttp) {
+                        g_tl_guard.fn_set_ttp_to(
+                            reinterpret_cast<void*>(c_old_rels + static_cast<size_t>(leader_cid) * 0x48u),
+                            new_ttp);
+                        g_tl_guard.fn_set_ttp_to(
+                            reinterpret_cast<void*>(c_new_rels + static_cast<size_t>(leader_cid) * 0x48u),
+                            nullptr);
+                        ++post_moved;
+                    }
+                }
+            }
+        }
+    }
+
+    if (pre_cleaned > 0u || post_moved > 0u) {
+        const uint64_t total = g_tl_uaf_guarded.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (g_cfg.log_path[0] && total <= 16u) {
+            char buf[260];
+            sprintf_s(buf, EU4_PERF_LOG_PREFIX " [TradeLeagueUAFGuard] Prevented vanilla ChangeTag trade-league TTP UAF (role=%s, old=%d, new=%d, pre_cleaned=%u, post_moved=%u, total=%llu)",
+                      is_leader ? "leader" : "member",
+                      static_cast<int>(old_cid), static_cast<int>(new_cid),
+                      pre_cleaned, post_moved, static_cast<unsigned long long>(total));
+            eng::log::AppendLinePath(g_cfg.log_path, buf);
+        }
+    }
+}
+
 template <typename FnPtr>
 inline bool SwapDataTableSlot(uintptr_t slot_rva, uintptr_t expected_rva, FnPtr detour, FnPtr* out_orig) {
     return ckit::gfx_dx9::SwapDataTableSlot(g_eu4_base, slot_rva, expected_rva, detour, out_orig);
@@ -1047,6 +1284,29 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                 g_sup_indep_guard_installed = true;
             }
         }
+        if (eu4::kHookChangeTags.rva != 0u &&
+            eu4_sigs::ResolveTradeLeagueChangeTagGuard(eu4_base, true,
+                                                       static_cast<uint32_t>(eu4::kHookChangeTags.rva),
+                                                       g_tl_guard.spec)) {
+            const uintptr_t addr = eu4_base + g_tl_guard.spec.fn_tl_changetag_rva;
+            const uint8_t* fn_bytes = reinterpret_cast<const uint8_t*>(addr);
+            const size_t near_len = sig_x64::AutoComputeNearLen(fn_bytes, 24u, 5u);
+            const size_t abs_len  = sig_x64::AutoComputeNearLen(fn_bytes, 24u, 14u);
+            void* orig = nullptr;
+            if (near_len >= 5u &&
+                eng::patch::InstallInlineAuto("TradeLeague_ChangeTag",
+                                              addr,
+                                              near_len,
+                                              abs_len ? abs_len : 15u,
+                                              reinterpret_cast<void*>(&Hook_TradeLeagueChangeTagGuard),
+                                              &orig)) {
+                g_tl_guard.fn_set_ttp_to   = reinterpret_cast<FnSetTtpRel>(eu4_base + g_tl_guard.spec.fn_set_ttp_to_rva);
+                g_tl_guard.fn_set_ttp_from = reinterpret_cast<FnSetTtpRel>(eu4_base + g_tl_guard.spec.fn_set_ttp_from_rva);
+                g_tl_guard.ready           = true;
+                g_orig_tl_changetag        = reinterpret_cast<FnTlChangeTag>(orig);
+                g_tl_uaf_guard_installed   = true;
+            }
+        }
     }
 
     const bool want_icon_guard = cfg.enabled && cfg.prov_icon_leak_guard;
@@ -1057,8 +1317,8 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                                           icons.before, icons.after, sizeof(icons.before));
 
     if (cfg.log_path[0]) {
-        char buf[420];
-        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s, SupportIndepUAFGuard=%s, ProvIconLeakGuard=%s",
+        char buf[460];
+        sprintf_s(buf, EU4_PERF_LOG_PREFIX " [RenderAccel] D3D9StateDedup=%s (0B .text), OutlinerThrottle=%s (%ums), NoVSyncStall=%d, ObsCrashGuard=%s, DiploUAFGuard=%s, BookmarkUAFGuard=%s, SupportIndepUAFGuard=%s, TradeLeagueUAFGuard=%s, ProvIconLeakGuard=%s",
                   g_d3d9_installed ? "OK" : "OFF",
                   g_outliner_installed ? "OK" : "OFF",
                   cfg.outliner_min_ms,
@@ -1067,13 +1327,15 @@ bool InitRenderAccel(uintptr_t eu4_base, const RenderAccelConfig& cfg) {
                   g_diplo_uaf_guard_installed ? "OK" : "OFF",
                   g_bookmark_uaf_guard_installed ? "OK" : "OFF",
                   g_sup_indep_guard_installed ? "OK" : "OFF",
+                  g_tl_uaf_guard_installed ? "OK" : "OFF",
                   icon_guard_installed ? "OK" : (want_icon_guard ? "SKIP" : "OFF"));
         eng::log::AppendLinePath(cfg.log_path, buf);
     }
 
     return g_d3d9_installed || g_vsync_installed || g_outliner_installed ||
            g_govmech_guard_installed || g_diplo_uaf_guard_installed ||
-           g_bookmark_uaf_guard_installed || g_sup_indep_guard_installed || icon_guard_installed;
+           g_bookmark_uaf_guard_installed || g_sup_indep_guard_installed ||
+           g_tl_uaf_guard_installed || icon_guard_installed;
 }
 
 void PreUnhookRenderAccel(bool process_terminating) {
@@ -1099,6 +1361,8 @@ void ShutdownRenderAccel(bool process_terminating) {
     g_govmech_guard_installed = false;
     g_diplo_uaf_guard_installed = false;
     g_sup_indep_guard_installed = false;
+    g_tl_uaf_guard_installed = false;
+    g_tl_guard.ready = false;
 }
 
 }

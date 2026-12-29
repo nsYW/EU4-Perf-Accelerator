@@ -4131,6 +4131,187 @@ bool ResolveDefinedTextSearch(uintptr_t module_base, bool live, DefinedTextSearc
     return true;
 }
 
+bool ResolveTradeLeagueChangeTagGuard(uintptr_t module_base,
+                                      bool live,
+                                      uint32_t change_tags_rva,
+                                      TradeLeagueChangeTagGuardSpec& out) {
+    out = {};
+    if (!module_base || !change_tags_rva ||
+        eu4::RVA_g_GameState == 0u || eu4::RVA_g_CountryMgr == 0u) {
+        return false;
+    }
+
+    sig_engine::PeView pe;
+    if (!pe.InitFromMappedImage(module_base, live)) return false;
+
+    uint32_t ct_beg = 0u, ct_end = 0u;
+    if (!pe.LookupFunction(change_tags_rva, ct_beg, ct_end) ||
+        ct_beg != change_tags_rva || ct_end <= ct_beg || (ct_end - ct_beg) < 0x800u) {
+        return false;
+    }
+
+    const uint8_t* const ct_body = pe.RvaToPtr(ct_beg, ct_end - ct_beg);
+    if (!ct_body) return false;
+
+    auto extract_ttp_table_off = [&](uint32_t setter_rva) -> uint32_t {
+        uint32_t sb = 0u, se = 0u;
+        if (!pe.LookupFunction(setter_rva, sb, se) || sb != setter_rva ||
+            (se - sb) < 0x40u || (se - sb) > 0x200u) {
+            return 0u;
+        }
+        const uint8_t* const sp = pe.RvaToPtr(sb, se - sb);
+        if (!sp) return 0u;
+        const uint32_t slen = se - sb;
+        for (uint32_t i = 0u; i < slen; ) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(sp + i, slen - i);
+            if (ins.len == 0u) break;
+            if (ins.is_direct_call_rel32) break;
+            if (ins.len == 7u && sp[i] == 0x48u && sp[i + 1u] == 0x8Du && sp[i + 2u] == 0x8Eu) {
+                uint32_t disp = 0u;
+                std::memcpy(&disp, sp + i + 3u, sizeof(disp));
+                if (disp >= 0x48u && disp <= 0x400u) return disp;
+            }
+            i += ins.len;
+        }
+        return 0u;
+    };
+
+    TradeLeagueChangeTagGuardSpec found{};
+    uint32_t match_count = 0u;
+
+    const uint32_t ct_len = ct_end - ct_beg;
+    for (uint32_t i = 0u; i < ct_len; ) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(ct_body + i, ct_len - i);
+        if (ins.len == 0u) break;
+        if (ins.is_direct_call_rel32) {
+            const int64_t tgt64 = static_cast<int64_t>(ct_beg + i + ins.len) + static_cast<int64_t>(ins.rel32);
+            if (tgt64 > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt64))) {
+                const uint32_t callee = static_cast<uint32_t>(tgt64);
+                uint32_t fb = 0u, fe = 0u;
+                if (pe.LookupFunction(callee, fb, fe) && fb == callee &&
+                    (fe - fb) >= 0x180u && (fe - fb) <= 0x600u) {
+                    const uint32_t flen = fe - fb;
+                    const uint8_t* const fp = pe.RvaToPtr(fb, flen);
+                    if (fp && sig_x64::AutoComputeNearLen(fp, flen < 24u ? flen : 24u, 5u) >= 5u) {
+                        uint32_t off_lists = 0u;
+                        uint32_t off_tl    = 0u;
+                        uint32_t rel_type  = 0u;
+                        uint32_t ondis_rva = 0u;
+                        bool saw_gs_load   = false;
+                        bool saw_500_enf   = false;
+
+                        for (uint32_t k = 0u; k < flen; ) {
+                            const sig_x64::InsnInfo fi = sig_x64::DecodeInsn(fp + k, flen - k);
+                            if (fi.len == 0u) break;
+
+                            if (!rel_type && fi.len == 7u &&
+                                fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x0Du) {
+                                const int64_t g64 = static_cast<int64_t>(fb + k + 7u) + static_cast<int64_t>(fi.disp32);
+                                if (g64 == static_cast<int64_t>(eu4::RVA_g_GameState)) {
+                                    saw_gs_load = true;
+                                }
+                            }
+                            if (saw_gs_load && !off_lists && !rel_type && fi.len == 7u &&
+                                fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x81u) {
+                                uint32_t d = 0u;
+                                std::memcpy(&d, fp + k + 3u, sizeof(d));
+                                if (d >= 0x1000u && d < 0x8000u) off_lists = d;
+                            }
+                            if (off_lists && !rel_type && fi.len == 3u && k + 8u <= flen &&
+                                fp[k] == 0xFFu && fp[k + 1u] == 0x50u && fp[k + 2u] == 0x48u &&
+                                fp[k + 3u] == 0x3Du) {
+                                uint32_t tok = 0u;
+                                std::memcpy(&tok, fp + k + 4u, sizeof(tok));
+                                if (tok >= 0x1000u && tok < 0x10000u) rel_type = tok;
+                            }
+                            if (rel_type && !off_tl && fi.len == 7u &&
+                                fp[k] == 0x48u && fp[k + 1u] == 0x39u && fp[k + 2u] == 0xA9u) {
+                                uint32_t d = 0u;
+                                std::memcpy(&d, fp + k + 3u, sizeof(d));
+                                if (d >= 0x1000u && d < 0x8000u) off_tl = d;
+                            }
+                            if (off_tl && !ondis_rva && fi.is_direct_call_rel32) {
+                                const int64_t od64 = static_cast<int64_t>(fb + k + fi.len) + static_cast<int64_t>(fi.rel32);
+                                if (od64 > 0 && pe.IsTextRva(static_cast<uint32_t>(od64))) {
+                                    ondis_rva = static_cast<uint32_t>(od64);
+                                }
+                            }
+                            if (ondis_rva && !saw_500_enf && k + 11u <= flen &&
+                                fp[k] == 0xC7u && fp[k + 1u] == 0x43u && fp[k + 2u] == 0x40u &&
+                                fp[k + 3u] == 0xF4u && fp[k + 4u] == 0x01u && fp[k + 5u] == 0x00u && fp[k + 6u] == 0x00u &&
+                                fp[k + 7u] == 0xC6u && fp[k + 8u] == 0x43u && fp[k + 9u] == 0x44u && fp[k + 10u] == 0x01u) {
+                                saw_500_enf = true;
+                            }
+
+                            k += fi.len;
+                        }
+
+                        if (off_lists && rel_type && off_tl && ondis_rva && saw_500_enf) {
+                            uint32_t ob = 0u, oe = 0u;
+                            if (pe.LookupFunction(ondis_rva, ob, oe) && ob == ondis_rva &&
+                                (oe - ob) >= 0x60u && (oe - ob) <= 0x200u) {
+                                const uint32_t olen = oe - ob;
+                                const uint8_t* const op = pe.RvaToPtr(ob, olen);
+                                if (op) {
+                                    uint32_t calls[4]{};
+                                    uint32_t n_calls = 0u;
+                                    uint32_t off_rel = 0u;
+                                    bool saw_disable_flag = false;
+                                    for (uint32_t m = 0u; m < olen; ) {
+                                        const sig_x64::InsnInfo oi = sig_x64::DecodeInsn(op + m, olen - m);
+                                        if (oi.len == 0u) break;
+                                        if (oi.is_direct_call_rel32) {
+                                            const int64_t t = static_cast<int64_t>(ob + m + oi.len) + static_cast<int64_t>(oi.rel32);
+                                            if (t > 0 && pe.IsTextRva(static_cast<uint32_t>(t)) && n_calls < 4u) {
+                                                calls[n_calls++] = static_cast<uint32_t>(t);
+                                            }
+                                        }
+                                        if (!off_rel && n_calls == 1u && oi.len == 7u &&
+                                            op[m] == 0x49u && op[m + 1u] == 0x8Bu && op[m + 2u] == 0x81u) {
+                                            uint32_t d = 0u;
+                                            std::memcpy(&d, op + m + 3u, sizeof(d));
+                                            if (d >= 0x1000u && d < 0x8000u) off_rel = d;
+                                        }
+                                        if (oi.len == 4u && op[m] == 0xC6u && op[m + 1u] == 0x43u &&
+                                            op[m + 2u] == 0x28u && op[m + 3u] == 0x01u) {
+                                            saw_disable_flag = true;
+                                        }
+                                        m += oi.len;
+                                    }
+
+                                    if (n_calls == 3u && off_rel != 0u && saw_disable_flag) {
+                                        const uint32_t off_to   = extract_ttp_table_off(calls[1]);
+                                        const uint32_t off_from = extract_ttp_table_off(calls[2]);
+                                        if (off_to != 0u && off_from == off_to + 0x18u) {
+                                            if (match_count == 0u || found.fn_tl_changetag_rva != callee) {
+                                                ++match_count;
+                                                found.fn_tl_changetag_rva = callee;
+                                                found.fn_set_ttp_to_rva   = calls[1];
+                                                found.fn_set_ttp_from_rva = calls[2];
+                                                found.off_diplomgr_lists  = off_lists;
+                                                found.off_trade_league    = off_tl;
+                                                found.off_rel_tbl         = off_rel;
+                                                found.off_ttp_to_tbl      = off_to;
+                                                found.off_ttp_from_tbl    = off_from;
+                                                found.ttp_rel_type        = rel_type;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += ins.len;
+    }
+
+    if (match_count != 1u) return false;
+    out = found;
+    return true;
+}
+
 bool ResolveAllEu4Symbols(uintptr_t module_base,
                           const wchar_t* cache_dir,
                           SigResolveReport& out,

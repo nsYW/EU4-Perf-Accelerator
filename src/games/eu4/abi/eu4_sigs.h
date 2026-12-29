@@ -20,6 +20,23 @@ struct DefinedTextSearchSpec {
 
 bool ResolveDefinedTextSearch(uintptr_t module_base, bool live, DefinedTextSearchSpec& out);
 
+struct TradeLeagueChangeTagGuardSpec {
+    uint32_t fn_tl_changetag_rva = 0u;
+    uint32_t fn_set_ttp_to_rva   = 0u;
+    uint32_t fn_set_ttp_from_rva = 0u;
+    uint32_t off_diplomgr_lists  = 0u;
+    uint32_t off_trade_league    = 0u;
+    uint32_t off_rel_tbl         = 0u;
+    uint32_t off_ttp_to_tbl      = 0u;
+    uint32_t off_ttp_from_tbl    = 0u;
+    uint32_t ttp_rel_type        = 0u;
+};
+
+bool ResolveTradeLeagueChangeTagGuard(uintptr_t module_base,
+                                      bool live,
+                                      uint32_t change_tags_rva,
+                                      TradeLeagueChangeTagGuardSpec& out);
+
 struct SubsystemCaps {
     bool core_engine       = false;
     bool var_accel         = false;

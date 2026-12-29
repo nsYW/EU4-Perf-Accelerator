@@ -1973,6 +1973,46 @@ int main(int argc, char** argv) {
             }
         }
         {
+            eu4_sigs::TradeLeagueChangeTagGuardSpec tl{};
+            const auto image = reinterpret_cast<uintptr_t>(vimg.data());
+            const bool resolved = eu4_sigs::ResolveTradeLeagueChangeTagGuard(
+                image, false, static_cast<uint32_t>(eu4::kHookChangeTags.rva), tl);
+            if (!resolved) {
+                printf("[FAIL] TradeLeagueChangeTagGuard resolve failed\n");
+                return 1;
+            }
+            if (is_steam_pe) {
+                if (tl.fn_tl_changetag_rva != 0xB466C0u ||
+                    tl.fn_set_ttp_to_rva   != 0xA6A7F0u ||
+                    tl.fn_set_ttp_from_rva != 0xA6A930u ||
+                    tl.off_diplomgr_lists  != 0x1BC8u ||
+                    tl.off_trade_league    != 0x1948u ||
+                    tl.off_rel_tbl         != 0x1510u ||
+                    tl.off_ttp_to_tbl      != 0x228u ||
+                    tl.off_ttp_from_tbl    != 0x240u ||
+                    tl.ttp_rel_type        != 0x2E09u) {
+                    printf("[FAIL] TradeLeagueChangeTagGuard Steam offsets mismatch (tl=0x%X to=0x%X from=0x%X lists=0x%X tl_off=0x%X rel=0x%X ttp_to=0x%X ttp_from=0x%X tok=0x%X)\n",
+                           tl.fn_tl_changetag_rva, tl.fn_set_ttp_to_rva, tl.fn_set_ttp_from_rva,
+                           tl.off_diplomgr_lists, tl.off_trade_league, tl.off_rel_tbl,
+                           tl.off_ttp_to_tbl, tl.off_ttp_from_tbl, tl.ttp_rel_type);
+                    return 1;
+                }
+            }
+            const uint32_t patch_pos = tl.fn_tl_changetag_rva + 0x230u;
+            if (patch_pos < vimg.size()) {
+                vimg[patch_pos] ^= 0xFFu;
+                eu4_sigs::TradeLeagueChangeTagGuardSpec drift{};
+                const bool accepted = eu4_sigs::ResolveTradeLeagueChangeTagGuard(
+                    image, false, static_cast<uint32_t>(eu4::kHookChangeTags.rva), drift);
+                vimg[patch_pos] ^= 0xFFu;
+                if (is_steam_pe && (accepted || drift.fn_tl_changetag_rva != 0u)) {
+                    printf("[FAIL] TradeLeagueChangeTagGuard accepted drifted body\n");
+                    return 1;
+                }
+            }
+            printf("[PASS] TradeLeagueChangeTagGuard (0-RVA resolve + drift sleep, tl=0x%X)\n", tl.fn_tl_changetag_rva);
+        }
+        {
             eu4_sigs::DefinedTextSearchSpec search{};
             const auto image = reinterpret_cast<uintptr_t>(vimg.data());
             if (eu4_sigs::ResolveDefinedTextSearch(image, false, search) != is_steam_pe) {
