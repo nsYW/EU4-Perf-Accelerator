@@ -3,6 +3,8 @@
 **English** | [简体中文](README_CN.md)
 
 [![Build & Test](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/build.yml)
+[![CodeQL](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/codeql.yml/badge.svg)](https://github.com/nsYW/EU4-Perf-Accelerator/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nsYW/EU4-Perf-Accelerator/badge)](https://scorecard.dev/viewer/?uri=github.com/nsYW/EU4-Perf-Accelerator)
 [![EU4 Version](https://img.shields.io/badge/EU4-1.37.5%20x64%20(0--RVA)-blue)](#installation)
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
@@ -13,6 +15,15 @@ It eliminates algorithmic, threading, script-interpreter, rendering-coupling, I/
 - Does not modify any base-game or mod `.txt` script files.
 - Does not skip simulation days, simplify AI evaluation, or alter save formats / checksums.
 - Preserves 100% deterministic execution order, verified with **>3.5 billion** live `verify_rk = 1` shadow checks across **M&T 3.0 (>2.3B checks incl. 1.25B pure 0-RVA checks, 0 mismatches)** and **Anbennar (>1.2B checks incl. 430M triggers, 0 mismatches)** plus full dual-save consistency audits yielding **0 systematic discrepancies**.
+
+### Security & Capability Boundary (At a Glance)
+
+| Scope | Behavior |
+|---|---|
+| **What it touches** | In-process CPU/memory optimization inside `eu4.exe` only; local logs/config in `<EU4_DIR>\plugins\`. |
+| **Network / Telemetry** | **None (0 network/shell/credential DLL imports, enforced in CI).** Runs 100% offline. |
+| **System / Steam / DRM** | **None.** Zero autostart, zero system-directory writes, zero Steam/DLC/licensing modifications. |
+| **Trust & Verification** | Built exclusively on GitHub Actions with **SLSA provenance** + **CodeQL** + **OpenSSF Scorecard** + public `SECURITY_AUDIT.md`. You can also keep your existing `version.dll` or [build from source](#building-from-source) in 3 minutes. |
 
 ---
 
