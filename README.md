@@ -13,6 +13,13 @@
   <img src="docs/thumbnail.png" alt="EU4 Performance Accelerator" width="420">
 </p>
 
+<p align="center">
+  <b>Clausewitz Performance Suite:</b>
+  &nbsp;<b>EU4</b> (up to 4.70×) &nbsp;|&nbsp;
+  <a href="https://github.com/nsYW/HOI4-Perf-Accelerator"><b>HOI4</b> (up to 2.08×)</a> &nbsp;|&nbsp;
+  <a href="https://github.com/nsYW/Stellaris-Perf-Accelerator"><b>Stellaris</b> (up to 4.29×)</a>
+</p>
+
 A native Windows x64 C++ performance plugin for **Europa Universalis IV `1.37.5` (Windows x64 / Steam Proton — Steam, GOG, Epic, and Extended-PE builds via default Pure 0-RVA dynamic resolution)**.
 
 It eliminates algorithmic, threading, script-interpreter, rendering-coupling, I/O, memory-allocation, and MP save-transfer bottlenecks inside the Clausewitz engine and script-heavy total conversions (**MEIOU & Taxes 3.0**, **Anbennar**, **Fengyun 2000**, **Voltaire's Nightmare**, and **Vanilla**), under strict compatibility guarantees:
