@@ -10,7 +10,6 @@ bool __fastcall DetourHasProvFlag(void* trig_void, void* scope, uint64_t a3, uin
     uint16_t fid = *reinterpret_cast<const uint16_t*>(ft + 0x68);
     if (fid == 0xFFFFu) return g_orig_has_prov_flag(trig_void, scope, a3, a4);
     HOT_INC(g_simd_flag_checks);
-    if (eu4_xray::IsDeepXRayEnabled()) eu4_xray::RecordFeb1Flag(eu4_xray::FSRC_DETOUR_PROV, fid);
     bool bres = false;
     bool fast_r = false;
     if (TryQueryProvFlagBitsetImpl(pid, fid, bres)) {
@@ -38,7 +37,6 @@ bool __fastcall DetourHasCountryFlag(void* trig_void, void* scope, uint64_t a3, 
     uint16_t fid = *reinterpret_cast<const uint16_t*>(ft + 0x68);
     if (fid == 0xFFFFu) return g_orig_has_ctry_flag(trig_void, scope, a3, a4);
     HOT_INC(g_simd_flag_checks);
-    if (eu4_xray::IsDeepXRayEnabled()) eu4_xray::RecordFeb1Flag(eu4_xray::FSRC_DETOUR_CTRY, fid);
     const int16_t cid = static_cast<int16_t>(tag >> 32);
     bool bres = false;
     bool fast_r = false;

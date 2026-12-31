@@ -32,7 +32,6 @@
 #include "slab_alloc.h"
 #include "large_page_alloc.h"
 #include "mimalloc.h"
-#include "deep_xray.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -57,7 +56,6 @@ struct ActiveSubsystems {
     bool render       = false;
     bool mt_custom    = false;
     bool slab_alloc   = false;
-    bool deep_xray    = false;
 };
 ActiveSubsystems g_active{};
 
@@ -351,7 +349,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         acfg.verify_mode = is_verify;
         acfg.log_bench    = ini_doc.GetBool("accel", "log_bench", false);
         const bool slab_diagnostics = ini_doc.GetBool("general", "slab_diagnostics", false);
-        acfg.deep_xray    = ini_doc.GetBool("accel", "deep_xray", false);
+        const bool legacy_deep_xray = ini_doc.GetBool("accel", "deep_xray", false);
         const bool legacy_startup_xray = ini_doc.GetBool("accel", "startup_xray", false);
         acfg.allow_mt_custom_hooks  = (!used_dyn_sigs || sig_rep.caps.mt_custom);
         acfg.allow_v4_daily_monthly = (!used_dyn_sigs || sig_rep.caps.v4_daily_monthly);
@@ -409,7 +407,6 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         _snprintf_s(acfg.verify_log_path, sizeof(acfg.verify_log_path), _TRUNCATE, "%seu4_perf_verify.log", dir);
         _snprintf_s(acfg.summary_path, sizeof(acfg.summary_path), _TRUNCATE, "%seu4_perf_accel_summary.txt", dir);
         _snprintf_s(acfg.csv_path, sizeof(acfg.csv_path), _TRUNCATE, "%seu4_perf_accel_days.csv", dir);
-        _snprintf_s(acfg.xray_path, sizeof(acfg.xray_path), _TRUNCATE, "%seu4_perf_xray_v62.txt", dir);
 
         {
             char pbuf[512];
@@ -791,7 +788,6 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
 
         if (!is_verify) {
             const bool dis_slab = IsSubForceDisabled("slab", "slab_alloc");
-            const bool dis_xray = IsSubForceDisabled("deep_xray");
             if (!dis_slab && acfg.fast_slab_alloc) {
                 if (engine_core::TryEnableLockMemoryPrivilege()) {
                     mi_option_set(mi_option_allow_large_os_pages, 1);
@@ -808,8 +804,8 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
                 sb.rva_iat_heap_size    = eu4::RVA_Iat_HeapSize;
                 g_active.slab_alloc = eng::slab::InitSlabAllocator(sb, acfg.log_path);
             }
-            if (var_ok && !dis_xray && acfg.deep_xray) {
-                g_active.deep_xray = eu4_xray::InitDeepXRay(eu4_base, acfg.xray_path, acfg.log_path, eu4_accel::GetQpcToMs());
+            if (legacy_deep_xray) {
+                eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] deep_xray is not available in this build.");
             }
             if (legacy_startup_xray) {
                 eng::log::AppendLinePath(acfg.log_path, EU4_PERF_LOG_PREFIX " [Diag] startup_xray is not available in this build.");
@@ -830,10 +826,8 @@ void ShutdownPlugin(bool process_terminating) {
 
     if (g_run_mode == RunMode::Verify || g_run_mode == RunMode::Accel) {
         if (g_active.var_accel)   eu4_accel::FlushAccelSummary();
-        if (g_active.deep_xray)   eu4_xray::WriteDeepXRayReport();
 
         if (!process_terminating) {
-            if (g_active.deep_xray)    eu4_xray::PreUnhookDeepXRay(false);
             if (g_active.slab_alloc)   eng::slab::ShutdownSlabAllocator();
             if (g_active.render)       eu4_render::PreUnhookRenderAccel(false);
             if (g_active.thread_pool)  eu4_parpool::PreUnhookThreadPoolAccel(false);
@@ -843,7 +837,6 @@ void ShutdownPlugin(bool process_terminating) {
             Sleep(20);
         }
 
-        if (g_active.deep_xray)    eu4_xray::ShutdownDeepXRay(process_terminating);
         if (g_active.slab_alloc)   eng::slab::ShutdownSlabAllocator();
         if (g_active.mt_custom)    mt_custom::ShutdownMtCustom();
         if (g_active.render)       eu4_render::ShutdownRenderAccel(process_terminating);

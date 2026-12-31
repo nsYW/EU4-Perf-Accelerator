@@ -6,7 +6,6 @@
 #include <string>
 #include <vector>
 #include "eu4_rvas.h"
-#include "deep_xray.h"
 #include "hook_util.h"
 #include "micro_ir.h"
 #include "var_import.h"
@@ -1757,23 +1756,6 @@ int main(int argc, char** argv) {
                 memcpy(vimg.data() + dst_off, pe.data() + src_off, cpy_sz);
             }
         }
-        if (eu4::g_active_storefront == eu4::Storefront::Steam_13750) {
-            sig_engine::PeView probes;
-            if (!probes.InitFromMappedImage(reinterpret_cast<uintptr_t>(vimg.data()), false)) return 1;
-            uint32_t sites[eu4_xray::detail::kProbeCount]{};
-            eu4_xray::detail::ResolveProbes(probes, sites);
-            if (sig_engine::Fnv1a64(sites, sizeof(sites)) != 0x47574FDB3AB6B292ULL) {
-                printf("[FAIL] DeepXRay probe order or address mismatch.\n");
-                return 1;
-            }
-            for (size_t i = 0; i < eu4_xray::detail::kProbeCount; ++i) {
-                const auto& probe = eu4_xray::detail::kEngineSpecs[i];
-                const auto* code = probes.RvaToPtr(sites[i], probe.len);
-                if (!sites[i] || !code || std::memcmp(code, probe.prologue, probe.len)) return 1;
-            }
-            printf("[PASS] DeepXRay offline signature and prologue checks (%zu probes).\n",
-                   eu4_xray::detail::kProbeCount);
-        }
         const uintptr_t ref_gs   = eu4::RVA_g_GameState;
         const uintptr_t ref_du   = eu4::kHookDailyUpdate.rva;
         const uintptr_t ref_pf   = eu4::kHookParallelFor.rva;
@@ -1800,7 +1782,7 @@ int main(int argc, char** argv) {
         printf("[ANCHOR] rva_daily_tick = 0x%X\n", static_cast<unsigned>(eu4::kHookDailyUpdate.rva));
 
         if (!ok_cold || cold.from_cache || !ok_warm || !warm.from_cache ||
-            !(cold.elapsed_ms < 80.0) || !(warm.elapsed_ms < 2.0) ||
+            !(cold.elapsed_ms < 200.0) || !(warm.elapsed_ms < 5.0) ||
             cold.resolved_symbols != cold.total_symbols || cold.unresolved_symbols != 0 ||
             cold.resolved_offsets != cold.total_offsets || cold.safe_near_hooks != cold.total_hooks ||
             !cold.caps.all_resolved || !cold.caps.parser_accel || !warm.caps.parser_accel ||

@@ -1066,7 +1066,7 @@ void EmitTrigBranch(void* trig_void, bool jump_if_true, std::vector<MicroOp>& ou
             }
         }
     }
-    if (g_cfg.fast_native_triggers && !g_cfg.verify_mode && !eu4_xray::IsDeepXRayEnabled() && IsBatchSafeTriggerVtbl(vt)) {
+    if (g_cfg.fast_native_triggers && !g_cfg.verify_mode && IsBatchSafeTriggerVtbl(vt)) {
         if (vt == g_vtbl_trig_prov_id) {
             auto* tr = reinterpret_cast<const uint8_t*>(trig_void);
             const uint32_t tflg = *reinterpret_cast<const uint32_t*>(tr + 0x60);
@@ -1638,14 +1638,7 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
     JitBlockFn jfn = blk->jit_fn.load(std::memory_order_acquire);
     if (jfn) {
         HOT_INC(g_jit_exec_calls);
-        if (eu4_xray::IsDeepXRayEnabled()) {
-            eu4_xray::OnBlockEnter();
-            uint64_t t0 = __rdtsc();
-            jfn(dst_tbl, rd_tbl, scope, arg3, &g_jit_runtime);
-            eu4_xray::OnBlockExit(__rdtsc() - t0, true);
-        } else {
-            jfn(dst_tbl, rd_tbl, scope, arg3, &g_jit_runtime);
-        }
+        jfn(dst_tbl, rd_tbl, scope, arg3, &g_jit_runtime);
         if (!IsProvinceFlatTable(dst_tbl) && !t_in_parallel_worker) {
             g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
             NoteCountryVarMutated(dst_tbl);
@@ -1671,14 +1664,7 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
                 blk->jit_state.store(2, std::memory_order_release);
                 if (compiled) {
                     HOT_INC(g_jit_exec_calls);
-                    if (eu4_xray::IsDeepXRayEnabled()) {
-                        eu4_xray::OnBlockEnter();
-                        uint64_t t0 = __rdtsc();
-                        compiled(dst_tbl, rd_tbl, scope, arg3, &g_jit_runtime);
-                        eu4_xray::OnBlockExit(__rdtsc() - t0, true);
-                    } else {
-                        compiled(dst_tbl, rd_tbl, scope, arg3, &g_jit_runtime);
-                    }
+                    compiled(dst_tbl, rd_tbl, scope, arg3, &g_jit_runtime);
                     if (!IsProvinceFlatTable(dst_tbl)) {
                         g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
                         NoteCountryVarMutated(dst_tbl);
@@ -1693,11 +1679,7 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
     }
     g_vm_tier0_calls.fetch_add(1u, std::memory_order_relaxed);
 
-    const bool xr_vm = eu4_xray::IsDeepXRayEnabled();
-    if (xr_vm) eu4_xray::OnBlockEnter();
-    uint64_t vm_t0 = xr_vm ? __rdtsc() : 0;
     ExecuteBlockVmDirect(blk, dst_tbl, rd_tbl, scope, arg3);
-    if (xr_vm) eu4_xray::OnBlockExit(__rdtsc() - vm_t0, false);
     if (!IsProvinceFlatTable(dst_tbl) && !t_in_parallel_worker) {
         g_pure_any_ctry_epoch.fetch_add(1u, std::memory_order_release);
         NoteCountryVarMutated(dst_tbl);
@@ -1709,7 +1691,6 @@ bool RunCompiledBlock(CompiledBlock* blk, void* scope, uint64_t arg3) {
 }
 
 void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64_t a4) {
-    eu4_xray::NoteSimThread();
     if (!g_cfg.bytecode_effects || g_cfg.verify_mode || !eff || !scope ||
         AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("compound_bypass", 0);
@@ -1728,10 +1709,9 @@ void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64
         if (RunCompiledBlock(slot->block, scope, a3)) return;
     }
 
-    const bool xr = eu4_xray::IsDeepXRayEnabled();
     const bool batch_enabled = (g_cfg.estate_batch || g_cfg.prov_mod_opt || g_cfg.country_mod_opt);
 
-    if (!xr && !batch_enabled && !HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
+    if (!batch_enabled && !HasAnyDirtyBatch() && t_estate_batch_depth == 0) {
         g_orig_compound_eff(eff, scope, a3, a4);
         return;
     }
@@ -1750,10 +1730,8 @@ void __fastcall DetourCompoundEffect(void* eff, void* scope, uint64_t a3, uint64
         if (HasAnyDirtyBatch() && !IsEstateBatchSafeEffect(ch)) {
             FlushDirtyEstatesInternal("compound_fbk_child", vtbl_rva);
         }
-        uint64_t t0 = xr ? __rdtsc() : 0;
         auto fn = reinterpret_cast<FnEffExec>(vtbl[0x78 / 8]);
         fn(ch, scope, a3, a4);
-        if (t0) eu4_xray::RecordFallbackChild(vtbl_rva, __rdtsc() - t0);
     }
 }
 
@@ -1818,9 +1796,7 @@ void __fastcall DetourIfEffect(void* eff, void* scope, uint64_t a3, uint64_t a4)
         }
         FlushDirtyEstatesInternal("if_uncompiled", lim_vt);
     }
-    uint64_t t0 = eu4_xray::IsDeepXRayEnabled() ? __rdtsc() : 0;
     g_orig_if_eff(eff, scope, a3, a4);
-    if (t0) eu4_xray::RecordFallbackChild(eu4::RVA_Vtbl_IfEff, __rdtsc() - t0);
 }
 
 CompiledTrigger* GetOrCompileTrigger(void* trig_void, bool allow_native_only, bool force_and_children) {
@@ -1954,12 +1930,6 @@ bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope) {
     JitTrigFn jfn = ct->jit_fn.load(std::memory_order_acquire);
     if (jfn) {
         HOT_INC(g_trig_jit_calls);
-        if (eu4_xray::IsDeepXRayEnabled()) {
-            uint64_t t0 = __rdtsc();
-            bool r = jfn(tbl, scope, &g_jit_runtime);
-            eu4_xray::RecordLogicTrig(__rdtsc() - t0, true);
-            return r;
-        }
         return jfn(tbl, scope, &g_jit_runtime);
     }
 
@@ -1968,8 +1938,7 @@ bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope) {
         if (ec == 8) {
             uint8_t expected = 0;
             if (ct->jit_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-                const bool direct_calls = !eu4_xray::IsDeepXRayEnabled();
-                JitTrigFn compiled = ckit::jit::CompileTriggerToX64(ct->ops, ct->count, direct_calls);
+                JitTrigFn compiled = ckit::jit::CompileTriggerToX64(ct->ops, ct->count, true);
                 ct->jit_fn.store(compiled, std::memory_order_release);
                 ct->jit_state.store(2, std::memory_order_release);
                 if (compiled) {
@@ -1982,7 +1951,6 @@ bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope) {
 
     const uint32_t n = ct->count;
     const MicroOp* ops = ct->ops;
-    const bool xr = eu4_xray::IsDeepXRayEnabled();
     uint32_t ip = 0;
     while (ip < n) {
         const MicroOp& m = ops[ip++];
@@ -2007,7 +1975,7 @@ bool EvalCompiledTrigger(CompiledTrigger* ct, void* scope) {
                 cond = JitCountryFlagCb(scope, m.lhs_id);
                 break;
             case MOP_JZ_NATIVE_TRIG:
-                if (!xr && m.direct_fn) {
+                if (m.direct_fn) {
                     cond = reinterpret_cast<FnTrigEval>(m.direct_fn)(m.native_ptr, scope, 0, 0);
                 } else {
                     cond = JitNativeTrigCb(m.native_ptr, scope, m.direct_fn);
@@ -2340,7 +2308,6 @@ void __fastcall DetourScopeSwitchEffect(void* eff, void* scope, uint64_t a3, uin
         }
     }
 
-    const bool xr = eu4_xray::IsDeepXRayEnabled();
     {
         EstateBatchGuard guard;
         for (auto* p = beg; p < end; ++p) {
@@ -2351,10 +2318,8 @@ void __fastcall DetourScopeSwitchEffect(void* eff, void* scope, uint64_t a3, uin
             if (HasAnyDirtyBatch() && !IsEstateBatchSafeEffect(ch)) {
                 FlushDirtyEstatesInternal("scope_eff_child", vtbl_rva);
             }
-            uint64_t t0 = xr ? __rdtsc() : 0;
             auto fn = reinterpret_cast<FnEffExec>(vtbl[0x78 / 8]);
             fn(ch, new_scope, a3, a4);
-            if (t0) eu4_xray::RecordFallbackChild(vtbl_rva, __rdtsc() - t0);
         }
     }
     if (ScopeNeedsDtor(new_scope)) g_fn_cscope_dtor(new_scope);

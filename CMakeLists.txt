@@ -68,7 +68,6 @@ add_library(eu4_perf_accel SHARED
     src/games/eu4/native/text_accel.cpp
     src/games/eu4/script/var_accel.cpp
     src/games/eu4/script/mt_custom.cpp
-    src/games/eu4/diag/deep_xray.cpp
     src/games/eu4/eu4_perf_accel.rc
 )
 target_include_directories(eu4_perf_accel PRIVATE
@@ -76,7 +75,6 @@ target_include_directories(eu4_perf_accel PRIVATE
     "${CMAKE_SOURCE_DIR}/src/games/eu4/abi"
     "${CMAKE_SOURCE_DIR}/src/games/eu4/native"
     "${CMAKE_SOURCE_DIR}/src/games/eu4/script"
-    "${CMAKE_SOURCE_DIR}/src/games/eu4/diag"
 )
 target_link_libraries(eu4_perf_accel PRIVATE
     perf_baseline_opts
@@ -116,7 +114,6 @@ target_include_directories(test_offline PRIVATE
     "${CMAKE_SOURCE_DIR}/src/games/eu4/abi"
     "${CMAKE_SOURCE_DIR}/src/games/eu4/native"
     "${CMAKE_SOURCE_DIR}/src/games/eu4/script"
-    "${CMAKE_SOURCE_DIR}/src/games/eu4/diag"
 )
 target_link_libraries(test_offline PRIVATE
     perf_baseline_opts

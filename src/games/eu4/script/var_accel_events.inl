@@ -2703,7 +2703,6 @@ bool CheckAllReformsValidReadOnly(void* gov_void, uint64_t country_tag) {
     }
 
     const bool use_bc = g_cfg.bytecode_triggers;
-    const bool xr_on  = eu4_xray::IsDeepXRayEnabled();
     const bool split_fast_skip = (memo_hit && hit_skip_mask != 0ULL && !g_cfg.verify_mode && !g_cfg.verify_rk);
     if (split_fast_skip) {
         HOT_INC(g_upd_est_memo);
@@ -2717,7 +2716,7 @@ bool CheckAllReformsValidReadOnly(void* gov_void, uint64_t country_tag) {
 
     auto eval_reform_ct = [&](CompiledTrigger* ct, uint8_t* sc) -> bool {
         if (JitTrigFn jfn = ct->jit_fn.load(std::memory_order_acquire)) {
-            if (!xr_on && (!ct->has_native_trig || !HasAnyDirtyBatch())) {
+            if (!ct->has_native_trig || !HasAnyDirtyBatch()) {
                 HOT_INC(g_trigs_fused_executed);
                 HOT_INC(g_trig_jit_calls);
                 return jfn(rd_tbl, sc, &g_jit_runtime);

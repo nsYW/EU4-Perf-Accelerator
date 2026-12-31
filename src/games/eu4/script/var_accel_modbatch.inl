@@ -77,7 +77,7 @@ uint64_t __fastcall DetourFlagsReadMember(uint64_t flags_u, uint64_t reader_u, u
 
 uint64_t __fastcall DetourDailySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     eu4_simcache::InvalidateSimCachesGlobal();
-    if (!g_cfg.log_bench && !g_cfg.deep_xray) {
+    if (!g_cfg.log_bench) {
         return g_orig_daily_sub(a1, a2, a3, a4);
     }
     LARGE_INTEGER q0{}, q1{};
@@ -90,7 +90,7 @@ uint64_t __fastcall DetourDailySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, ui
 
 uint64_t __fastcall DetourMonthlySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     eu4_simcache::InvalidateSimCachesGlobal();
-    if (!g_cfg.log_bench && !g_cfg.deep_xray) {
+    if (!g_cfg.log_bench) {
         return g_orig_monthly_sub(a1, a2, a3, a4);
     }
     LARGE_INTEGER q0{}, q1{};
@@ -99,41 +99,6 @@ uint64_t __fastcall DetourMonthlySubXRay(uint64_t a1, uint64_t a2, uint64_t a3, 
     QueryPerformanceCounter(&q1);
     g_xray_monthly_sub_qpc.fetch_add(q1.QuadPart - q0.QuadPart, std::memory_order_relaxed);
     return r;
-}
-
-void RecordCalcModCaller(uintptr_t src_ptr, uint8_t flag_r8, int64_t dt_qpc, bool is_startup) {
-    uintptr_t k = (src_ptr << 1) | (flag_r8 != 0 ? 1u : 0u);
-    if (k == 0) k = 2;
-    uint32_t idx = static_cast<uint32_t>((k * 0x9e3779b97f4a7c15ULL) >> (64 - 7)) & (kMaxCalcModCallers - 1);
-    for (uint32_t probe = 0; probe < 16; ++probe) {
-        CalcModCallerSlot& slot = g_calcmod_callers[(idx + probe) & (kMaxCalcModCallers - 1)];
-        uintptr_t cur = slot.key.load(std::memory_order_acquire);
-        if (cur == k) {
-            ++slot.calls;
-            slot.qpc += dt_qpc;
-            if (is_startup) { ++slot.startup_calls; slot.startup_qpc += dt_qpc; }
-            return;
-        }
-        if (cur == 0) {
-            uintptr_t expected = 0;
-            if (slot.key.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-                slot.src_ptr = src_ptr;
-                slot.flag_r8 = flag_r8;
-                slot.calls = 1;
-                slot.qpc = dt_qpc;
-                slot.startup_calls = is_startup ? 1 : 0;
-                slot.startup_qpc = is_startup ? dt_qpc : 0;
-                slot.key.store(k, std::memory_order_release);
-                return;
-            }
-            if (expected == k) {
-                ++slot.calls;
-                slot.qpc += dt_qpc;
-                if (is_startup) { ++slot.startup_calls; slot.startup_qpc += dt_qpc; }
-                return;
-            }
-        }
-    }
 }
 
 void QueueDirtyCtryModBit(uint64_t country, uint8_t bit, uint64_t src_file, uint8_t flag_r8, uint8_t mod_eff_flags = 0x3u) {
@@ -222,38 +187,17 @@ uint64_t __fastcall DetourCalcModXRay(uint64_t country, uint64_t src_file, uint6
         QueueDirtyCtryModBit(country, 1u, src_file, static_cast<uint8_t>(flag_r8 & 0xFF), t_cur_ctry_mod_bits);
         return 0;
     }
-    if (!eu4_xray::IsDeepXRayEnabled()) {
-        if (eu4_simcache::IsInMonCtrySer()) {
-            LARGE_INTEGER q0{}, q1{};
-            QueryPerformanceCounter(&q0);
-            uint64_t r = g_orig_country_calc_mod(country, src_file, flag_r8, a4);
-            eu4_simcache::InvalidateCountryModCache(reinterpret_cast<const void*>(country));
-            QueryPerformanceCounter(&q1);
-            eu4_simcache::RecordMonCtryCmQpc(q1.QuadPart - q0.QuadPart);
-            return r;
-        }
+    if (eu4_simcache::IsInMonCtrySer()) {
+        LARGE_INTEGER q0{}, q1{};
+        QueryPerformanceCounter(&q0);
         uint64_t r = g_orig_country_calc_mod(country, src_file, flag_r8, a4);
         eu4_simcache::InvalidateCountryModCache(reinterpret_cast<const void*>(country));
+        QueryPerformanceCounter(&q1);
+        eu4_simcache::RecordMonCtryCmQpc(q1.QuadPart - q0.QuadPart);
         return r;
     }
-    eu4_xray::NoteSimThread();
-    eu4_xray::CalcModKind prev_cmk = eu4_xray::CMK_OTHER;
-    eu4_xray::OnCalcModEnter(static_cast<uintptr_t>(src_file), country, prev_cmk);
-    LARGE_INTEGER q0{}, q1{};
-    QueryPerformanceCounter(&q0);
     uint64_t r = g_orig_country_calc_mod(country, src_file, flag_r8, a4);
     eu4_simcache::InvalidateCountryModCache(reinterpret_cast<const void*>(country));
-    QueryPerformanceCounter(&q1);
-    eu4_xray::OnCalcModExit(prev_cmk);
-    int64_t dt = q1.QuadPart - q0.QuadPart;
-    bool is_startup = (g_bench.days == 0);
-    g_xray_calc_mod_calls.fetch_add(1, std::memory_order_relaxed);
-    g_xray_calc_mod_qpc.fetch_add(dt, std::memory_order_relaxed);
-    if (is_startup) {
-        g_xray_calc_mod_startup_calls.fetch_add(1, std::memory_order_relaxed);
-        g_xray_calc_mod_startup_qpc.fetch_add(dt, std::memory_order_relaxed);
-    }
-    RecordCalcModCaller(static_cast<uintptr_t>(src_file), static_cast<uint8_t>(flag_r8 & 0xFF), dt, is_startup);
     return r;
 }
 
@@ -1060,18 +1004,14 @@ uint64_t __fastcall DetourLocResolve(uint64_t parser_u, uint64_t slice_u, uint64
 }
 
 uint64_t __fastcall DetourRecalcEstate(uint64_t country, uint64_t a2, uint64_t a3, uint64_t a4) {
-    uintptr_t ret_rva = eu4_xray::IsDeepXRayEnabled()
-                        ? (reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_eu4_base) : 0;
     if (g_cfg.estate_batch && !g_cfg.verify_mode && country != 0 && t_estate_batch_depth > 0 && !t_flushing_estates) {
         for (uint32_t i = t_dirty_estate_cnt; i-- > 0; ) {
             if (t_dirty_estates[i] == country) {
                 ++g_estate_coalesced;
                 if (g_bench.days == 0) ++g_estate_startup_coalesced;
-                if (ret_rva) eu4_xray::RecordRecalcEstateRet(ret_rva, true);
                 return 0;
             }
         }
-        if (ret_rva) eu4_xray::RecordRecalcEstateRet(ret_rva, false);
         if (t_dirty_estate_cnt < kMaxDirtyEstates) {
             t_dirty_estates[t_dirty_estate_cnt++] = country;
             return 0;
@@ -1080,7 +1020,6 @@ uint64_t __fastcall DetourRecalcEstate(uint64_t country, uint64_t a2, uint64_t a
         t_dirty_estates[t_dirty_estate_cnt++] = country;
         return 0;
     }
-    if (ret_rva) eu4_xray::RecordRecalcEstateRet(ret_rva, false);
     ++g_estate_executed;
     return g_orig_recalc_estate(country, a2, a3, a4);
 }
@@ -1289,30 +1228,6 @@ bool SafeReadDate(uintptr_t gs, eu4::DecodedDate& out) {
     }
 }
 
-void SafeCopyCallerLabel(uintptr_t src_ptr, char* out, size_t out_sz) {
-    if (!out || out_sz == 0) return;
-    out[0] = '\0';
-    if (src_ptr < 0x10000) {
-        sprintf_s(out, out_sz, "<null/0x%llX>", static_cast<unsigned long long>(src_ptr));
-        return;
-    }
-    __try {
-        const char* s = reinterpret_cast<const char*>(src_ptr);
-        size_t n = 0;
-        while (n < 120 && s[n] >= 32 && s[n] < 127) ++n;
-        if (n >= 4 && s[n] == '\0') {
-            const char* base = s;
-            for (size_t i = 0; i < n; ++i) {
-                if (s[i] == '\\' || s[i] == '/') base = s + i + 1;
-            }
-            strncpy_s(out, out_sz, base, _TRUNCATE);
-            return;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-    sprintf_s(out, out_sz, "0x%llX", static_cast<unsigned long long>(src_ptr));
-}
-
 void WriteAccelSummary() {
     auto ps_chk = eu4_parser::GetParserStats();
     if (!g_cfg.summary_path[0] || (g_bench.days == 0 && ps_chk.lexer_calls == 0)) return;
@@ -1347,47 +1262,10 @@ void WriteAccelSummary() {
 
     double ds_ms = static_cast<double>(g_xray_daily_sub_qpc.load()) * g_qpc_to_ms;
     double ms_ms = static_cast<double>(g_xray_monthly_sub_qpc.load()) * g_qpc_to_ms;
-    double cm_ms = static_cast<double>(g_xray_calc_mod_qpc.load()) * g_qpc_to_ms;
-    double cm_st_ms = static_cast<double>(g_xray_calc_mod_startup_qpc.load()) * g_qpc_to_ms;
     double tot_nz = (g_bench.total_ms > 0.0) ? g_bench.total_ms : 1.0;
-    fprintf(f, "\nRemaining Hotspot X-Ray:\n");
+    fprintf(f, "\nRemaining Hotspot Summary:\n");
     fprintf(f, "  DailySub             : %8.2f ms (%5.1f%% of DailyUpdate)\n", ds_ms, 100.0 * ds_ms / tot_nz);
     fprintf(f, "  MonthlySub           : %8.2f ms (%5.1f%% of DailyUpdate)\n", ms_ms, 100.0 * ms_ms / tot_nz);
-    fprintf(f, "  CountryCalcMod       : %8.2f ms (%5.1f%% | total=%llu | startup=%llu calls, %.2f ms)\n",
-            cm_ms, 100.0 * cm_ms / tot_nz,
-            static_cast<unsigned long long>(g_xray_calc_mod_calls.load()),
-            static_cast<unsigned long long>(g_xray_calc_mod_startup_calls.load()), cm_st_ms);
-
-    struct CallerSnap { uintptr_t src; uint8_t r8; uint64_t calls; int64_t qpc; uint64_t st_calls; int64_t st_qpc; };
-    std::vector<CallerSnap> snaps;
-    snaps.reserve(64);
-    for (uint32_t i = 0; i < kMaxCalcModCallers; ++i) {
-        uintptr_t k = g_calcmod_callers[i].key.load(std::memory_order_acquire);
-        if (k > 1 && g_calcmod_callers[i].calls > 0) {
-            snaps.push_back({g_calcmod_callers[i].src_ptr, g_calcmod_callers[i].flag_r8,
-                             g_calcmod_callers[i].calls, g_calcmod_callers[i].qpc,
-                             g_calcmod_callers[i].startup_calls, g_calcmod_callers[i].startup_qpc});
-        }
-    }
-    for (size_t i = 0; i < snaps.size(); ++i) {
-        for (size_t j = i + 1; j < snaps.size(); ++j) {
-            if (snaps[j].qpc > snaps[i].qpc) std::swap(snaps[i], snaps[j]);
-        }
-    }
-    if (!snaps.empty()) {
-        fprintf(f, "  Top CountryCalcMod Callers:\n");
-        size_t lim = (snaps.size() < 15) ? snaps.size() : 15;
-        for (size_t i = 0; i < lim; ++i) {
-            char lbl[64];
-            SafeCopyCallerLabel(snaps[i].src, lbl, sizeof(lbl));
-            fprintf(f, "    #%-2zu %-34s r8=%u : %7llu calls, %8.2f ms (startup: %6llu, %7.2f ms)\n",
-                    i + 1, lbl, static_cast<unsigned>(snaps[i].r8),
-                    static_cast<unsigned long long>(snaps[i].calls),
-                    static_cast<double>(snaps[i].qpc) * g_qpc_to_ms,
-                    static_cast<unsigned long long>(snaps[i].st_calls),
-                    static_cast<double>(snaps[i].st_qpc) * g_qpc_to_ms);
-        }
-    }
 
     fprintf(f, "\nLayer 0 (Imperceptible Hook Engine):\n");
     fprintf(f, "  Pure VTable Hooks    : %zu (0 .text bytes modified!)\n", hs.vtable_hooks);
@@ -2051,38 +1929,20 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
     }
     if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("daily_pre", 0);
     eu4::DecodedDate dt_pred{0, 0, 0};
-    eu4_xray::SimPhase ph = eu4_xray::PHASE_NORMAL;
-    if (SafeReadDateNext(gs, dt_pred)) {
-        if (dt_pred.month == 1 && dt_pred.day == 2) ph = eu4_xray::PHASE_JAN2;
-        else if (dt_pred.month == 2 && dt_pred.day == 1) ph = eu4_xray::PHASE_FEB1;
-        else if (dt_pred.day == 1) ph = eu4_xray::PHASE_MONTH1;
-        else if (dt_pred.day == 2) ph = eu4_xray::PHASE_MONTH2;
-        else ph = eu4_xray::PHASE_NORMAL;
-    }
-    const bool want_timing = g_cfg.log_bench || g_cfg.deep_xray || g_cfg.auto_exit_days > 0;
+    const bool is_jan2_pred = SafeReadDateNext(gs, dt_pred) && (dt_pred.month == 1 && dt_pred.day == 2);
+    const bool want_timing = g_cfg.log_bench || g_cfg.auto_exit_days > 0;
     LARGE_INTEGER q0{}, q1{};
-    uint64_t tsc0 = 0, tsc1 = 0;
     if (want_timing) {
         QueryPerformanceCounter(&q0);
-        if (g_cfg.deep_xray) {
-            tsc0 = __rdtsc();
-            eu4_xray::OnDailyUpdateBegin(ph, q0.QuadPart, tsc0);
-        }
     }
-    t_in_jan2_day = (ph == eu4_xray::PHASE_JAN2);
+    t_in_jan2_day = is_jan2_pred;
     uint64_t ret = g_orig_daily_update(gs, a2, a3, a4);
     t_in_jan2_day = false;
     if (HasAnyDirtyBatch()) FlushDirtyEstatesInternal("daily_post", 0);
     if (!want_timing) {
         return ret;
     }
-    if (g_cfg.deep_xray) {
-        tsc1 = __rdtsc();
-    }
     QueryPerformanceCounter(&q1);
-    if (g_cfg.deep_xray) {
-        eu4_xray::OnDailyUpdateEnd(ph, q1.QuadPart - q0.QuadPart, tsc1 - tsc0);
-    }
 
     double ms = static_cast<double>(q1.QuadPart - q0.QuadPart) * g_qpc_to_ms;
     eu4::DecodedDate dt{0, 0, 0};
@@ -2121,9 +1981,6 @@ uint64_t __fastcall DetourDailyUpdateBench(uint64_t gs, uint64_t a2, uint64_t a3
             if (finish) FlushAccelSummary();
             else WriteAccelSummary();
             mt_custom::FlushMtCustomStats();
-        }
-        if (g_cfg.deep_xray) {
-            eu4_xray::WriteDeepXRayReport();
         }
     }
     if (finish) RequestBenchmarkExit();

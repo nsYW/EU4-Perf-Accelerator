@@ -36,14 +36,12 @@ struct AccelConfig {
     bool allow_mt_custom_hooks = true;
     bool allow_v4_daily_monthly = true;
     bool verify_rk = false;
-    bool deep_xray = false;
     uint32_t auto_exit_days = 0;
     double log_min_day_ms = 2.0;
     char log_path[512] = {};
     char verify_log_path[512] = {};
     char summary_path[512] = {};
     char csv_path[512] = {};
-    char xray_path[512] = {};
 };
 
 bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg);

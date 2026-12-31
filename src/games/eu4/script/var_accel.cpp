@@ -5,7 +5,6 @@
 #include "var_accel.h"
 #include "var_import.h"
 #include "tag_flag_scope.h"
-#include "deep_xray.h"
 #include "rk_accel.h"
 #include "parser_accel.h"
 #include "slab_alloc.h"
@@ -574,22 +573,6 @@ __forceinline bool HasAnyDirtyBatch() {
 
 std::atomic<int64_t> g_xray_daily_sub_qpc{0};
 std::atomic<int64_t> g_xray_monthly_sub_qpc{0};
-std::atomic<int64_t> g_xray_calc_mod_qpc{0};
-std::atomic<int64_t> g_xray_calc_mod_startup_qpc{0};
-std::atomic<uint64_t> g_xray_calc_mod_calls{0};
-std::atomic<uint64_t> g_xray_calc_mod_startup_calls{0};
-
-constexpr uint32_t kMaxCalcModCallers = 128;
-struct CalcModCallerSlot {
-    std::atomic<uintptr_t> key{0};
-    uintptr_t src_ptr = 0;
-    uint8_t   flag_r8 = 0;
-    uint64_t  calls = 0;
-    int64_t   qpc = 0;
-    uint64_t  startup_calls = 0;
-    int64_t   startup_qpc = 0;
-};
-CalcModCallerSlot g_calcmod_callers[kMaxCalcModCallers]{};
 
 struct BenchCum {
     uint64_t days = 0;
@@ -1106,7 +1089,6 @@ bool TryQueryProvFlagBitsetImpl(int32_t pid, uint16_t flag_id, bool& out_has_fla
 
 bool __fastcall JitProvFlagCb(void* scope, uint16_t flag_id) {
     HOT_INC(g_simd_flag_checks);
-    if (eu4_xray::IsDeepXRayEnabled()) eu4_xray::RecordFeb1Flag(eu4_xray::FSRC_JIT_PROV, flag_id);
     int32_t pid = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(scope) + 0x28);
     bool bres = false;
     if (TryQueryProvFlagBitsetImpl(pid, flag_id, bres)) {
@@ -1335,7 +1317,6 @@ bool TryQueryCountryFlagBitset(int16_t cid, uint16_t flag_id, bool& out_has_flag
 
 bool __fastcall JitCountryFlagCb(void* scope, uint16_t flag_id) {
     HOT_INC(g_simd_flag_checks);
-    if (eu4_xray::IsDeepXRayEnabled()) eu4_xray::RecordFeb1Flag(eu4_xray::FSRC_JIT_CTRY, flag_id);
     auto* sc = reinterpret_cast<const uint8_t*>(scope);
     uint32_t off = (sc[0x4B] != 0) ? 0x44u : 0x2Cu;
     uint64_t tag = *reinterpret_cast<const uint64_t*>(sc + off);
@@ -1949,6 +1930,8 @@ __forceinline void ComputeCtryTempModSig(const uint8_t* ctry, uint64_t& out_h1, 
 }
 
 void FlushDirtyEstatesInternal(const char* reason = "unspecified", uintptr_t vtbl_rva = 0) {
+    (void)reason;
+    (void)vtbl_rva;
     if (t_flushing_estates || !HasAnyDirtyBatch()) return;
     t_flushing_estates = true;
 
@@ -1958,13 +1941,11 @@ void FlushDirtyEstatesInternal(const char* reason = "unspecified", uintptr_t vtb
         estate_cnt = t_dirty_estate_cnt;
         t_dirty_estate_cnt = 0;
         memcpy(estate_snap, t_dirty_estates, estate_cnt * sizeof(uint64_t));
-        uint64_t t0 = eu4_xray::IsDeepXRayEnabled() ? __rdtsc() : 0;
         for (uint32_t i = 0; i < estate_cnt; ++i) {
             g_orig_recalc_estate(estate_snap[i], 0, 0, 0);
             eu4_simcache::InvalidateCountryModCache(reinterpret_cast<const void*>(estate_snap[i]));
             ++g_estate_executed;
         }
-        if (t0) eu4_xray::RecordEstateFlush(reason, vtbl_rva, estate_cnt, __rdtsc() - t0);
     }
 
     DirtyCtryModEntry csnap[kMaxDirtyCtryMods];
@@ -2163,19 +2144,13 @@ void __fastcall JitNativeChildCb(void* child, void* scope, uint64_t arg3, FlatTa
     if (HasAnyDirtyBatch() && !IsEstateBatchSafeEffect(child)) {
         FlushDirtyEstatesInternal("jit_native_child", vtbl_rva);
     }
-    uint64_t t0 = eu4_xray::IsDeepXRayEnabled() ? __rdtsc() : 0;
     auto fn = reinterpret_cast<FnEffExec>(vtbl[0x78 / 8]);
     fn(child, scope, arg3, 0);
-    uint64_t t1 = t0 ? __rdtsc() : 0;
     void* dst_cv = reinterpret_cast<void*>(dst_tbl->bound_cv.load(std::memory_order_relaxed));
     if (dst_cv) EnsureImported(dst_tbl, dst_cv);
     if (rd_tbl && rd_tbl != dst_tbl) {
         void* rd_cv = reinterpret_cast<void*>(rd_tbl->bound_cv.load(std::memory_order_relaxed));
         if (rd_cv) EnsureImported(rd_tbl, rd_cv);
-    }
-    if (t0) {
-        uint64_t t2 = __rdtsc();
-        eu4_xray::RecordNativeChild(vtbl_rva, t2 - t0, t2 - t1);
     }
 }
 
@@ -2186,12 +2161,9 @@ bool __fastcall JitNativeTrigCb(void* trig, void* scope, void* direct_fn) {
     if (HasAnyDirtyBatch() && !IsBatchSafeTriggerTree(trig, 0)) {
         FlushDirtyEstatesInternal("jit_native_trig", vtbl_rva);
     }
-    uint64_t t0 = eu4_xray::IsDeepXRayEnabled() ? __rdtsc() : 0;
     auto fn = direct_fn ? reinterpret_cast<FnTrigEval>(direct_fn)
                         : reinterpret_cast<FnTrigEval>(vtbl[0x30 / 8]);
-    bool r = fn(trig, scope, 0, 0);
-    if (t0) eu4_xray::RecordNativeTrig(vtbl_rva, __rdtsc() - t0);
-    return r;
+    return fn(trig, scope, 0, 0);
 }
 
 int32_t __fastcall JitFixedSqrtCb(int32_t x) {
@@ -2695,7 +2667,6 @@ FlatTable* GetCountryTable(int16_t cid, void*& out_cv) { return ResolveCountryTa
 int32_t ReadFlatVar(FlatTable* tbl, void* cv, uint16_t var_id) { return FlatGet(tbl, cv, var_id); }
 bool HasProvinceFlagFast(int32_t pid, uint16_t flag_id) {
     HOT_INC(g_simd_flag_checks);
-    if (eu4_xray::IsDeepXRayEnabled()) eu4_xray::RecordFeb1Flag(eu4_xray::FSRC_MT_LOOP, flag_id);
     return CheckProvFlagSimd(pid, flag_id);
 }
 bool IsVerifyMode() { return g_cfg.verify_mode; }
@@ -3542,7 +3513,7 @@ bool TryExecuteParallelPureProvLoop(void* eff_void, CompiledBlock* blk, const in
     if (t_in_parallel_worker || !blk || !pids ||
         (cnt < 128u && !(cnt >= 32u && blk->count >= 40u) && !(cnt >= 12u && blk->count >= 250u)) ||
         !template_child_scope || !g_cfg.x64_jit ||
-        g_cfg.verify_mode || eu4_xray::IsDeepXRayEnabled() ||
+        g_cfg.verify_mode ||
         AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         return false;
     }
@@ -4501,7 +4472,7 @@ bool TryExecuteParallelDisjointRegions(void* eff_void, CompiledBlock* prep_blk, 
     out_was_disjoint = false;
     if (t_in_parallel_worker || !eff_void || !outer_pids || cnt < 16u || cnt >= 0xFFFEu ||
         !template_child_scope || oreg.static_prov_overflow ||
-        g_cfg.verify_mode || eu4_xray::IsDeepXRayEnabled() ||
+        g_cfg.verify_mode ||
         AnyFlatBypass() || FastGetLocalVarDepth() > 0) {
         return false;
     }
@@ -4961,7 +4932,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     for (const auto* s : core_inline) {
         if (!check_req_inline(*s)) return false;
     }
-    if (cfg.estate_batch || cfg.deep_xray) {
+    if (cfg.estate_batch) {
         if (!check_req_inline(eu4::kHookRecalcEstate)) return false;
     }
     if (cfg.country_mod_opt && !cfg.verify_mode) {
@@ -5102,7 +5073,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
     eu4_simcache::RegisterCtryModRemovedCallback([](const void* ctry) {
         NotifyCountryModListChanged(ctry);
     });
-    if (cfg.estate_batch || cfg.deep_xray) {
+    if (cfg.estate_batch) {
         ok &= InstallNear5Typed(eu4::kHookRecalcEstate, &DetourRecalcEstate, &g_orig_recalc_estate);
     }
     if (cfg.country_mod_opt && !cfg.verify_mode) {
@@ -5148,9 +5119,7 @@ bool InitVarAccel(uintptr_t eu4_base, const AccelConfig& cfg_in) {
 
     if (!cfg.verify_mode && cfg.allow_mt_custom_hooks) {
         try_install_opt_near5(eu4::kHookEstateUpdatePriv, &DetourEstateUpdatePriv, &g_orig_estate_update_priv);
-        if (!cfg.deep_xray) {
-            try_install_opt_near5(eu4::kProbeCtryUpdEstates, &DetourCtryUpdEstates, &g_orig_ctry_upd_estates);
-        }
+        try_install_opt_near5(eu4::kProbeCtryUpdEstates, &DetourCtryUpdEstates, &g_orig_ctry_upd_estates);
     }
 
     if (cfg.fast_event_triggers && !cfg.verify_mode) {
