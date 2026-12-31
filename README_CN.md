@@ -9,6 +9,10 @@
 [![结果精度](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
 [![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
+<p align="center">
+  <img src="docs/thumbnail.png" alt="EU4 性能加速插件" width="420">
+</p>
+
 面向 **《欧陆风云 4》`1.37.5`（Windows x64 / Steam Proton — 默认纯 0-RVA 动态解析，支持 Steam、GOG、Epic 与扩展 PE 构建）** 的原生 C++ 性能优化插件。
 
 本项目针对 Clausewitz 引擎及重度脚本 Mod（如 **MEIOU & Taxes 3.0**、**安本纳尔 / Anbennar**、**风云世纪两千年 / Fengyun 2000**、**伏尔泰的噩梦 / Voltaire's Nightmare** 与 **原版**）中的核心算法、线程调度、脚本解释器、渲染耦合、I/O、内存分配与联机传档瓶颈进行底层重写，并严守以下约束：
